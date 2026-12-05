@@ -13,7 +13,6 @@ import { startGlobalCallbackListener, waitForCtrlResult, waitForResResult, waitF
 import { maaService } from './maaService';
 import { dailyWindowReserved, reserveDailyWindow } from './explorationService';
 import { stopInstanceTasks } from './taskStopService';
-import { wardrobeBusy } from './wardrobeService';
 
 const INSTANCE_ID = 'maapetit-fishing';
 type Status = 'idle' | 'starting' | 'fishing' | 'stopping';
@@ -58,7 +57,7 @@ async function run(signal: AbortSignal) {
     if (!isTauri()) throw new Error('请在桌面客户端钓鱼。');
     const state = useAppStore.getState();
     const busy = '请等待当前任务结束后再钓鱼。';
-    if (wardrobeBusy() || dailyWindowReserved() || state.instances.some((instance) => instance.isRunning)) throw new Error(busy);
+    if (dailyWindowReserved() || state.instances.some((instance) => instance.isRunning)) throw new Error(busy);
     const pi = state.projectInterface;
     const controller = pi?.controller.find((item) => item.type === 'Win32');
     const resource = pi?.resource[0];

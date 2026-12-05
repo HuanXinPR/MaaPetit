@@ -9,8 +9,8 @@
 //! - `maa_agent`: Agent 相关命令
 //! - `state`: 状态查询命令
 //! - `file_ops`: 文件操作命令
-//! - `update`: 更新安装相关命令
-//! - `download`: 下载相关命令
+//! - `update`: `cache/old` 残留目录清理辅助函数（自动更新命令已移除）
+//! - `download`: 下载相关命令（仅放行受白名单约束的运行库下载）
 //! - `system`: 系统相关命令
 //! - `tray`: 托盘相关命令
 
@@ -26,18 +26,12 @@ mod library_diagnostics;
 pub mod maa_agent;
 pub mod maa_core;
 pub mod maa_library;
-pub mod pearpal;
-pub mod project_patch;
-pub mod resonance;
 pub mod state;
 pub mod system;
 mod task_diagnostics;
 pub mod telemetry;
 pub mod tray;
 pub mod update;
-mod update_mirrors;
-pub mod user_routes;
-pub mod wardrobe_scoring;
 
 // 重新导出类型（供 lib.rs 使用）
 pub use app_config::AppConfigState;

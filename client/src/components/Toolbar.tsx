@@ -29,7 +29,7 @@ import {
   computeResourcePaths,
   requiresUnlockedWorkstation,
 } from '@/utils';
-import { getMxuSpecialTask } from '@/types/specialTasks';
+import { getMxuSpecialTask, MXU_GOTO_TASK_NAME } from '@/types/specialTasks';
 import {
   isPretaskName,
   getPretaskItem,
@@ -62,6 +62,7 @@ import { PermissionModal } from './toolbar/PermissionModal';
 import { PreflightDialog } from './PreflightDialog';
 import { preflightIssues, type PreflightIssue } from '@/utils/preflight';
 import { ScheduleButton } from './toolbar/ScheduleButton';
+import { LoopControl } from './toolbar/LoopControl';
 import {
   startGlobalCallbackListener,
   waitForResResult,
@@ -74,7 +75,6 @@ import {
   type AutoConnectPhase,
 } from '@/services/taskStartService';
 import { reserveDailyWindow } from '@/services/explorationService';
-import { wardrobeBusy } from '@/services/wardrobeService';
 import { fishingBusy } from '@/services/fishingService';
 import { isTaskSelectedForRun, filterTasksForRun } from '@/utils/taskRunFilter';
 import { isTaskAvailable } from '@/utils/developerTasks';
@@ -202,6 +202,8 @@ export function Toolbar({ showAddPanel, onToggleAddPanel, className }: ToolbarPr
     // MaaFramework 版本
     maaVersion,
     globalOptionValues,
+    instanceLoopState,
+    setInstanceLoopSettings,
   } = useAppStore(
     useShallow((state) => ({
       // 直接派生当前实例（而非渲染时调用 getActiveInstance），保证实例切换或内容变化时重新渲染
@@ -235,12 +237,15 @@ export function Toolbar({ showAddPanel, onToggleAddPanel, className }: ToolbarPr
       devMode: state.devMode,
       maaVersion: state.maaVersion,
       globalOptionValues: state.globalOptionValues,
+      instanceLoopState: state.instanceLoopState,
+      setInstanceLoopSettings: state.setInstanceLoopSettings,
     })),
   );
 
   const [isStarting, setIsStarting] = useState(false);
   const [isStopping, setIsStopping] = useState(false);
   const [showSchedulePanel, setShowSchedulePanel] = useState(false);
+  const [showLoopPanel, setShowLoopPanel] = useState(false);
 
   // 自动连接状态
   const [autoConnectPhase, setAutoConnectPhase] = useState<AutoConnectPhase>('idle');
@@ -390,7 +395,6 @@ export function Toolbar({ showAddPanel, onToggleAddPanel, className }: ToolbarPr
         return false;
       };
 
-      if (wardrobeBusy()) return failStart('衣柜正在读取，请先停止衣柜读取。');
       if (fishingBusy()) return failStart('正在钓鱼，请先停止钓鱼。');
 
       // UID is confirmed inside the game task before consulting period state.
@@ -458,7 +462,7 @@ export function Toolbar({ showAddPanel, onToggleAddPanel, className }: ToolbarPr
             log.warn(`  - ${t('taskList.taskSkippedResource', { taskName: taskLabel })}`);
           }
           if (isBackgroundIncompatible) {
-            const msg = `「${taskLabel}」仅支持前台模式，已在后台模式下跳过`;
+            const msg = `「${taskLabel}」不支持纯窗口消息后台输入，已在「后台兼容」模式下跳过`;
             log.warn(`  - ${msg}`);
             addLog(targetId, { type: 'warning', message: msg });
           }
@@ -534,7 +538,6 @@ export function Toolbar({ showAddPanel, onToggleAddPanel, className }: ToolbarPr
 
       let releaseExploration: (() => void) | undefined;
       try {
-        if (wardrobeBusy()) throw new Error('衣柜正在读取，请先停止衣柜读取。');
         if (fishingBusy()) throw new Error('正在钓鱼，请先停止钓鱼。');
         releaseExploration = await reserveDailyWindow();
         let needsReconnect = false;
@@ -878,7 +881,9 @@ export function Toolbar({ showAddPanel, onToggleAddPanel, className }: ToolbarPr
             } else if (isDesktopWindowControllerType(controllerType) && savedDevice.windowName) {
               const { classRegex, titleRegex } = getDesktopWindowFilters(controller);
               const windows = await maaService.findWin32Windows(classRegex, titleRegex);
-              const matchedWindow = windows.find((w) => w.window_name === savedDevice.windowName);
+              const matchedWindow =
+                windows.find((w) => w.window_name === savedDevice.windowName) ??
+                (windows.length === 1 ? windows[0] : undefined);
               if (!matchedWindow) {
                 return failStart(
                   t('taskList.autoConnect.windowNotFound', { name: savedDevice.windowName }),
@@ -1227,6 +1232,7 @@ export function Toolbar({ showAddPanel, onToggleAddPanel, className }: ToolbarPr
           ...compatibleTasks.filter((task) => getPretaskItem(projectInterface, task.taskName)?.entry),
           ...compatibleTasks.filter((task) => !getPretaskItem(projectInterface, task.taskName)?.entry),
         ];
+        let pretaskOffset = 0;
         for (const selectedTask of orderedTasks) {
           const pretask = getPretaskItem(projectInterface, selectedTask.taskName);
           // A launch prerequisite continues with its game pipeline after connecting.
@@ -1240,6 +1246,9 @@ export function Toolbar({ showAddPanel, onToggleAddPanel, className }: ToolbarPr
             log.warn(`跳过任务 ${selectedTask.taskName}: 未找到任务定义`);
             continue;
           }
+          if (pretask?.entry) {
+            pretaskOffset += 1;
+          }
           runnableTasks.push({
             taskName: selectedTask.taskName,
             selectedTask,
@@ -1252,7 +1261,26 @@ export function Toolbar({ showAddPanel, onToggleAddPanel, className }: ToolbarPr
           return failStart(t('taskList.autoConnect.noRunnableTasks'));
         }
 
-        log.info(`实例 ${targetInstance.name}: 开始执行任务, 数量: ${runnableTasks.length}`);
+        // 「从此处开始运行」保留完整已启用列表，改用 startFromIndex 通知 Rust 调度器起始下标，
+        // 以便执行到 Goto 回跳或开启列表循环时第 2 轮能回到 #1。
+        let startFromIndex = 0;
+        if (startFromTaskId) {
+          const anchorIdx = runnableTasks.findIndex((r) => r.selectedTask.id === startFromTaskId);
+          if (anchorIdx < 0) {
+            return failStart(t('taskList.autoConnect.taskNotFound'));
+          }
+          startFromIndex = anchorIdx;
+        }
+        // 单任务独立运行不挂外层队列循环；开启循环时第 2+ 轮跳过前置 pretask（如启动游戏）
+        const effectiveLoopConfig = singleTaskId
+          ? null
+          : targetInstance.loopSettings?.enabled
+            ? { ...targetInstance.loopSettings, loopStartIndex: pretaskOffset }
+            : null;
+
+        log.info(
+          `实例 ${targetInstance.name}: 开始执行任务, 数量: ${runnableTasks.length}, pretaskOffset: ${pretaskOffset}, startFromIndex: ${startFromIndex}, loop: ${effectiveLoopConfig?.enabled ? (effectiveLoopConfig.count === 0 ? '∞' : effectiveLoopConfig.count) : 'off'}`,
+        );
 
         const taskConfigs: TaskConfig[] = runnableTasks.map(
           ({ selectedTask, taskDef, specialTask }) => {
@@ -1264,15 +1292,30 @@ export function Toolbar({ showAddPanel, onToggleAddPanel, className }: ToolbarPr
               selectedTask.taskName;
             registerEntryTaskName(taskDef.entry, taskDisplayName);
 
+            let pipelineOverride = generateTaskPipelineOverride(
+              selectedTask,
+              projectInterface,
+              currentControllerName,
+              currentResourceName,
+              useAppStore.getState().globalOptionValues,
+            );
+            // 前端 #1 从首个普通业务任务起算；存在前置带 entry 的 pretask 时平移 target_step，
+            // 避免纯序号跳转误落到前置启动任务或误触发自跳拦截。
+            if (selectedTask.taskName === MXU_GOTO_TASK_NAME && pretaskOffset > 0) {
+              try {
+                const parsed = JSON.parse(pipelineOverride) as Record<string, unknown>;
+                if (typeof parsed.target_step === 'number' && Number.isFinite(parsed.target_step)) {
+                  parsed.target_step += pretaskOffset;
+                  pipelineOverride = JSON.stringify(parsed);
+                }
+              } catch (err) {
+                log.warn(`平移跳转节点 ${selectedTask.id} 的 target_step 失败:`, err);
+              }
+            }
+
             return {
               entry: taskDef.entry,
-              pipeline_override: generateTaskPipelineOverride(
-                selectedTask,
-                projectInterface,
-                currentControllerName,
-                currentResourceName,
-                useAppStore.getState().globalOptionValues,
-              ),
+              pipeline_override: pipelineOverride,
               selected_task_id: selectedTask.id,
               task_name: taskDef.name,
               options: buildTaskOptionSummary(
@@ -1330,10 +1373,12 @@ export function Toolbar({ showAddPanel, onToggleAddPanel, className }: ToolbarPr
             useAppStore.getState().globalOptionValues,
             projectInterface?.option ?? {},
           ),
+          effectiveLoopConfig,
+          startFromIndex,
         );
 
         startedTaskIds.forEach((maaTaskId, index) => {
-          const runnable = runnableTasks[index];
+          const runnable = runnableTasks[startFromIndex + index];
           if (!runnable) {
             return;
           }
@@ -1833,12 +1878,31 @@ export function Toolbar({ showAddPanel, onToggleAddPanel, className }: ToolbarPr
 
       {/* 右侧执行按钮组 */}
       <div className="flex items-center gap-2 relative">
+        {/* 循环执行按钮、运行中轮次徽标与设置面板 */}
+        {instance && (
+          <LoopControl
+            settings={instance.loopSettings}
+            isRunning={isStartStopRunning}
+            runtimeLoop={instanceLoopState[instance.id]}
+            showPanel={showLoopPanel}
+            onTogglePanel={() => {
+              setShowLoopPanel((prev) => !prev);
+              setShowSchedulePanel(false);
+            }}
+            onClosePanel={() => setShowLoopPanel(false)}
+            onChange={(next) => setInstanceLoopSettings(instance.id, next)}
+          />
+        )}
+
         {/* 定时执行按钮和状态气泡 */}
         <ScheduleButton
           enabledCount={instance?.schedulePolicies?.filter((p) => p.enabled).length || 0}
           scheduleExecution={instance ? scheduleExecutions[instance.id] : null}
           showPanel={showSchedulePanel}
-          onToggle={() => setShowSchedulePanel(!showSchedulePanel)}
+          onToggle={() => {
+            setShowSchedulePanel(!showSchedulePanel);
+            setShowLoopPanel(false);
+          }}
         />
 
         {/* 定时执行面板 */}

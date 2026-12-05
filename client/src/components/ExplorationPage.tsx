@@ -6,7 +6,6 @@ import { isTauri } from '@/utils/paths';
 import { startFishing, stopFishing, useFishingStore } from '@/services/fishingService';
 import { OptionEditor } from './OptionEditor';
 import { Card, FeaturePage, primaryButton, secondaryButton, StatusBar } from './ui/FeaturePage';
-import { MapMaskSection } from './settings/MapMaskSection';
 import { LogsPanel } from './LogsPanel';
 import { SwitchTrack } from './ui/SwitchTrack';
 
@@ -58,7 +57,6 @@ export function ExplorationPage({ onClose }: { onClose: () => void }) {
       <div className="space-y-4">
         <FishingCard />
         <Card icon={MapPin} title="地图标记"><FeatureRows features={explorationFeatures.slice(4)} /></Card>
-        <MapMaskSection />
       </div>
     </div>
     <Card><div className="h-52"><LogsPanel instanceId={EXPLORATION_INSTANCE_ID} /></div></Card>

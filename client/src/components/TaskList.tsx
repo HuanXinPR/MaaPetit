@@ -46,9 +46,17 @@ import {
   importTabConfigFromFile,
   getImportErrorType,
 } from '@/utils/tabExportImport';
-import { generateId, initializeAllOptionValues, sanitizeOptionValues } from '@/stores/helpers';
+import {
+  generateId,
+  initializeAllOptionValues,
+  isBackgroundModeEnabled,
+  isTaskBackgroundAllowed,
+  isTaskCompatible,
+  sanitizeOptionValues,
+} from '@/stores/helpers';
 import { decryptPasswordOptionValues } from '@/utils/passwordOptionValues';
-import { isPretaskName } from '@/types/pretasks';
+import { isPretaskName, resolveCompatTaskDef } from '@/types/pretasks';
+import { isTaskSelectedForRun } from '@/utils/taskRunFilter';
 import { loggers } from '@/utils/logger';
 import { toast } from 'sonner';
 import clsx from 'clsx';
@@ -311,6 +319,9 @@ export function TaskList() {
     projectInterface,
     skippedPresetInstanceIds,
     devMode,
+    globalOptionValues,
+    selectedController,
+    selectedResource,
   } = useAppStore(
     useShallow((state) => ({
       // 直接派生当前实例，保证实例切换或实例内容变化时重新渲染
@@ -326,6 +337,9 @@ export function TaskList() {
       projectInterface: state.projectInterface,
       skippedPresetInstanceIds: state.skippedPresetInstanceIds,
       devMode: state.devMode,
+      globalOptionValues: state.globalOptionValues,
+      selectedController: state.selectedController,
+      selectedResource: state.selectedResource,
     })),
   );
 
@@ -688,9 +702,40 @@ export function TaskList() {
               strategy={verticalListSortingStrategy}
             >
               <div className="space-y-2">
-                {normalTasks.map((task) => (
-                  <TaskItem key={task.id} instanceId={instance.id} task={task} />
-                ))}
+                {(() => {
+                  const controllerName =
+                    selectedController[instance.id] ||
+                    instance.controllerName ||
+                    projectInterface?.controller[0]?.name;
+                  const resourceName =
+                    selectedResource[instance.id] ||
+                    instance.resourceName ||
+                    projectInterface?.resource[0]?.name;
+                  const backgroundMode = isBackgroundModeEnabled(
+                    globalOptionValues,
+                    projectInterface,
+                  );
+                  let runStep = 0;
+                  return normalTasks.map((task) => {
+                    const isActiveForRun =
+                      isTaskSelectedForRun(task) &&
+                      isTaskCompatible(
+                        resolveCompatTaskDef(projectInterface, task.taskName),
+                        controllerName,
+                        resourceName,
+                      ) &&
+                      isTaskBackgroundAllowed(task.taskName, backgroundMode);
+                    const stepIndex = isActiveForRun ? ++runStep : undefined;
+                    return (
+                      <TaskItem
+                        key={task.id}
+                        instanceId={instance.id}
+                        task={task}
+                        stepIndex={stepIndex}
+                      />
+                    );
+                  });
+                })()}
               </div>
             </SortableContext>
           </DndContext>

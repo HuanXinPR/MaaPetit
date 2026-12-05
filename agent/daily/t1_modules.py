@@ -409,7 +409,7 @@ def run_npc_daily_social(runtime: Runtime, config: dict) -> ModuleResult:
     frame = runtime.capture()
     hits = runtime.ocr(frame=frame)
     current_npc = next((name for name in NPC_GIFT_PREFERENCES if any(name in h.text for h in hits)), None)
-    chat_available = any(any(kw in h.text for kw in ("聊一聊", "闲聊", "交谈", "送礼", "赠礼")) for h in hits)
+    chat_available = any(any(kw in h.text for kw in ("找你聊天", "聊一聊", "闲聊", "交谈", "送礼", "赠礼")) for h in hits)
 
     if not chat_available and current_npc is None:
         return ModuleResult(
@@ -422,7 +422,7 @@ def run_npc_daily_social(runtime: Runtime, config: dict) -> ModuleResult:
 
     actions = 0
     try:
-        if runtime.click_text(("聊一聊", "闲聊"), post_delay=0.9) is not None:
+        if runtime.click_text(("找你聊天", "聊一聊", "闲聊"), post_delay=0.9) is not None:
             actions += 1
             runtime.ui.dismiss_popups(max_attempts=5)
 

@@ -681,6 +681,27 @@ const mergeCustomActionParameters = (
  * 确保多个选项贡献的 custom_action_param 字段不会互相覆盖。
  */
 const generateMxuSpecialTaskOverride = (selectedTask: SelectedTask): string => {
+  // 虚拟流程跳转节点由 Rust pc 调度器直接解析，按冻结契约输出干净的 JSON 对象
+  if (selectedTask.taskName === '__MXU_GOTO__') {
+    const opt = selectedTask.optionValues['__MXU_GOTO_OPTION__'];
+    const rawValues = opt?.type === 'input' ? opt.values : {};
+    const parsedStep = Number.parseInt(String(rawValues.target_step ?? '1'), 10);
+    const targetStep = Number.isFinite(parsedStep) ? Math.max(1, Math.min(50, parsedStep)) : 1;
+    const targetTaskId = String(rawValues.target_task_id ?? '').trim();
+    const parsedJumps = Number.parseInt(String(rawValues.max_jumps ?? '0'), 10);
+    const maxJumps = Number.isFinite(parsedJumps) ? Math.max(0, Math.min(999, parsedJumps)) : 0;
+    const parsedWait = Number.parseFloat(String(rawValues.wait_seconds ?? '2'));
+    const waitSeconds = Number.isFinite(parsedWait)
+      ? Math.max(0, Math.min(3600, parsedWait))
+      : 2.0;
+    return JSON.stringify({
+      target_step: targetStep,
+      target_task_id: targetTaskId,
+      max_jumps: maxJumps,
+      wait_seconds: waitSeconds,
+    });
+  }
+
   const specialTask = getMxuSpecialTask(selectedTask.taskName);
   if (!specialTask) {
     loggers.task.warn(`未找到特殊任务定义: ${selectedTask.taskName}`);

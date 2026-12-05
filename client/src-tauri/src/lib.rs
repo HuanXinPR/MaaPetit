@@ -1,4 +1,5 @@
 pub mod commands;
+mod mcp_control;
 pub mod mouse_guard;
 mod mxu_actions;
 pub mod screenshot_service;
@@ -11,24 +12,6 @@ use std::sync::Arc;
 use tauri::Manager;
 use tauri_plugin_log::{RotationStrategy, Target, TargetKind, TimezoneStrategy};
 use ws_broadcast::WsBroadcast;
-
-fn restrict_login_handler<F>(
-    handler: F,
-) -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static
-where
-    F: Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static,
-{
-    move |invoke| {
-        // Remote login content has access to one purpose-specific command.
-        if invoke.message.webview_ref().label() == "pearpal-login"
-            && invoke.message.command() != "pearpal_complete_login"
-        {
-            invoke.resolver.reject("登录窗口仅可提交美鸭梨登录信息。");
-            return true;
-        }
-        handler(invoke)
-    }
-}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -110,7 +93,6 @@ pub fn run() {
             // 先注册共享状态，再启动依赖这些状态的后台任务，避免启动竞态
             app.manage(ws_broadcast.clone());
             app.manage(app_config.clone());
-            commands::resonance::start(app.handle());
 
             // 启动 HTTP Web 服务器（后台 tokio 任务，不阻塞 Tauri 启动）
             {
@@ -122,10 +104,11 @@ pub fn run() {
                 let settings = app_config.config.lock().unwrap();
                 let settings_obj = settings.get("settings");
 
+                // 安全加固：内置 HTTP 服务无 Token 认证，桌面端走原生 IPC，默认关闭（需远程 Web UI 时手动开启）
                 let web_server_enabled = settings_obj
                     .and_then(|s| s.get("webServerEnabled"))
                     .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
+                    .unwrap_or(false);
 
                 let allow_lan_access = settings_obj
                     .and_then(|s| s.get("allowLanAccess"))
@@ -193,7 +176,10 @@ pub fn run() {
                 log::error!("MaaFramework startup initialization failed: {}", error);
             }
 
-            app.manage(maa_state);
+            app.manage(maa_state.clone());
+
+            // 启动仅监听 127.0.0.1:0 的本地鉴权 MCP 控制桥（独立于默认关闭的 WebUI 服务）
+            mcp_control::start(app.handle().clone(), maa_state, app_config);
 
             // 初始化系统托盘
             if let Err(e) = tray::init_tray(app.handle()) {
@@ -202,25 +188,8 @@ pub fn run() {
 
             Ok(())
         })
-        .invoke_handler(restrict_login_handler(tauri::generate_handler![
-            commands::pearpal::pearpal_status,
-            commands::pearpal::pearpal_open_login,
-            commands::pearpal::pearpal_complete_login,
-            commands::pearpal::pearpal_logout,
-            commands::resonance::resonance_status,
-            commands::resonance::resonance_set_enabled,
-            commands::resonance::resonance_sync,
-            commands::resonance::resonance_history,
-            commands::resonance::resonance_export,
+        .invoke_handler(tauri::generate_handler![
             commands::account_state::get_account_state,
-            commands::user_routes::list_routes,
-            commands::user_routes::save_user_route,
-            commands::user_routes::delete_user_route,
-            commands::wardrobe_scoring::get_wardrobe_scoring,
-            commands::wardrobe_scoring::save_wardrobe_scoring,
-            commands::wardrobe_scoring::save_material_plan,
-            commands::wardrobe_scoring::list_game_photos,
-            commands::wardrobe_scoring::read_game_photo_base64,
             // Maa 核心命令
             commands::maa_core::maa_init,
             commands::maa_core::maa_set_resource_dir,
@@ -270,19 +239,7 @@ pub fn run() {
             commands::state::push_log,
             commands::state::get_all_logs,
             commands::state::clear_instance_logs,
-            // 更新安装命令
-            commands::update::extract_zip,
-            commands::update::check_changes_json,
-            commands::update::apply_incremental_update,
-            commands::project_patch::apply_project_patch,
-            commands::update::apply_full_update,
-            commands::update::cleanup_extract_dir,
-            commands::update::fallback_update,
-            commands::update::move_file_to_old,
-            commands::update::cleanup_update_artifacts,
-            // 下载命令
-            commands::download::get_github_release_by_version,
-            commands::download::get_github_releases,
+            // 下载命令（仅限受白名单约束的运行库下载）
             commands::download::download_file,
             commands::download::cancel_download,
             // 系统相关命令
@@ -323,7 +280,7 @@ pub fn run() {
             // 匿名遥测命令
             commands::telemetry::telemetry_init,
             commands::telemetry::telemetry_set_enabled,
-        ]))
+        ])
         .on_window_event(|window, event| {
             if window.label() != "main" {
                 return;
@@ -349,6 +306,7 @@ pub fn run() {
         .run(|_app_handle, event| {
             // 退出前收尾遥测（结束 Session 与悬挂 Transaction 并 flush）
             if matches!(event, tauri::RunEvent::Exit) {
+                mcp_control::shutdown();
                 mouse_guard::shutdown_server();
                 commands::telemetry::on_app_exit();
             }

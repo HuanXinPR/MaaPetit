@@ -101,6 +101,13 @@ def format_harvest_summary(counts: Counter[str], total_catches: int) -> str:
 # Normalized 1280x720 ROIs (scaled 2/3 from 1920x1080 verified coordinates).
 BITE_SEARCH_ROI = (80, 40, 1120, 620)
 TOOL_TAB_ROI = (1175, 570, 90, 60)
+ROD_ACTION_ROI = (1118, 632, 74, 80)
+# 鱼线处于抛出态时，跳跃图标隐藏，同一白色钓竿轮廓右移至最右下角。
+CAST_ROD_ACTION_ROI = (1182, 630, 90, 85)
+WHEEL_SEARCH_ROI = (400, 140, 480, 460)
+WHEEL_BADGE_ROI = (1050, 70, 220, 80)
+WHEEL_CENTER_XY = (640, 360)
+WHEEL_ROD_DEFAULT_XY = (642, 206)
 RED_LINE_ROI = (267, 200, 920, 233)
 
 BITE_SCALES = (0.72, 0.80, 0.88, 0.96, 1.00, 1.08, 1.18, 1.30)
@@ -109,6 +116,10 @@ BITE_SQ_THRESHOLD = 0.70
 
 TOOL_TAB_CC_THRESHOLD = 0.75
 TOOL_TAB_SQ_THRESHOLD = 0.75
+ROD_ACTION_CC_THRESHOLD = 0.62
+CAST_ROD_ACTION_CC_THRESHOLD = 0.50
+WHEEL_ROD_CC_THRESHOLD = 0.62
+VK_TAB = 0x09
 
 # Reeling & anti-snap control timings (grounded in 《星布谷地》 fishing mechanics).
 INITIAL_LIFT_HOLD_S = 1.10
@@ -212,6 +223,8 @@ class FishingVision:
         self._image_root = image_root
         self._bite_templates: list[tuple[float, np.ndarray]] = []
         self._tool_tab: np.ndarray | None = None
+        self._rod_action_mask: np.ndarray | None = None
+        self._wheel_rod_mask: np.ndarray | None = None
         self._load_templates()
 
     def _load_bgr(self, filename: str) -> np.ndarray | None:
@@ -222,6 +235,15 @@ class FishingVision:
         if raw is None or raw.ndim != 3:
             return None
         return np.ascontiguousarray(raw[:, :, :3])
+
+    def _load_gray(self, filename: str) -> np.ndarray | None:
+        path = self._image_root / filename
+        if not path.is_file():
+            return None
+        raw = cv2.imdecode(np.fromfile(str(path), dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
+        if raw is None or raw.ndim != 2:
+            return None
+        return np.ascontiguousarray(raw)
 
     def _load_templates(self) -> None:
         bite = self._load_bgr("bite_icon.png")
@@ -234,6 +256,8 @@ class FishingVision:
                 scaled = bite if abs(scale - 1.0) < 1e-6 else cv2.resize(bite, (sw, sh), interpolation=interp)
                 self._bite_templates.append((scale, np.ascontiguousarray(scaled)))
         self._tool_tab = self._load_bgr("tool_tab.png")
+        self._rod_action_mask = self._load_gray("rod_action_icon.png")
+        self._wheel_rod_mask = self._load_gray("wheel_rod_icon.png")
 
     @property
     def bite_ready(self) -> bool:
@@ -242,6 +266,10 @@ class FishingVision:
     @property
     def tool_tab_ready(self) -> bool:
         return self._tool_tab is not None
+
+    @property
+    def rod_action_ready(self) -> bool:
+        return self._rod_action_mask is not None
 
     def detect_bite(self, frame: np.ndarray) -> BiteHit | None:
         """Multi-scale shape + color match for the golden hook bite icon."""
@@ -304,6 +332,70 @@ class FishingVision:
                     return True
         return False
 
+    def rod_action_score(self, frame: np.ndarray, *, roi: tuple[int, int, int, int] = ROD_ACTION_ROI) -> float:
+        """Match the skin-independent bottom-right white fishing-rod action silhouette."""
+        if self._rod_action_mask is None:
+            return 0.0
+        rx, ry, rw, rh = roi
+        crop = frame[ry : ry + rh, rx : rx + rw]
+        th, tw = self._rod_action_mask.shape[:2]
+        if crop.shape[0] < th or crop.shape[1] < tw:
+            return 0.0
+        hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+        white_mask = ((hsv[:, :, 2] >= 195) & (hsv[:, :, 1] <= 60)).astype(np.uint8) * 255
+        if int(np.count_nonzero(white_mask)) < 80:
+            return 0.0
+        return float(cv2.matchTemplate(white_mask, self._rod_action_mask, cv2.TM_CCOEFF_NORMED).max())
+
+    def is_fishing_rod_equipped(self, frame: np.ndarray) -> bool:
+        """Return True when the bottom-right HUD shows the fishing rod as the active tool."""
+        return self.rod_action_score(frame) >= ROD_ACTION_CC_THRESHOLD
+
+    def is_line_cast_icon_visible(self, frame: np.ndarray) -> bool:
+        """Return True when the fishing line is currently cast out (Tab hidden, rod icon shifted right)."""
+        if self.tool_tab_ready and self.is_tool_visible(frame):
+            return False
+        return self.rod_action_score(frame, roi=CAST_ROD_ACTION_ROI) >= CAST_ROD_ACTION_CC_THRESHOLD
+
+    def find_wheel_rod_slot(self, frame: np.ndarray) -> tuple[int, int] | None:
+        """Locate the fishing rod icon inside an open Tab radial tool wheel (1280x720)."""
+        if self._wheel_rod_mask is None:
+            return None
+        rx, ry, rw, rh = WHEEL_SEARCH_ROI
+        crop = frame[ry : ry + rh, rx : rx + rw]
+        th, tw = self._wheel_rod_mask.shape[:2]
+        if crop.shape[0] < th or crop.shape[1] < tw:
+            return None
+        hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+        bright_bg = (hsv[:, :, 2] >= 170).astype(np.uint8) * 255
+        bright_dil = cv2.dilate(bright_bg, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)))
+        glyph_mask = ((hsv[:, :, 2] < 135) & (bright_dil > 0)).astype(np.uint8) * 255
+        if int(np.count_nonzero(glyph_mask)) < 120:
+            return None
+        res = cv2.matchTemplate(glyph_mask, self._wheel_rod_mask, cv2.TM_CCOEFF_NORMED)
+        _, max_val, _, max_loc = cv2.minMaxLoc(res)
+        if float(max_val) < WHEEL_ROD_CC_THRESHOLD:
+            return None
+        return (rx + int(max_loc[0]) + tw // 2, ry + int(max_loc[1]) + th // 2)
+
+    @staticmethod
+    def is_wheel_slot_highlighted(frame: np.ndarray, slot_xy: tuple[int, int]) -> bool:
+        """Return True when the Tab wheel slot at `slot_xy` has the bright golden selection fill."""
+        h, w = frame.shape[:2]
+        cx, cy = int(slot_xy[0]), int(slot_xy[1])
+        x0, y0 = max(0, cx - 48), max(0, cy - 48)
+        x1, y1 = min(w, cx + 48), min(h, cy + 48)
+        if x1 <= x0 or y1 <= y0:
+            return False
+        hsv = cv2.cvtColor(frame[y0:y1, x0:x1], cv2.COLOR_BGR2HSV)
+        gold = (
+            (hsv[:, :, 0] >= 14)
+            & (hsv[:, :, 0] <= 36)
+            & (hsv[:, :, 1] >= 95)
+            & (hsv[:, :, 2] >= 185)
+        )
+        return int(np.count_nonzero(gold)) >= 900
+
     @staticmethod
     def detect_red_line(
         frame: np.ndarray,
@@ -323,7 +415,16 @@ class FishingVision:
         roi = frame[ry : ry + rh, rx : rx + rw]
         hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
 
-        mask_high = cv2.inRange(hsv, np.array([150, 60, 100], dtype=np.uint8), np.array([179, 255, 255], dtype=np.uint8))
+        from illuminant import estimate_scene_illuminant
+
+        # 强橘红/粉紫日落背景（实测 16:56 粉紫浪花 H≈165, S≈90, V≈130）下收紧粉红下限，
+        # 消除日落海浪误报为断线红线，同时保留高亮度自发光红线告警（V>=200）；正常时段零改动。
+        high_s_min, high_v_min = (120, 180) if estimate_scene_illuminant(frame).is_strong_sunset else (60, 100)
+        mask_high = cv2.inRange(
+            hsv,
+            np.array([150, high_s_min, high_v_min], dtype=np.uint8),
+            np.array([179, 255, 255], dtype=np.uint8),
+        )
         mask_low = cv2.inRange(hsv, np.array([0, 190, 150], dtype=np.uint8), np.array([8, 255, 255], dtype=np.uint8))
         red_mask = cv2.bitwise_or(mask_high, mask_low)
 
@@ -627,3 +728,145 @@ def run_reel_loop(
         used_background=used_background,
         dialogue_frame=dialogue_frame,
     )
+
+
+def _resolve_tool_ring_vk(runtime) -> int:
+    """Resolve the configured tool-wheel virtual key code, defaulting to Tab."""
+    game_keys = getattr(runtime, "game_keys", None)
+    if game_keys is not None:
+        try:
+            binding = game_keys.get("tool_ring")
+            if getattr(binding, "kind", None) == "key":
+                code = int(binding.code)
+                if 0 < code < 256:
+                    return code
+        except (AttributeError, KeyError, TypeError, ValueError):
+            pass
+    return VK_TAB
+
+
+def ensure_fishing_rod_equipped(
+    runtime,
+    adapter,
+    vision: FishingVision,
+    *,
+    frame: np.ndarray | None = None,
+    max_attempts: int = 2,
+) -> bool:
+    """Auto-switch to the fishing rod via the tool wheel if another tool is equipped.
+
+    Checks the skin-independent bottom-right white action icon first (0 ms overhead when already
+    holding a fishing rod). Supports both hold-and-release and toggle wheel behavior,
+    as well as both locked-pointer and unlocked-cursor selection.
+    """
+    if not vision.rod_action_ready:
+        return True
+
+    curr = runtime.capture() if frame is None else frame
+    if vision.is_fishing_rod_equipped(curr):
+        return True
+
+    # 若上次任务异常中止或启动前鱼线已挂在水中（Tab 隐藏且钓竿轮廓右移至抛线位），先点 1 次左键收竿，
+    # 避免误判未持竿或打不开工具轮盘；严格校验右移钓竿轮廓，绝不在手机/弹窗界面误点。
+    cast_check = getattr(vision, "is_line_cast_icon_visible", None)
+    if callable(cast_check) and cast_check(curr) and hasattr(adapter, "click_mouse"):
+        from task_control import task_time
+
+        adapter.check()
+        runtime.log("启动时检测到鱼线处于抛出状态，先自动收竿恢复待机。", detail=True)
+        adapter.click_mouse(0, seconds=0.08)
+        retract_end = task_time.monotonic() + 1.80
+        while task_time.monotonic() < retract_end and not runtime.stopped:
+            runtime.sleep(0.15)
+            curr = runtime.capture()
+            if vision.is_fishing_rod_equipped(curr):
+                return True
+            if vision.tool_tab_ready and vision.is_tool_visible(curr):
+                break
+
+    from navigation.controller import relative_camera
+
+    tool_vk = _resolve_tool_ring_vk(runtime)
+
+    def _wheel_open(img: np.ndarray) -> bool:
+        if runtime.find_text(("工具焕新", "工具换新"), roi=WHEEL_BADGE_ROI, frame=img) is not None:
+            return True
+        return vision.find_wheel_rod_slot(img) is not None
+
+    def _rod_highlighted(img: np.ndarray, slot_xy: tuple[int, int]) -> bool:
+        if vision.is_wheel_slot_highlighted(img, slot_xy):
+            return True
+        sx, sy = slot_xy
+        label_roi = (max(0, sx - 75), max(0, sy - 95), 150, 68)
+        return runtime.find_text(("钓竿", "鱼竿"), roi=label_roi, frame=img) is not None
+
+    for _attempt in range(max(1, max_attempts)):
+        if runtime.stopped:
+            return False
+        adapter.check()
+        # 重试前先重新截图确认是否已切换为钓竿；确认未持竿后再按 Esc 关闭可能遮挡轮盘的手机/弹窗。
+        if _attempt > 0:
+            if vision.is_fishing_rod_equipped(runtime.capture()):
+                return True
+            if runtime.stopped:
+                return False
+            runtime.press_key(27, post_delay=0.40)
+            if runtime.stopped:
+                return False
+            if vision.is_fishing_rod_equipped(runtime.capture()):
+                return True
+
+        # Hold tool-ring key to open radial tool wheel, always releasing safely in finally.
+        tab_held = False
+        slot_xy = WHEEL_ROD_DEFAULT_XY
+        try:
+            if adapter.controller.post_key_down(tool_vk).wait().succeeded:
+                adapter.held.add(tool_vk)
+                tab_held = True
+            runtime.sleep(0.28)
+            wheel_frame = runtime.capture()
+            if not _wheel_open(wheel_frame):
+                runtime.sleep(0.20)
+                wheel_frame = runtime.capture()
+                if not _wheel_open(wheel_frame):
+                    continue
+
+            detected_slot = vision.find_wheel_rod_slot(wheel_frame)
+            if detected_slot is not None:
+                slot_xy = detected_slot
+
+            vx = int(slot_xy[0] - WHEEL_CENTER_XY[0])
+            vy = int(slot_xy[1] - WHEEL_CENTER_XY[1])
+            relative_camera(runtime.controller, vx, vy)
+            runtime.sleep(0.15)
+            sel_frame = runtime.capture()
+            if not _rod_highlighted(sel_frame, slot_xy):
+                # Stronger relative nudge (for locked pointer) + direct move (for unlocked cursor).
+                relative_camera(runtime.controller, int(round(vx * 1.4)), int(round(vy * 1.4)))
+                runtime.sleep(0.12)
+                sel_frame = runtime.capture()
+            if not _rod_highlighted(sel_frame, slot_xy):
+                runtime.controller.post_move(int(slot_xy[0]), int(slot_xy[1])).wait()
+                runtime.sleep(0.14)
+        finally:
+            if tab_held:
+                adapter.release_key(tool_vk)
+
+        runtime.sleep(0.42)
+        after_frame = runtime.capture()
+
+        # Fallback if tool-ring acts as a toggle wheel (still open after release): click the rod slot directly.
+        if runtime.find_text(("工具焕新", "工具换新"), roi=WHEEL_BADGE_ROI, frame=after_frame) is not None:
+            runtime.click(int(slot_xy[0]), int(slot_xy[1]), post_delay=0.42)
+            after_frame = runtime.capture()
+            if runtime.find_text(("工具焕新", "工具换新"), roi=WHEEL_BADGE_ROI, frame=after_frame) is not None:
+                runtime.controller.post_click_key(tool_vk).wait()
+                runtime.sleep(0.25)
+                after_frame = runtime.capture()
+
+        if vision.is_fishing_rod_equipped(after_frame):
+            runtime.log("检测到当前未手持钓竿，已自动通过工具轮盘切换为钓竿。")
+            return True
+
+    runtime.log("未能自动切换为钓竿，请确认工具轮盘中已有钓竿或手动切出钓竿后重试。")
+    return False

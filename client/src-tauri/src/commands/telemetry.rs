@@ -37,10 +37,10 @@ use super::AppConfigState;
 static TELEMETRY_GUARD: Mutex<Option<sentry::ClientInitGuard>> = Mutex::new(None);
 /// 最近一次初始化配置，供运行时重新开启使用。
 static TELEMETRY_CONFIG: Mutex<Option<TelemetryInitConfig>> = Mutex::new(None);
-/// 错误与运行诊断开关（崩溃、任务 Span、失败事件与截图）。
-static DIAGNOSTICS_ENABLED: AtomicBool = AtomicBool::new(true);
-/// 路线与坐标调优遥测开关（航点偏移、脱困与采集交互统计）。
-static ROUTE_TELEMETRY_ENABLED: AtomicBool = AtomicBool::new(true);
+/// 错误与运行诊断开关（崩溃、任务 Span、失败事件与截图）；默认关闭（opt-in）。
+static DIAGNOSTICS_ENABLED: AtomicBool = AtomicBool::new(false);
+/// 路线与坐标调优遥测开关（航点偏移、脱困与采集交互统计）；默认关闭（opt-in）。
+static ROUTE_TELEMETRY_ENABLED: AtomicBool = AtomicBool::new(false);
 /// 匿名机器 ID（计算一次后复用，同时作为 Sentry user.id）。
 static MACHINE_ID: OnceLock<String> = OnceLock::new();
 /// 进行中的运行遥测状态，按 instance_id 索引。
@@ -63,8 +63,8 @@ pub struct TelemetryInitConfig {
     pub dsn: String,
     /// 是否启用错误与运行诊断（用户 opt-in 且非调试版）。
     pub enabled: bool,
-    /// 是否启用路线与坐标调优遥测（默认开启）。
-    #[serde(default = "default_true")]
+    /// 是否启用路线与坐标调优遥测（默认关闭，且依赖主开关 enabled）。
+    #[serde(default)]
     pub route_telemetry_enabled: bool,
     /// release：MXU@<mxuVersion>+<appName>@<appVersion>。
     pub release: String,
@@ -289,17 +289,18 @@ const fn default_sample_rate() -> f32 {
     1.0
 }
 
-const fn default_true() -> bool {
-    true
-}
-
+/// 仅在主开关 `enabled` 开启时允许初始化/保持 Sentry 客户端，
+/// 避免仅残留 `route_telemetry_enabled` 时保活 `auto_session_tracking` 与 panic hook。
 fn any_telemetry_enabled(config: &TelemetryInitConfig) -> bool {
-    config.enabled || config.route_telemetry_enabled
+    config.enabled
 }
 
 fn sync_feature_flags(config: &TelemetryInitConfig) {
     DIAGNOSTICS_ENABLED.store(config.enabled, Ordering::SeqCst);
-    ROUTE_TELEMETRY_ENABLED.store(config.route_telemetry_enabled, Ordering::SeqCst);
+    ROUTE_TELEMETRY_ENABLED.store(
+        config.enabled && config.route_telemetry_enabled,
+        Ordering::SeqCst,
+    );
 }
 
 fn pending_failure_workers() -> &'static PendingFailureWorkers {
@@ -316,9 +317,9 @@ pub fn is_diagnostics_active() -> bool {
     is_active() && DIAGNOSTICS_ENABLED.load(Ordering::Relaxed)
 }
 
-/// 路线与坐标调优遥测是否处于激活状态。
+/// 路线与坐标调优遥测是否处于激活状态（要求主开关同样处于激活状态）。
 pub fn is_route_telemetry_active() -> bool {
-    is_active() && ROUTE_TELEMETRY_ENABLED.load(Ordering::Relaxed)
+    is_diagnostics_active() && ROUTE_TELEMETRY_ENABLED.load(Ordering::Relaxed)
 }
 
 /// 每个进程首次加载失败时报告，绑定错误与失败后的独立诊断分开保留。
@@ -413,18 +414,18 @@ fn build_startup_config(app_config: &AppConfigState) -> Option<TelemetryInitConf
         .unwrap_or("0.0.0")
         .to_string();
 
-    // 用户开关缺省视为开启，与前端 `helpImproveSoftware ?? true` 一致
+    // 用户开关缺省视为关闭（opt-in），与前端 `helpImproveSoftware ?? false` 一致
     let (enabled, route_telemetry_enabled, channel) = {
         let config = app_config.config.lock().ok()?;
         let settings = config.get("settings");
         let enabled = settings
             .and_then(|s| s.get("helpImproveSoftware"))
             .and_then(|v| v.as_bool())
-            .unwrap_or(true);
+            .unwrap_or(false);
         let route_telemetry_enabled = settings
             .and_then(|s| s.get("helpImproveRouteTelemetry"))
             .and_then(|v| v.as_bool())
-            .unwrap_or(true);
+            .unwrap_or(false);
         let channel = settings
             .and_then(|s| s.get("mirrorChyan"))
             .and_then(|m| m.get("channel"))
@@ -546,21 +547,22 @@ pub fn telemetry_init(config: TelemetryInitConfig) {
 #[tauri::command]
 pub fn telemetry_set_enabled(enabled: bool, route_telemetry_enabled: Option<bool>) {
     let mut cached = TELEMETRY_CONFIG.lock().ok().and_then(|c| c.clone());
-    let route_enabled = route_telemetry_enabled.unwrap_or_else(|| {
+    let requested_route_enabled = route_telemetry_enabled.unwrap_or_else(|| {
         cached
             .as_ref()
             .map(|c| c.route_telemetry_enabled)
             .unwrap_or(ROUTE_TELEMETRY_ENABLED.load(Ordering::Relaxed))
     });
+    let effective_route_enabled = enabled && requested_route_enabled;
     DIAGNOSTICS_ENABLED.store(enabled, Ordering::SeqCst);
-    ROUTE_TELEMETRY_ENABLED.store(route_enabled, Ordering::SeqCst);
+    ROUTE_TELEMETRY_ENABLED.store(effective_route_enabled, Ordering::SeqCst);
     if let Some(cfg) = cached.as_mut() {
         cfg.enabled = enabled;
-        cfg.route_telemetry_enabled = route_enabled;
+        cfg.route_telemetry_enabled = effective_route_enabled;
         cache_config(cfg.clone());
     }
 
-    if enabled || route_enabled {
+    if enabled {
         // 已激活则无需重复初始化
         if is_active() {
             return;
@@ -804,7 +806,7 @@ fn evidence_isolated_for_ids<'a>(
 
 /// 整批运行开始：创建 Transaction，并记录本次使用的 controller。
 pub fn on_run_start(instance_id: &str, task_names: &[String], controller: Option<&ControllerInfo>) {
-    if !is_active() {
+    if !is_diagnostics_active() {
         return;
     }
 
@@ -907,7 +909,7 @@ pub fn begin_posting(instance_id: &str) -> Option<PostingGuard> {
 /// Span 上会带 MaaFW 的 task id。它是进程内自增计数器、跨用户没有可比性，
 /// 因此只作为 data 供人工比对用户日志包里的 `maafw.log`，不设成可搜索的 tag。
 pub fn on_task_start(instance_id: &str, maa_task_id: i64) {
-    if !is_active() {
+    if !is_diagnostics_active() {
         return;
     }
 
@@ -2366,4 +2368,86 @@ fn finish_run(instance_id: &str, forced_status: Option<SpanStatus>) {
         },
         || transaction.finish(),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn telemetry_init_config_defaults_route_telemetry_to_false() {
+        let cfg: TelemetryInitConfig = serde_json::from_value(json!({
+            "dsn": "https://public@example.ingest.sentry.io/1",
+            "enabled": false,
+            "release": "MXU@2.7.1+MaaPetit@0.1.6",
+            "environment": "production",
+            "tracing": false,
+            "tracesSampleRate": 0.0,
+            "appName": "MaaPetit",
+            "appVersion": "0.1.6",
+            "mxuVersion": "2.7.1"
+        }))
+        .expect("deserialize TelemetryInitConfig");
+        assert!(!cfg.route_telemetry_enabled);
+        assert!(!any_telemetry_enabled(&cfg));
+    }
+
+    #[test]
+    fn startup_config_defaults_both_switches_to_false() {
+        let state = AppConfigState::default();
+        *state.project_interface.lock().unwrap() = Some(json!({
+            "name": "MaaPetit",
+            "version": "0.1.6",
+            "telemetry": {
+                "sentry": {
+                    "dsn": "https://public@example.ingest.sentry.io/1"
+                }
+            }
+        }));
+        let cfg = build_startup_config(&state).expect("startup config present");
+        assert!(!cfg.enabled);
+        assert!(!cfg.route_telemetry_enabled);
+        assert!(!any_telemetry_enabled(&cfg));
+    }
+
+    #[test]
+    fn empty_dsn_skips_startup_config() {
+        let state = AppConfigState::default();
+        *state.project_interface.lock().unwrap() = Some(json!({
+            "name": "MaaPetit",
+            "version": "0.1.6",
+            "telemetry": { "sentry": { "dsn": "" } }
+        }));
+        assert!(build_startup_config(&state).is_none());
+    }
+
+    #[test]
+    fn disabling_main_switch_never_keeps_route_telemetry_alive() {
+        let cfg = TelemetryInitConfig {
+            dsn: "https://public@example.ingest.sentry.io/1".into(),
+            enabled: false,
+            route_telemetry_enabled: true,
+            release: "MXU@2.7.1+MaaPetit@0.1.6".into(),
+            environment: "production".into(),
+            tracing: false,
+            traces_sample_rate: 0.0,
+            node_trace_sample_rate: 0.0,
+            failure_attachments_sample_rate: 0.0,
+            app_name: "MaaPetit".into(),
+            app_version: "0.1.6".into(),
+            mxu_version: "2.7.1".into(),
+        };
+        assert!(!any_telemetry_enabled(&cfg));
+        sync_feature_flags(&cfg);
+        assert!(!DIAGNOSTICS_ENABLED.load(Ordering::SeqCst));
+        assert!(!ROUTE_TELEMETRY_ENABLED.load(Ordering::SeqCst));
+        assert!(!is_route_telemetry_active());
+
+        telemetry_set_enabled(false, Some(true));
+        assert!(!is_active());
+        assert!(!DIAGNOSTICS_ENABLED.load(Ordering::SeqCst));
+        assert!(!ROUTE_TELEMETRY_ENABLED.load(Ordering::SeqCst));
+        assert!(!is_route_telemetry_active());
+    }
 }

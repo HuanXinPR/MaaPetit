@@ -123,6 +123,36 @@
         }
       ]
     },
+    "Fishing_TargetQuality": {
+      "type": "select",
+      "label": "鱼影目标策略",
+      "description": "开启抛竿自动瞄准后生效；在海边定点垂钓时可优先瞄准金边高品质鱼影，视野无金边鱼时仍正常垂钓避免原地空等。",
+      "default_case": "all",
+      "cases": [
+        {
+          "name": "all",
+          "label": "全部鱼影（默认）",
+          "pipeline_override": {
+            "MaaPetit_Fishing": {
+              "custom_action_param": {
+                "target_quality": "all"
+              }
+            }
+          }
+        },
+        {
+          "name": "gold_priority",
+          "label": "优先金边高品质鱼影",
+          "pipeline_override": {
+            "MaaPetit_Fishing": {
+              "custom_action_param": {
+                "target_quality": "gold_priority"
+              }
+            }
+          }
+        }
+      ]
+    },
     "Fishing_AutoEat": {
       "type": "switch",
       "label": "饥饿值为 0 时自动吃食物",
@@ -186,9 +216,20 @@
     "CoastalFishing_MaxCatches": {
       "type": "select",
       "label": "计划钓获条数",
-      "description": "到达目标条数、背包已满或食物耗尽时自动安全停止；选择「无限巡逻」则会沿海岸往返持续钓鱼。",
-      "default_case": "50",
+      "description": "默认无限巡逻，沿海岸往返持续钓鱼直到背包已满或食物耗尽安全停止；也可改为固定目标条数。",
+      "default_case": "unlimited",
       "cases": [
+        {
+          "name": "unlimited",
+          "label": "无限巡逻（推荐，直到背包满或无食物）",
+          "pipeline_override": {
+            "MaaPetit_CoastalFishing": {
+              "custom_action_param": {
+                "max_catches": 0
+              }
+            }
+          }
+        },
         {
           "name": "20",
           "label": "20 条",
@@ -202,7 +243,7 @@
         },
         {
           "name": "50",
-          "label": "50 条（推荐）",
+          "label": "50 条",
           "pipeline_override": {
             "MaaPetit_CoastalFishing": {
               "custom_action_param": {
@@ -218,17 +259,6 @@
             "MaaPetit_CoastalFishing": {
               "custom_action_param": {
                 "max_catches": 100
-              }
-            }
-          }
-        },
-        {
-          "name": "unlimited",
-          "label": "无限巡逻（直到背包满或无食物）",
-          "pipeline_override": {
-            "MaaPetit_CoastalFishing": {
-              "custom_action_param": {
-                "max_catches": 0
               }
             }
           }
@@ -295,6 +325,137 @@
         }
       ]
     },
+    "CoastalFishing_TargetQuality": {
+      "type": "select",
+      "label": "鱼影目标策略",
+      "description": "控制海岸巡逻时的鱼影筛选策略：可照常全钓、优先瞄准金边高品质鱼影，或跳过普通鱼影仅钓金边高品质鱼。",
+      "default_case": "all",
+      "cases": [
+        {
+          "name": "all",
+          "label": "全部鱼影（默认）",
+          "pipeline_override": {
+            "MaaPetit_CoastalFishing": {
+              "custom_action_param": {
+                "target_quality": "all"
+              }
+            }
+          }
+        },
+        {
+          "name": "gold_priority",
+          "label": "优先金边高品质鱼影",
+          "pipeline_override": {
+            "MaaPetit_CoastalFishing": {
+              "custom_action_param": {
+                "target_quality": "gold_priority"
+              }
+            }
+          }
+        },
+        {
+          "name": "gold_only",
+          "label": "仅钓金边高品质鱼影",
+          "pipeline_override": {
+            "MaaPetit_CoastalFishing": {
+              "custom_action_param": {
+                "target_quality": "gold_only"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "CoastalFishing_PatrolMode": {
+      "type": "select",
+      "label": "巡逻交棒模式",
+      "description": "多任务串联循环时建议选「巡完一趟全海岸即结束」（支持环岛起点回访、2 次真尽头折返或限时兜底自动交棒下一任务）。",
+      "default_case": "unlimited",
+      "cases": [
+        {"name": "unlimited", "label": "持续巡逻（默认，按条数/满包/无食物停止）", "pipeline_override": {"MaaPetit_CoastalFishing": {"custom_action_param": {"patrol_mode": "unlimited"}}}},
+        {"name": "single_pass", "label": "巡完一趟全海岸即结束（推荐多任务循环）", "pipeline_override": {"MaaPetit_CoastalFishing": {"custom_action_param": {"patrol_mode": "single_pass"}}}},
+        {"name": "one_way", "label": "单程到海岸尽头即结束", "pipeline_override": {"MaaPetit_CoastalFishing": {"custom_action_param": {"patrol_mode": "one_way"}}}}
+      ]
+    },
+    "CoastalFishing_PatrolMinutes": {
+      "type": "select",
+      "label": "单趟限时兜底",
+      "description": "在「单趟 / 单程」模式下防止闭环海岸线长时间未交棒的最大巡逻时长。",
+      "default_case": "10",
+      "cases": [
+        {"name": "5", "label": "5 分钟", "pipeline_override": {"MaaPetit_CoastalFishing": {"custom_action_param": {"patrol_minutes": 5.0}}}},
+        {"name": "8", "label": "8 分钟", "pipeline_override": {"MaaPetit_CoastalFishing": {"custom_action_param": {"patrol_minutes": 8.0}}}},
+        {"name": "10", "label": "10 分钟（推荐）", "pipeline_override": {"MaaPetit_CoastalFishing": {"custom_action_param": {"patrol_minutes": 10.0}}}},
+        {"name": "15", "label": "15 分钟", "pipeline_override": {"MaaPetit_CoastalFishing": {"custom_action_param": {"patrol_minutes": 15.0}}}},
+        {"name": "20", "label": "20 分钟", "pipeline_override": {"MaaPetit_CoastalFishing": {"custom_action_param": {"patrol_minutes": 20.0}}}},
+        {"name": "0", "label": "不限时", "pipeline_override": {"MaaPetit_CoastalFishing": {"custom_action_param": {"patrol_minutes": 0.0}}}}
+      ]
+    },
+    "CoastalFishing_AutoReturnCoast": {
+      "type": "switch",
+      "label": "未在海边时自动寻路回海边",
+      "description": "启动 360° 扫视未见海面时，自动经地图追踪海边栈桥「艾莎莎尼」返回海岸（不触发对话）。",
+      "default_case": "Yes",
+      "cases": [
+        {"name": "Yes", "label": "开启（推荐）", "pipeline_override": {"MaaPetit_CoastalFishing": {"custom_action_param": {"auto_return_coast": true}}}},
+        {"name": "No", "label": "关闭", "pipeline_override": {"MaaPetit_CoastalFishing": {"custom_action_param": {"auto_return_coast": false}}}}
+      ]
+    },
+    "CoastalPickup_PatrolMode": {
+      "type": "select",
+      "label": "巡滩交棒模式",
+      "description": "多任务串联循环时建议选「单趟巡完沙滩即结束」，完成第 1 轮后跳过轮间等待直接交棒下一任务。",
+      "default_case": "scheduled",
+      "cases": [
+        {"name": "scheduled", "label": "定时循环模式（默认，按轮数与等待时长）", "pipeline_override": {"MaaPetit_CoastalPickup": {"custom_action_param": {"patrol_mode": "scheduled"}}}},
+        {"name": "single_pass", "label": "单趟巡完沙滩即结束（不等待，推荐多任务循环）", "pipeline_override": {"MaaPetit_CoastalPickup": {"custom_action_param": {"patrol_mode": "single_pass"}}}},
+        {"name": "one_way", "label": "单程到海岸尽头即结束（不等待）", "pipeline_override": {"MaaPetit_CoastalPickup": {"custom_action_param": {"patrol_mode": "one_way"}}}}
+      ]
+    },
+    "CoastalPickup_AutoReturnCoast": {
+      "type": "switch",
+      "label": "未在海边时自动寻路回海边",
+      "description": "启动 360° 扫视未见海岸时，自动经地图追踪海边「艾莎莎尼」返回海岸（不触发对话）。",
+      "default_case": "Yes",
+      "cases": [
+        {"name": "Yes", "label": "开启（推荐）", "pipeline_override": {"MaaPetit_CoastalPickup": {"custom_action_param": {"auto_return_coast": true}}}},
+        {"name": "No", "label": "关闭", "pipeline_override": {"MaaPetit_CoastalPickup": {"custom_action_param": {"auto_return_coast": false}}}}
+      ]
+    },
+    "RiverFishing_PatrolMode": {
+      "type": "select",
+      "label": "巡河交棒模式",
+      "description": "多任务串联循环时建议选「巡完一趟河流即结束」，往返折返 2 次或达到限时兜底后自动交棒下一任务。",
+      "default_case": "by_catches",
+      "cases": [
+        {"name": "by_catches", "label": "按钓获条数停止（默认）", "pipeline_override": {"MaaPetit_RiverFishing": {"custom_action_param": {"patrol_mode": "by_catches"}}}},
+        {"name": "single_pass", "label": "巡完一趟河流即结束（推荐多任务循环）", "pipeline_override": {"MaaPetit_RiverFishing": {"custom_action_param": {"patrol_mode": "single_pass"}}}},
+        {"name": "one_way", "label": "单程到河道尽头即结束", "pipeline_override": {"MaaPetit_RiverFishing": {"custom_action_param": {"patrol_mode": "one_way"}}}}
+      ]
+    },
+    "RiverFishing_PatrolMinutes": {
+      "type": "select",
+      "label": "单趟限时兜底",
+      "description": "在「单趟 / 单程」模式下巡河的最大时长兜底。",
+      "default_case": "8",
+      "cases": [
+        {"name": "5", "label": "5 分钟", "pipeline_override": {"MaaPetit_RiverFishing": {"custom_action_param": {"patrol_minutes": 5.0}}}},
+        {"name": "8", "label": "8 分钟（推荐）", "pipeline_override": {"MaaPetit_RiverFishing": {"custom_action_param": {"patrol_minutes": 8.0}}}},
+        {"name": "12", "label": "12 分钟", "pipeline_override": {"MaaPetit_RiverFishing": {"custom_action_param": {"patrol_minutes": 12.0}}}},
+        {"name": "15", "label": "15 分钟", "pipeline_override": {"MaaPetit_RiverFishing": {"custom_action_param": {"patrol_minutes": 15.0}}}},
+        {"name": "0", "label": "不限时", "pipeline_override": {"MaaPetit_RiverFishing": {"custom_action_param": {"patrol_minutes": 0.0}}}}
+      ]
+    },
+    "RiverFishing_AutoFindRiver": {
+      "type": "switch",
+      "label": "未在河边时自动向岛屿中央寻河",
+      "description": "在海边启动或未见内陆河面时自动背海向内陆行进（最多 28s），必要时备选追踪「房屋」首槽寻河，同时拒绝将大海误判为河流。",
+      "default_case": "Yes",
+      "cases": [
+        {"name": "Yes", "label": "开启（推荐）", "pipeline_override": {"MaaPetit_RiverFishing": {"custom_action_param": {"auto_find_river": true}}}},
+        {"name": "No", "label": "关闭", "pipeline_override": {"MaaPetit_RiverFishing": {"custom_action_param": {"auto_find_river": false}}}}
+      ]
+    },
     "Inspect_Tag": {
       "type": "input",
       "label": "采样标签",
@@ -313,6 +474,605 @@
           }
         }
       }
+    },
+    "CoastalPickup_Filter": {
+      "type": "select",
+      "label": "拾取目标过滤",
+      "description": "默认仅拾取碎贝壳（气泡显示「贝壳」）和珊瑚枝，自动跳过杂草、碎木、碎石与雪球等非目标物品。",
+      "default_case": "shell_coral",
+      "cases": [
+        {
+          "name": "shell_coral",
+          "label": "碎贝壳 + 珊瑚枝（推荐）",
+          "pipeline_override": {
+            "MaaPetit_CoastalPickup": {
+              "custom_action_param": {
+                "filter_mode": "shell_coral"
+              }
+            }
+          }
+        },
+        {
+          "name": "shell_only",
+          "label": "仅捡碎贝壳",
+          "pipeline_override": {
+            "MaaPetit_CoastalPickup": {
+              "custom_action_param": {
+                "filter_mode": "shell_only"
+              }
+            }
+          }
+        },
+        {
+          "name": "coral_only",
+          "label": "仅捡珊瑚枝",
+          "pipeline_override": {
+            "MaaPetit_CoastalPickup": {
+              "custom_action_param": {
+                "filter_mode": "coral_only"
+              }
+            }
+          }
+        },
+        {
+          "name": "all_coastal",
+          "label": "全部海岸可拾取物（仍屏蔽雪球）",
+          "pipeline_override": {
+            "MaaPetit_CoastalPickup": {
+              "custom_action_param": {
+                "filter_mode": "all_coastal"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "CoastalPickup_PatrolMin": {
+      "type": "select",
+      "label": "单轮巡滩时长",
+      "description": "每轮沿海岸线往返拾取的持续时间；选「持续巡滩」则单轮一直巡逻不进入等待。",
+      "default_case": "5",
+      "cases": [
+        {
+          "name": "2",
+          "label": "2 分钟",
+          "pipeline_override": {
+            "MaaPetit_CoastalPickup": {
+              "custom_action_param": {
+                "patrol_minutes": 2.0
+              }
+            }
+          }
+        },
+        {
+          "name": "3",
+          "label": "3 分钟",
+          "pipeline_override": {
+            "MaaPetit_CoastalPickup": {
+              "custom_action_param": {
+                "patrol_minutes": 3.0
+              }
+            }
+          }
+        },
+        {
+          "name": "5",
+          "label": "5 分钟（推荐）",
+          "pipeline_override": {
+            "MaaPetit_CoastalPickup": {
+              "custom_action_param": {
+                "patrol_minutes": 5.0
+              }
+            }
+          }
+        },
+        {
+          "name": "8",
+          "label": "8 分钟",
+          "pipeline_override": {
+            "MaaPetit_CoastalPickup": {
+              "custom_action_param": {
+                "patrol_minutes": 8.0
+              }
+            }
+          }
+        },
+        {
+          "name": "10",
+          "label": "10 分钟",
+          "pipeline_override": {
+            "MaaPetit_CoastalPickup": {
+              "custom_action_param": {
+                "patrol_minutes": 10.0
+              }
+            }
+          }
+        },
+        {
+          "name": "0",
+          "label": "持续巡滩（不等待）",
+          "pipeline_override": {
+            "MaaPetit_CoastalPickup": {
+              "custom_action_param": {
+                "patrol_minutes": 0.0
+              }
+            }
+          }
+        }
+      ]
+    },
+    "CoastalPickup_IntervalMin": {
+      "type": "select",
+      "label": "轮间等待时长",
+      "description": "每轮巡滩结束后等待海岸杂物刷新的间隔时间；等待期间不抢焦点，可自由切出窗口。",
+      "default_case": "30",
+      "cases": [
+        {
+          "name": "0",
+          "label": "不等待（立即下一轮）",
+          "pipeline_override": {
+            "MaaPetit_CoastalPickup": {
+              "custom_action_param": {
+                "interval_minutes": 0.0
+              }
+            }
+          }
+        },
+        {
+          "name": "10",
+          "label": "10 分钟",
+          "pipeline_override": {
+            "MaaPetit_CoastalPickup": {
+              "custom_action_param": {
+                "interval_minutes": 10.0
+              }
+            }
+          }
+        },
+        {
+          "name": "15",
+          "label": "15 分钟",
+          "pipeline_override": {
+            "MaaPetit_CoastalPickup": {
+              "custom_action_param": {
+                "interval_minutes": 15.0
+              }
+            }
+          }
+        },
+        {
+          "name": "30",
+          "label": "30 分钟（推荐）",
+          "pipeline_override": {
+            "MaaPetit_CoastalPickup": {
+              "custom_action_param": {
+                "interval_minutes": 30.0
+              }
+            }
+          }
+        },
+        {
+          "name": "60",
+          "label": "60 分钟",
+          "pipeline_override": {
+            "MaaPetit_CoastalPickup": {
+              "custom_action_param": {
+                "interval_minutes": 60.0
+              }
+            }
+          }
+        }
+      ]
+    },
+    "CoastalPickup_MaxCycles": {
+      "type": "select",
+      "label": "循环轮数",
+      "description": "到达指定轮数后自动结束；默认持续循环直到手动停止或背包已满。",
+      "default_case": "0",
+      "cases": [
+        {
+          "name": "1",
+          "label": "1 轮",
+          "pipeline_override": {
+            "MaaPetit_CoastalPickup": {
+              "custom_action_param": {
+                "max_cycles": 1
+              }
+            }
+          }
+        },
+        {
+          "name": "3",
+          "label": "3 轮",
+          "pipeline_override": {
+            "MaaPetit_CoastalPickup": {
+              "custom_action_param": {
+                "max_cycles": 3
+              }
+            }
+          }
+        },
+        {
+          "name": "6",
+          "label": "6 轮",
+          "pipeline_override": {
+            "MaaPetit_CoastalPickup": {
+              "custom_action_param": {
+                "max_cycles": 6
+              }
+            }
+          }
+        },
+        {
+          "name": "12",
+          "label": "12 轮",
+          "pipeline_override": {
+            "MaaPetit_CoastalPickup": {
+              "custom_action_param": {
+                "max_cycles": 12
+              }
+            }
+          }
+        },
+        {
+          "name": "0",
+          "label": "持续循环（默认）",
+          "pipeline_override": {
+            "MaaPetit_CoastalPickup": {
+              "custom_action_param": {
+                "max_cycles": 0
+              }
+            }
+          }
+        }
+      ]
+    },
+    "CoastalPickup_Offset": {
+      "type": "select",
+      "label": "沙滩巡逻路线偏移",
+      "description": "控制角色与深海分界线的基准距离；每次折返自动在 ±35px 间交替覆盖浪线与中滩双道。",
+      "default_case": "225",
+      "cases": [
+        {
+          "name": "185",
+          "label": "185px（贴近浪线）",
+          "pipeline_override": {
+            "MaaPetit_CoastalPickup": {
+              "custom_action_param": {
+                "beach_offset_px": 185.0
+              }
+            }
+          }
+        },
+        {
+          "name": "225",
+          "label": "225px（沙滩中线·双道往返，推荐）",
+          "pipeline_override": {
+            "MaaPetit_CoastalPickup": {
+              "custom_action_param": {
+                "beach_offset_px": 225.0
+              }
+            }
+          }
+        },
+        {
+          "name": "275",
+          "label": "275px（偏内陆沙滩）",
+          "pipeline_override": {
+            "MaaPetit_CoastalPickup": {
+              "custom_action_param": {
+                "beach_offset_px": 275.0
+              }
+            }
+          }
+        }
+      ]
+    },
+    "RiverFishing_MaxCatches": {
+      "type": "select",
+      "label": "计划钓获条数",
+      "description": "到达目标条数、背包已满或食物耗尽时自动安全停止；选「无限巡逻」则沿河道往返持续钓鱼。",
+      "default_case": "50",
+      "cases": [
+        {
+          "name": "10",
+          "label": "10 条",
+          "pipeline_override": {
+            "MaaPetit_RiverFishing": {
+              "custom_action_param": {
+                "max_catches": 10
+              }
+            }
+          }
+        },
+        {
+          "name": "20",
+          "label": "20 条",
+          "pipeline_override": {
+            "MaaPetit_RiverFishing": {
+              "custom_action_param": {
+                "max_catches": 20
+              }
+            }
+          }
+        },
+        {
+          "name": "50",
+          "label": "50 条（推荐）",
+          "pipeline_override": {
+            "MaaPetit_RiverFishing": {
+              "custom_action_param": {
+                "max_catches": 50
+              }
+            }
+          }
+        },
+        {
+          "name": "100",
+          "label": "100 条",
+          "pipeline_override": {
+            "MaaPetit_RiverFishing": {
+              "custom_action_param": {
+                "max_catches": 100
+              }
+            }
+          }
+        },
+        {
+          "name": "0",
+          "label": "无限巡逻（直到背包满或无食物）",
+          "pipeline_override": {
+            "MaaPetit_RiverFishing": {
+              "custom_action_param": {
+                "max_catches": 0
+              }
+            }
+          }
+        }
+      ]
+    },
+    "RiverFishing_NavMode": {
+      "type": "select",
+      "label": "出发前自动寻路",
+      "description": "默认原地河边启动并自动扫视找河；也可先通过地图追踪跑到河边附近的房屋、设施或友邻。",
+      "default_case": "none",
+      "cases": [
+        {
+          "name": "none",
+          "label": "原地河边启动（默认）",
+          "pipeline_override": {
+            "MaaPetit_RiverFishing": {
+              "custom_action_param": {
+                "nav_mode": "none"
+              }
+            }
+          }
+        },
+        {
+          "name": "house",
+          "label": "先去指定房屋附近",
+          "pipeline_override": {
+            "MaaPetit_RiverFishing": {
+              "custom_action_param": {
+                "nav_mode": "house"
+              }
+            }
+          }
+        },
+        {
+          "name": "facility",
+          "label": "先去指定设施附近",
+          "pipeline_override": {
+            "MaaPetit_RiverFishing": {
+              "custom_action_param": {
+                "nav_mode": "facility"
+              }
+            }
+          }
+        },
+        {
+          "name": "resident",
+          "label": "先去找指定友邻附近",
+          "pipeline_override": {
+            "MaaPetit_RiverFishing": {
+              "custom_action_param": {
+                "nav_mode": "resident"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "RiverFishing_NavTarget": {
+      "type": "input",
+      "label": "河边锚点名称",
+      "description": "当「出发前自动寻路」非原地启动时生效；留空将提示并直接尝试原地 360° 扫视找河。",
+      "inputs": [
+        {
+          "name": "nav_target",
+          "label": "锚点名称",
+          "default": ""
+        }
+      ],
+      "pipeline_override": {
+        "MaaPetit_RiverFishing": {
+          "custom_action_param": {
+            "nav_target": "{nav_target}"
+          }
+        }
+      }
+    },
+    "RiverFishing_AutoEat": {
+      "type": "switch",
+      "label": "饥饿值为 0 时自动吃食物",
+      "description": "巡河与抛竿前检测饥饿值，为 0 且快捷栏已配置食物时自动按 Z 补充；食物耗尽时安全停机。",
+      "default_case": "Yes",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "开启（推荐）",
+          "pipeline_override": {
+            "MaaPetit_RiverFishing": {
+              "custom_action_param": {
+                "auto_eat": true
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "关闭",
+          "pipeline_override": {
+            "MaaPetit_RiverFishing": {
+              "custom_action_param": {
+                "auto_eat": false
+              }
+            }
+          }
+        }
+      ]
+    },
+    "RiverFishing_RecordHarvest": {
+      "type": "switch",
+      "label": "OCR 统计渔获鱼名",
+      "description": "收竿与新图鉴气泡时自动识别并汇总钓获鱼类数量。",
+      "default_case": "Yes",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "开启（推荐）",
+          "pipeline_override": {
+            "MaaPetit_RiverFishing": {
+              "custom_action_param": {
+                "record_harvest": true
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "关闭",
+          "pipeline_override": {
+            "MaaPetit_RiverFishing": {
+              "custom_action_param": {
+                "record_harvest": false
+              }
+            }
+          }
+        }
+      ]
+    },
+    "BazaarFishing_MaxCatches": {
+      "type": "select",
+      "label": "计划钓获条数",
+      "description": "默认无限循环，围绕星空街市拱桥四个桥角点位按 H 形路线往返钓鱼，直到背包已满或食物耗尽安全停止。",
+      "default_case": "unlimited",
+      "cases": [
+        {
+          "name": "unlimited",
+          "label": "无限循环（推荐，直到背包满或无食物）",
+          "pipeline_override": {
+            "MaaPetit_BazaarBridgeFishing": {
+              "custom_action_param": {
+                "max_catches": 0
+              }
+            }
+          }
+        },
+        {
+          "name": "20",
+          "label": "20 条",
+          "pipeline_override": {
+            "MaaPetit_BazaarBridgeFishing": {
+              "custom_action_param": {
+                "max_catches": 20
+              }
+            }
+          }
+        },
+        {
+          "name": "50",
+          "label": "50 条",
+          "pipeline_override": {
+            "MaaPetit_BazaarBridgeFishing": {
+              "custom_action_param": {
+                "max_catches": 50
+              }
+            }
+          }
+        },
+        {
+          "name": "100",
+          "label": "100 条",
+          "pipeline_override": {
+            "MaaPetit_BazaarBridgeFishing": {
+              "custom_action_param": {
+                "max_catches": 100
+              }
+            }
+          }
+        }
+      ]
+    },
+    "BazaarFishing_AutoEat": {
+      "type": "switch",
+      "label": "饥饿值为 0 时自动吃食物",
+      "description": "每竿抛竿前检测右下角饥饿值，为 0 且已配置快捷食物时自动按 Z 补充；食物耗尽时安全停机。",
+      "default_case": "Yes",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "开启（推荐）",
+          "pipeline_override": {
+            "MaaPetit_BazaarBridgeFishing": {
+              "custom_action_param": {
+                "auto_eat": true
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "关闭",
+          "pipeline_override": {
+            "MaaPetit_BazaarBridgeFishing": {
+              "custom_action_param": {
+                "auto_eat": false
+              }
+            }
+          }
+        }
+      ]
+    },
+    "BazaarFishing_RecordHarvest": {
+      "type": "switch",
+      "label": "统计钓获鱼类名称",
+      "description": "收竿后识别获得物品提示与新图鉴对白中的鱼类名称，结束时在日志汇总本轮渔获。",
+      "default_case": "Yes",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "开启（推荐）",
+          "pipeline_override": {
+            "MaaPetit_BazaarBridgeFishing": {
+              "custom_action_param": {
+                "record_harvest": true
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "关闭",
+          "pipeline_override": {
+            "MaaPetit_BazaarBridgeFishing": {
+              "custom_action_param": {
+                "record_harvest": false
+              }
+            }
+          }
+        }
+      ]
     }
   },
   "task": [
@@ -332,6 +1092,7 @@
         "Fishing_MaxCasts",
         "Fishing_CastHold",
         "Fishing_AutoAim",
+        "Fishing_TargetQuality",
         "Fishing_AutoEat",
         "Fishing_RecordHarvest"
       ]
@@ -350,8 +1111,75 @@
       ],
       "option": [
         "CoastalFishing_MaxCatches",
+        "CoastalFishing_TargetQuality",
+        "CoastalFishing_PatrolMode",
+        "CoastalFishing_PatrolMinutes",
+        "CoastalFishing_AutoReturnCoast",
         "CoastalFishing_AutoEat",
         "CoastalFishing_RecordHarvest"
+      ]
+    },
+    {
+      "name": "fishing_river",
+      "label": "河流巡逻自动钓鱼",
+      "description": "专用于内陆河流与湖泊：支持白天翡翠淡水与夜间蓝青河道分割（与绿草/夜草分离），可选先通过地图追踪跑到河边房屋/设施/友邻，自动 360° 扫视找河、循河岸往返巡逻、识别暗色/金边/暗夜亮青河鱼并闭环瞄准抛竿收线。",
+      "group": [
+        "periodic"
+      ],
+      "default_check": false,
+      "entry": "MaaPetit_RiverFishing",
+      "controller": [
+        "petit_windows"
+      ],
+      "option": [
+        "RiverFishing_MaxCatches",
+        "RiverFishing_PatrolMode",
+        "RiverFishing_PatrolMinutes",
+        "RiverFishing_AutoFindRiver",
+        "RiverFishing_NavMode",
+        "RiverFishing_NavTarget",
+        "RiverFishing_AutoEat",
+        "RiverFishing_RecordHarvest"
+      ]
+    },
+    {
+      "name": "fishing_bazaar_bridge",
+      "label": "星空街市绕桥自动钓鱼",
+      "description": "站在星空街市拱桥入口或任一桥角石沿附近启动：自动切换鱼竿并压低至最低俯视视角，保留部分桥面作参照按 H 形在四个桥角点位反复巡航；针对街市运河专属识鱼并精准落点抛竿，自动收线防断线，过桥后自动掉头回正持续循环。",
+      "group": [
+        "periodic"
+      ],
+      "default_check": false,
+      "entry": "MaaPetit_BazaarBridgeFishing",
+      "controller": [
+        "petit_windows"
+      ],
+      "option": [
+        "BazaarFishing_MaxCatches",
+        "BazaarFishing_AutoEat",
+        "BazaarFishing_RecordHarvest"
+      ]
+    },
+    {
+      "name": "coastal_pickup",
+      "label": "定时捡贝壳和珊瑚枝",
+      "description": "站在海边沙滩后启动：自动压低至最俯视视角沿海岸线双道往返巡滩，走路期间零 OCR，仅在出现 [F] 拾取时识别地上悬浮气泡并精准捡取碎贝壳（贝壳）与珊瑚枝；支持定时轮间等待（等待期间可切出窗口）。",
+      "group": [
+        "periodic"
+      ],
+      "default_check": false,
+      "entry": "MaaPetit_CoastalPickup",
+      "controller": [
+        "petit_windows"
+      ],
+      "option": [
+        "CoastalPickup_Filter",
+        "CoastalPickup_PatrolMode",
+        "CoastalPickup_AutoReturnCoast",
+        "CoastalPickup_PatrolMin",
+        "CoastalPickup_IntervalMin",
+        "CoastalPickup_MaxCycles",
+        "CoastalPickup_Offset"
       ]
     },
     {

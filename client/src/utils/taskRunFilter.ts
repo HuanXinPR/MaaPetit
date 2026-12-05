@@ -1,7 +1,7 @@
 import type { SelectedTask } from '@/types/interface';
 
 export interface TaskRunFilterOptions {
-  /** 从此任务开始运行（包含该任务，忽略之前的任务） */
+  /** 从此任务开始运行（保留前置已启用任务以支持 Goto 回跳与外层列表循环，并强制包含该锚点任务） */
   startFromTaskId?: string;
   /** 仅运行指定任务 */
   singleTaskId?: string;
@@ -22,20 +22,13 @@ export function filterTasksForRun(
     return task ? [task] : [];
   }
 
-  let startIndex = 0;
   if (options?.startFromTaskId) {
-    const idx = tasks.findIndex((t) => t.id === options.startFromTaskId);
-    if (idx < 0) return [];
-    startIndex = idx;
+    const anchorExists = tasks.some((t) => t.id === options.startFromTaskId);
+    if (!anchorExists) return [];
+    // 保留完整已启用任务列表并强制包含锚点，具体起始位置由后端 `start_from_index` 控制，
+    // 以便从 #X 启动后遇到 Goto 回跳或开启列表循环时能正确回到 #1。
+    return tasks.filter((t) => t.id === options.startFromTaskId || isTaskSelectedForRun(t));
   }
 
-  const sliced = tasks.slice(startIndex);
-  if (sliced.length === 0) return [];
-
-  if (options?.startFromTaskId) {
-    const [anchor, ...rest] = sliced;
-    return [anchor, ...rest.filter(isTaskSelectedForRun)];
-  }
-
-  return sliced.filter(isTaskSelectedForRun);
+  return tasks.filter(isTaskSelectedForRun);
 }

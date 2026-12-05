@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::process::Child;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -166,6 +166,43 @@ pub enum TaskStatus {
     Failed,
 }
 
+/// 队列外层循环配置（同时兼容 `snake_case` 与 `camelCase` 字段名）
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct LoopConfig {
+    /// 是否启用队列循环
+    pub enabled: bool,
+    /// 循环总轮数：`0` 表示无限循环，`1..=999` 表示指定总轮数
+    pub count: u32,
+    /// 每轮结束后的等待间隔（秒，0..=86400）
+    #[serde(alias = "intervalSecs")]
+    pub interval_secs: u64,
+    /// 遇到任务失败时是否立即停止循环
+    #[serde(alias = "stopOnError")]
+    pub stop_on_error: bool,
+    /// 第 2 轮及之后外层循环的起始任务下标（0-based，用于跳过首轮已执行的前置任务）
+    #[serde(alias = "loopStartIndex")]
+    pub loop_start_index: usize,
+}
+
+impl LoopConfig {
+    /// 限幅校验，防止异常大值导致溢出或超长等待
+    pub fn sanitized(&self) -> Self {
+        Self {
+            enabled: self.enabled,
+            count: self.count.min(999),
+            interval_secs: self.interval_secs.min(86_400),
+            stop_on_error: self.stop_on_error,
+            loop_start_index: self.loop_start_index,
+        }
+    }
+
+    /// 计算第 2 轮及之后外层循环的起始 `pc`（钳制在合法任务下标内）
+    pub fn next_loop_pc(&self, task_count: usize) -> usize {
+        self.loop_start_index.min(task_count.saturating_sub(1))
+    }
+}
+
 /// 任务运行状态（后端管理，作为单一真相来源）
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TaskRunState {
@@ -179,6 +216,12 @@ pub struct TaskRunState {
     pub current_task_index: usize,
     /// 实例级整体状态（None/"Running"/"Succeeded"/"Failed"）
     pub overall_status: Option<String>,
+    /// 当前第几轮（1-based；未开启外层循环且无跳转时为 1，空闲为 0）
+    #[serde(default)]
+    pub loop_count: u32,
+    /// 最大循环轮数：`Some(0)` 表无限，`Some(n)` 表共 `n` 轮，`None` 表不循环
+    #[serde(default)]
+    pub max_loops: Option<u32>,
 }
 
 /// 实例运行时状态（用于前端查询）
@@ -226,20 +269,54 @@ pub struct InstanceRuntime {
     pub stop_started_at: Option<Instant>,
     /// 任务运行状态（后端管理，单一真相来源）
     pub task_run_state: TaskRunState,
+    /// 后台 `pc` 步进调度器是否处于运行态（覆盖 Goto 等待与轮间休息间隙）
+    pub scheduler_running: bool,
+    /// 用于毫秒级打断调度器 `sleep` 的取消通知器
+    pub scheduler_cancel: Option<Arc<tokio::sync::Notify>>,
+}
+
+impl InstanceRuntime {
+    /// 统一运行态判定：包含后台 `pc` 调度器（含等待/休息间隙）与 C++ `Tasker` 实时状态。
+    pub fn is_busy(&self) -> bool {
+        self.scheduler_running || self.tasker.as_ref().is_some_and(|t| t.running())
+    }
 }
 
 impl Drop for InstanceRuntime {
     fn drop(&mut self) {
-        // 断开并销毁所有 agent
-        for client in &self.agent_clients {
-            let _ = client.disconnect();
+        if let Some(cancel) = self.scheduler_cancel.take() {
+            cancel.notify_waiters();
         }
-        self.agent_clients.clear();
-
-        // 终止并回收所有 agent 子进程
+        self.scheduler_running = false;
+        let was_running = self.tasker.as_ref().is_some_and(|t| t.running());
+        if was_running {
+            if let Some(tasker) = self.tasker.as_ref() {
+                let _ = tasker.post_stop();
+            }
+        }
+        // 先终止并回收所有 agent 子进程以断开 RPC 管道，避免 Tasker 活跃时析构 AgentClient 触发 0xc0000409
         for mut child in self.agent_children.drain(..) {
             let _ = child.kill();
             let _ = child.wait();
+        }
+        if was_running {
+            let wait_end = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while std::time::Instant::now() < wait_end
+                && self.tasker.as_ref().is_some_and(|t| t.running())
+            {
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(120));
+        }
+
+        let clients = std::mem::take(&mut self.agent_clients);
+        if self.tasker.as_ref().is_some_and(|t| t.running()) {
+            std::mem::forget(clients);
+        } else {
+            for client in &clients {
+                let _ = client.disconnect();
+            }
+            drop(clients);
         }
 
         if let Some(tasker) = self.tasker.take() {
@@ -425,23 +502,6 @@ pub struct VersionCheckResult {
     pub is_compatible: bool,
 }
 
-/// changes.json 结构
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ChangesJson {
-    #[serde(default)]
-    pub maapetit_patch: Option<u32>,
-    #[serde(default)]
-    pub added: Vec<String>,
-    #[serde(default)]
-    pub deleted: Vec<String>,
-    #[serde(default)]
-    pub modified: Vec<String>,
-    #[serde(default)]
-    pub added_dir: Vec<String>,
-    #[serde(default)]
-    pub deleted_dir: Vec<String>,
-}
-
 /// 下载进度事件数据
 #[derive(Clone, Serialize)]
 pub struct DownloadProgressEvent {
@@ -471,26 +531,6 @@ pub struct SystemInfo {
     pub os_version: String,
     pub arch: String,
     pub tauri_version: String,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct GitHubAsset {
-    pub name: String,
-    pub browser_download_url: String,
-    pub size: u64,
-    #[serde(default)]
-    pub digest: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct GitHubRelease {
-    pub tag_name: String,
-    pub name: String,
-    pub body: Option<String>,
-    pub prerelease: bool,
-    #[serde(default)]
-    pub draft: bool,
-    pub assets: Vec<GitHubAsset>,
 }
 
 /// WebView2 目录信息

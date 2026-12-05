@@ -1,21 +1,21 @@
 //! 下载相关命令
 //!
-//! 提供流式文件下载功能，支持进度回调和取消
+//! 自动更新下载与镜像测速已彻底移除；仅保留受严格 URL 白名单约束的流式下载（供 VC++ 运行库安装引导使用）及取消命令。
 
-use log::{error, info, warn};
+use log::{error, info};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use tauri::Emitter;
 
-use super::types::GitHubRelease;
-use super::update_mirrors::{self, AssetIntegrity};
-use reqwest::header::{ACCEPT, AUTHORIZATION};
-
 use super::types::{DownloadProgressEvent, DownloadResult};
 use super::update::move_to_old_folder;
-use super::utils::build_user_agent;
+use super::utils::{build_user_agent, get_app_data_dir};
+
+const DOWNLOAD_DISABLED_ERROR: &str = "自动更新下载已禁用";
+const VCREDIST_ALLOWED_HOST: &str = "aka.ms";
+const VCREDIST_PATH_PREFIX: &str = "/vs/17/release/vc_redist.";
 
 /// 进度上报任务的守卫，在函数任意返回路径上都能确保发送停止信号
 struct ProgressEmitterGuard(Option<tokio::sync::oneshot::Sender<()>>);
@@ -60,59 +60,110 @@ static DOWNLOAD_CANCELLED: AtomicBool = AtomicBool::new(false);
 /// 当前下载的 session ID，用于区分不同的下载任务
 static CURRENT_DOWNLOAD_SESSION: AtomicU64 = AtomicU64::new(0);
 
-/// 获取 GitHub Release 列表，支持可选的 PAT 和代理。
-#[tauri::command]
-pub async fn get_github_releases(
-    owner: String,
-    repo: String,
-    github_pat: Option<String>,
-    proxy_url: Option<String>,
-) -> Result<Vec<GitHubRelease>, String> {
-    let url = format!(
-        "https://api.github.com/repos/{}/{}/releases?per_page=100",
-        owner, repo
-    );
+/// 校验下载 URL 是否命中微软 VC++ 运行库官方白名单。
+///
+/// 在 `Url::parse` 规范化路径前先拦截 `..`、`\` 与百分号编码的路径分隔/穿越序列，
+/// 防止利用 URL 归一化绕过前缀校验。
+fn validate_download_url(raw_url: &str) -> Result<reqwest::Url, String> {
+    let lower = raw_url.to_ascii_lowercase();
+    if lower.contains("..")
+        || lower.contains('\\')
+        || lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+    {
+        return Err(DOWNLOAD_DISABLED_ERROR.into());
+    }
 
-    let official_repository = format!("{owner}/{repo}") == update_mirrors::CONFIG.repository;
-    let mut sources = vec![url.clone()];
-    if official_repository {
-        sources.extend(update_mirrors::metadata_mirrors(&url));
+    let parsed = reqwest::Url::parse(raw_url).map_err(|_| DOWNLOAD_DISABLED_ERROR.to_string())?;
+    if parsed.scheme() != "https"
+        || parsed.host_str() != Some(VCREDIST_ALLOWED_HOST)
+        || parsed.port().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(DOWNLOAD_DISABLED_ERROR.into());
     }
-    let mut errors = Vec::new();
-    for (index, source) in sources.iter().enumerate() {
-        // Credentials and the user's network proxy belong only to GitHub itself.
-        let result = fetch_releases(
-            source,
-            if index == 0 {
-                github_pat.as_deref()
-            } else {
-                None
-            },
-            if index == 0 {
-                proxy_url.as_deref()
-            } else {
-                None
-            },
-        )
-        .await;
-        match result {
-            Ok(releases)
-                if releases
-                    .iter()
-                    .any(|release| !release.draft && !release.assets.is_empty()) =>
-            {
-                info!("[检查更新] 线路可用: {}", source);
-                update_mirrors::remember(&releases);
-                return Ok(releases);
-            }
-            Ok(_) => errors.push(format!("{source}: 未找到发布包")),
-            Err(error) => {
-                warn!("[检查更新] 线路失败: {}: {}", source, error);
-                errors.push(format!("{source}: {error}"));
-            }
-        }
+
+    let Some(suffix) = parsed.path().strip_prefix(VCREDIST_PATH_PREFIX) else {
+        return Err(DOWNLOAD_DISABLED_ERROR.into());
+    };
+    if suffix.is_empty()
+        || suffix.starts_with('.')
+        || !suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return Err(DOWNLOAD_DISABLED_ERROR.into());
     }
-    Err(format!("所有更新线路均不可用: {}", errors.join("; ")))
+
+    Ok(parsed)
+}
+
+fn is_allowed_redirect_url(url: &reqwest::Url) -> bool {
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+    {
+        return false;
+    }
+    let Some(host) = url.host_str().map(|h| h.to_ascii_lowercase()) else {
+        return false;
+    };
+    host == "aka.ms"
+        || host == "microsoft.com"
+        || host.ends_with(".microsoft.com")
+        || host.ends_with(".msecnd.net")
+}
+
+fn validate_save_path_in_cache(
+    save_path: &str,
+    cache_root: &std::path::Path,
+) -> Result<PathBuf, String> {
+    use std::path::Component;
+
+    let raw = std::path::Path::new(save_path);
+    if save_path.trim().is_empty()
+        || raw.components().any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err("下载保存路径非法，必须位于应用 cache 目录内".into());
+    }
+    let file_name = raw
+        .file_name()
+        .filter(|n| !n.is_empty() && *n != "." && *n != "..")
+        .ok_or_else(|| "下载保存路径缺少有效文件名".to_string())?
+        .to_os_string();
+    let parent = raw
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| "下载保存路径必须位于应用 cache 目录内".to_string())?;
+
+    std::fs::create_dir_all(cache_root).map_err(|e| format!("无法创建缓存目录: {}", e))?;
+    let canon_cache =
+        std::fs::canonicalize(cache_root).map_err(|e| format!("无法解析缓存目录: {}", e))?;
+
+    // 在创建任何子目录前，先确认最近已存在的祖先目录已在 cache_root 之内
+    let mut probe = parent;
+    while !probe.exists() {
+        probe = probe
+            .parent()
+            .ok_or_else(|| "下载保存路径必须位于应用 cache 目录内".to_string())?;
+    }
+    let canon_probe =
+        std::fs::canonicalize(probe).map_err(|e| format!("无法解析保存目录: {}", e))?;
+    if !canon_probe.starts_with(&canon_cache) {
+        return Err("下载保存路径越界，仅允许写入应用 cache 目录".into());
+    }
+    std::fs::create_dir_all(parent).map_err(|e| format!("无法创建目录: {}", e))?;
+    let canon_parent =
+        std::fs::canonicalize(parent).map_err(|e| format!("无法解析保存目录: {}", e))?;
+    if !canon_parent.starts_with(&canon_cache) {
+        return Err("下载保存路径越界，仅允许写入应用 cache 目录".into());
+    }
+    Ok(canon_parent.join(file_name))
 }
 
 fn build_http_client(
@@ -121,10 +172,20 @@ fn build_http_client(
     timeout: std::time::Duration,
     read_timeout: Option<std::time::Duration>,
 ) -> Result<reqwest::Client, String> {
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            attempt.error("重定向次数过多")
+        } else if is_allowed_redirect_url(attempt.url()) {
+            attempt.follow()
+        } else {
+            attempt.error("拒绝重定向到非官方 HTTPS 地址")
+        }
+    });
     let mut builder = reqwest::Client::builder()
         .user_agent(build_user_agent())
         .connect_timeout(connect_timeout)
         .timeout(timeout)
+        .redirect(redirect_policy)
         .no_proxy();
     if let Some(rt) = read_timeout {
         builder = builder.read_timeout(rt);
@@ -144,76 +205,7 @@ fn build_http_client(
         .map_err(|e| format!("创建 HTTP 客户端失败: {}", e))
 }
 
-async fn fetch_releases(
-    url: &str,
-    github_pat: Option<&str>,
-    proxy_url: Option<&str>,
-) -> Result<Vec<GitHubRelease>, String> {
-    let client = build_http_client(
-        proxy_url,
-        std::time::Duration::from_secs(3),
-        std::time::Duration::from_secs(10),
-        None,
-    )?;
-    let mut request = client
-        .get(url)
-        .header(ACCEPT, "application/vnd.github+json");
-    if let Some(pat) = github_pat.filter(|s| !s.trim().is_empty()) {
-        request = request.header(AUTHORIZATION, format!("Bearer {}", pat.trim()));
-    }
-    let response = request
-        .send()
-        .await
-        .map_err(|e| e.to_string())?
-        .error_for_status()
-        .map_err(|e| e.to_string())?;
-    // A mirror index contains only release metadata, never full file manifests.
-    if response.content_length().unwrap_or(0) > 8 * 1024 * 1024 {
-        return Err("版本索引过大".into());
-    }
-    response
-        .json()
-        .await
-        .map_err(|e| format!("版本索引无效: {e}"))
-}
-
-/// 根据版本号获取 GitHub Release，供 Mirror酱查询版本后的下载流程复用。
-#[tauri::command]
-pub async fn get_github_release_by_version(
-    owner: String,
-    repo: String,
-    target_version: String,
-    github_pat: Option<String>,
-    proxy_url: Option<String>,
-) -> Result<Option<GitHubRelease>, String> {
-    let releases = get_github_releases(owner, repo, github_pat, proxy_url).await?;
-    let normalize = |v: &str| {
-        v.trim_start_matches(|c| c == 'v' || c == 'V')
-            .to_lowercase()
-    };
-    let target_normalized = normalize(&target_version);
-
-    for release in releases {
-        if !release.draft && normalize(&release.tag_name) == target_normalized {
-            info!(
-                "找到匹配的 Release: {} (tag: {})",
-                release.name, release.tag_name
-            );
-            return Ok(Some(release));
-        }
-    }
-    warn!("未找到匹配的 Release: target_version={}", target_version);
-    Ok(None)
-}
-
-/// 流式下载文件，支持进度回调和取消
-///
-/// 使用 reqwest 进行流式下载，直接写入文件而不经过内存缓冲，
-/// 解决 JavaScript 下载大文件时的性能问题
-///
-/// 返回 DownloadResult，包含 session_id 和实际保存路径
-/// 如果检测到重定向后的 URL 或 Content-Disposition 包含正确的文件名，
-/// 会使用该文件名保存（替换原始 save_path 的文件名部分）
+/// 流式下载文件（仅放行白名单内的微软 VC++ 运行库 URL，忽略任何自定义镜像参数）。
 #[tauri::command]
 pub async fn download_file(
     app: tauri::AppHandle,
@@ -222,222 +214,42 @@ pub async fn download_file(
     total_size: Option<u64>,
     proxy_url: Option<String>,
     expected_sha256: Option<String>,
+    custom_mirrors: Option<Vec<String>>,
+    custom_mirrors_only: Option<bool>,
 ) -> Result<DownloadResult, String> {
-    let session_id = CURRENT_DOWNLOAD_SESSION.fetch_add(1, Ordering::SeqCst) + 1;
-    DOWNLOAD_CANCELLED.store(false, Ordering::SeqCst);
-    let official_asset = update_mirrors::release_asset(&url);
-    let supplied_integrity = expected_sha256
+    // 先校验白名单与保存目录边界，防止未授权请求修改全局下载会话或写入 cache 之外的路径
+    let validated_url = validate_download_url(&url)?;
+    let _ = (custom_mirrors, custom_mirrors_only);
+    let cache_root = get_app_data_dir()?.join("cache");
+    let validated_save_path = validate_save_path_in_cache(&save_path, &cache_root)?;
+    let validated_save_str = validated_save_path
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .to_string();
+
+    let normalized_sha256 = expected_sha256
         .map(|hash| {
             if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
                 return Err("下载校验值无效".to_string());
             }
-            Ok(AssetIntegrity {
-                size: total_size.unwrap_or(0),
-                sha256: hash.to_ascii_lowercase(),
-            })
+            Ok(hash.to_ascii_lowercase())
         })
         .transpose()?;
-    let mut expected = update_mirrors::integrity(&url).or(supplied_integrity);
-    if official_asset.is_some() && expected.is_none() {
-        let (owner, repo) = update_mirrors::CONFIG.repository.split_once('/').unwrap();
-        let lookup = get_github_releases(owner.into(), repo.into(), None, proxy_url.clone());
-        tokio::select! {
-            _ = download_cancelled(session_id) => return Err("下载已取消".into()),
-            _ = lookup => {}
-        }
-        expected = update_mirrors::integrity(&url);
-    }
-    let mut sources = vec![url.clone()];
-    // Public mirrors require a published SHA-256; never install unchecked mirror data.
-    if expected.is_some() {
-        sources.extend(update_mirrors::download_mirrors(&url));
-    }
-    let mut candidates: Vec<_> = sources
-        .into_iter()
-        .map(|url| DownloadSource { url, speed: None })
-        .collect();
-    if official_asset.is_some()
-        && expected
-            .as_ref()
-            .is_some_and(|asset| asset.size > 1024 * 1024)
-        && candidates.len() > 1
-    {
-        let _ = app.emit(
-            "download-progress",
-            DownloadProgressEvent {
-                session_id,
-                source_name: "正在选择下载线路".into(),
-                downloaded_size: 0,
-                total_size: expected.as_ref().map_or(0, |asset| asset.size),
-                speed: 0,
-                progress: 0.0,
-            },
-        );
-        tokio::select! {
-            _ = download_cancelled(session_id) => return Err("下载已取消".into()),
-            _ = rank_download_sources(&mut candidates, &url, proxy_url.as_deref(), expected.as_ref().unwrap().size) => {}
-        }
-    }
-    let mut errors = Vec::new();
-    for (index, candidate) in candidates.iter().enumerate() {
-        let source = &candidate.url;
-        if is_download_cancelled(session_id) {
-            return Err("下载已取消".into());
-        }
-        let name = reqwest::Url::parse(source)
-            .ok()
-            .and_then(|url| url.host_str().map(str::to_owned))
-            .unwrap_or_default();
-        info!(
-            "[下载] 使用线路: {} ({}/{})",
-            name,
-            index + 1,
-            candidates.len()
-        );
-        let result = download_file_attempt(
-            app.clone(),
-            source.clone(),
-            save_path.clone(),
-            total_size,
-            if source == &url {
-                proxy_url.clone()
-            } else {
-                None
-            },
-            session_id,
-            expected.clone(),
-            official_asset.is_some(),
-            index + 1 < candidates.len(),
-            candidates.get(index + 1).and_then(|source| source.speed),
-        )
-        .await;
-        match result {
-            Ok(result) => return Ok(result),
-            Err(error) => {
-                if is_download_cancelled(session_id) {
-                    return Err("下载已取消".into());
-                }
-                // Disk errors cannot be repaired by changing the download source.
-                if ["无法创建", "写入", "磁盘", "刷新", "同步", "重命名"]
-                    .iter()
-                    .any(|prefix| error.starts_with(prefix))
-                {
-                    return Err(error);
-                }
-                warn!("[下载] 线路失败: {}: {}", name, error);
-                errors.push(format!("{name}: {error}"));
-            }
-        }
-    }
-    Err(format!("所有下载线路均不可用: {}", errors.join("; ")))
-}
 
-struct DownloadSource {
-    url: String,
-    speed: Option<u64>,
-}
+    let session_id = CURRENT_DOWNLOAD_SESSION.fetch_add(1, Ordering::SeqCst) + 1;
+    DOWNLOAD_CANCELLED.store(false, Ordering::SeqCst);
 
-/// Compare only GitHub and the free GH-Proxy nodes; paid-capacity backups stay last.
-async fn rank_download_sources(
-    sources: &mut [DownloadSource],
-    original: &str,
-    proxy: Option<&str>,
-    size: u64,
-) {
-    let count = 1 + update_mirrors::CONFIG.github_proxies.len();
-    let count = count.min(sources.len());
-    let speeds = futures_util::future::join_all(sources[..count].iter().map(|source| {
-        probe_download_speed(
-            &source.url,
-            if source.url == original { proxy } else { None },
-            size,
-        )
-    }))
-    .await;
-    for (source, speed) in sources[..count].iter_mut().zip(speeds) {
-        info!(
-            "[下载测速] {}: {:?} KiB/s",
-            source.url,
-            speed.map(|s| s / 1024)
-        );
-        source.speed = speed;
-    }
-    // A mirror must be at least 20% faster to displace GitHub. Stable sorting
-    // preserves configured fallback priority when probes fail or tie.
-    sources[..count].sort_by_key(|source| {
-        std::cmp::Reverse(
-            source
-                .speed
-                .unwrap_or(0)
-                .saturating_mul(if source.url == original { 120 } else { 100 }),
-        )
-    });
-}
-
-async fn probe_download_speed(url: &str, proxy: Option<&str>, size: u64) -> Option<u64> {
-    use futures_util::StreamExt;
-    use tokio::time::{Duration, Instant};
-
-    const SAMPLE: u64 = 512 * 1024;
-    // The outer deadline keeps partial samples from becoming reqwest errors.
-    let client =
-        build_http_client(proxy, Duration::from_secs(3), Duration::from_secs(7), None).ok()?;
-    let start = Instant::now();
-    let deadline = start + Duration::from_secs(6);
-    let response = tokio::time::timeout_at(
-        deadline,
-        client
-            .get(url)
-            .header("Range", format!("bytes=0-{}", SAMPLE - 1))
-            .send(),
+    info!("[下载] 开始下载白名单文件: {}", validated_url.as_str());
+    download_file_attempt(
+        app,
+        validated_url.to_string(),
+        validated_save_str,
+        total_size,
+        proxy_url,
+        session_id,
+        normalized_sha256,
     )
     .await
-    .ok()?
-    .ok()?;
-    if ![
-        reqwest::StatusCode::OK,
-        reqwest::StatusCode::PARTIAL_CONTENT,
-    ]
-    .contains(&response.status())
-        || response
-            .headers()
-            .get("content-type")
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.contains("text/") || value.contains("json"))
-    {
-        return None;
-    }
-    if response.status() == reqwest::StatusCode::PARTIAL_CONTENT {
-        let range = format!("bytes 0-{}/{size}", SAMPLE - 1);
-        if response
-            .headers()
-            .get("content-range")
-            .and_then(|value| value.to_str().ok())
-            != Some(range.as_str())
-        {
-            return None;
-        }
-    } else if response
-        .content_length()
-        .is_some_and(|length| length != size)
-    {
-        return None;
-    }
-    // Even servers ignoring Range are read only up to the sample limit. A slow
-    // but live stream can still provide a useful estimate when the deadline ends.
-    let mut stream = response.bytes_stream();
-    let mut bytes = 0u64;
-    loop {
-        match tokio::time::timeout_at(deadline, stream.next()).await {
-            Ok(Some(Ok(chunk))) => bytes += (chunk.len() as u64).min(SAMPLE - bytes),
-            Ok(Some(Err(_))) => return None,
-            Ok(None) | Err(_) => break,
-        }
-        if bytes >= SAMPLE {
-            break;
-        }
-    }
-    (bytes >= 32 * 1024).then(|| (bytes as f64 / start.elapsed().as_secs_f64().max(0.001)) as u64)
 }
 
 fn is_download_cancelled(session_id: u64) -> bool {
@@ -458,10 +270,7 @@ async fn download_file_attempt(
     total_size: Option<u64>,
     proxy_url: Option<String>,
     session_id: u64,
-    expected: Option<AssetIntegrity>,
-    fixed_filename: bool,
-    try_next_if_slow: bool,
-    next_source_speed: Option<u64>,
+    expected_sha256: Option<String>,
 ) -> Result<DownloadResult, String> {
     use futures_util::StreamExt;
     use std::io::Write;
@@ -469,12 +278,10 @@ async fn download_file_attempt(
 
     let save_path_obj = std::path::Path::new(&save_path);
 
-    // 确保目录存在
     if let Some(parent) = save_path_obj.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("无法创建目录: {}", e))?;
     }
 
-    // 构建 HTTP 客户端和请求
     if let Some(proxy) = proxy_url.as_deref().filter(|s| !s.is_empty()) {
         info!("[下载] 使用代理: {}", proxy);
     } else {
@@ -499,28 +306,12 @@ async fn download_file_attempt(
         return Err(format!("HTTP 错误: {}", response.status()));
     }
 
-    // 尝试从 Content-Disposition header 或最终 URL 提取文件名
-    if fixed_filename
-        && response
-            .headers()
-            .get("content-type")
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.contains("text/html"))
-    {
-        return Err("线路返回了网页".into());
-    }
-    let detected_filename = if fixed_filename {
-        None
-    } else {
-        extract_filename_from_response(&response)
-    };
+    let detected_filename = extract_filename_from_response(&response);
     if let Some(ref name) = detected_filename {
         info!("[下载] 检测到文件名: {}", name);
     }
 
-    // 确定实际保存路径
     let actual_save_path = if let Some(ref filename) = detected_filename {
-        // 使用检测到的文件名，保持原目录
         if let Some(parent) = save_path_obj.parent() {
             parent.join(filename).to_string_lossy().to_string()
         } else {
@@ -536,15 +327,8 @@ async fn download_file_attempt(
     let temp_path = format!("{}.{}.downloading", actual_save_path, session_id);
     let mut temp_guard = TempFileGuard::new(PathBuf::from(&temp_path));
 
-    // 获取文件大小
     let content_length = response.content_length();
-    let total = expected
-        .as_ref()
-        .map(|asset| asset.size)
-        .filter(|size| *size > 0)
-        .or(total_size)
-        .or(content_length)
-        .unwrap_or(0);
+    let total = total_size.or(content_length).unwrap_or(0);
 
     // 有界通道将网络读取与磁盘写入解耦：
     // - 下载循环纯异步，不阻塞 runtime，可全速消费 TCP 流
@@ -572,16 +356,12 @@ async fn download_file_attempt(
         Ok(())
     });
 
-    // 共享下载字节计数，用于独立的进度上报任务
+    // 共享下载字节计数，用于独立的进度上报任务（UI 采样允许最终一致，使用 Relaxed 避免热路径全序栅栏）
     let downloaded_shared = Arc::new(AtomicU64::new(0));
     let downloaded_for_emitter = downloaded_shared.clone();
 
-    // 启动独立任务定期上报进度，避免在下载循环中因 emit 阻塞导致”卡卡停停”
     let app_for_emitter = app.clone();
-    let source_name = reqwest::Url::parse(&url)
-        .ok()
-        .and_then(|url| url.host_str().map(str::to_owned))
-        .unwrap_or_default();
+    let source_name = VCREDIST_ALLOWED_HOST.to_string();
     let source_for_emitter = source_name.clone();
     let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
     let progress_guard = ProgressEmitterGuard(Some(stop_tx));
@@ -641,16 +421,10 @@ async fn download_file_attempt(
         }
     });
 
-    // 说明：downloaded_shared 仅用于进度上报的近实时采样，对 UI 来说允许“最终一致”，
-    // 因此这里使用 Relaxed 内存序即可，避免在热路径上引入不必要的全序栅栏。
-
-    // 流式下载
     let mut stream = response.bytes_stream();
     let mut downloaded: u64 = 0;
     let mut download_err: Option<String> = None;
 
-    let mut speed_window = tokio::time::Instant::now();
-    let mut window_bytes = 0u64;
     loop {
         let next = tokio::select! {
             _ = download_cancelled(session_id) => {
@@ -660,9 +434,7 @@ async fn download_file_attempt(
             chunk = stream.next() => chunk
         };
         let Some(chunk) = next else { break };
-        if DOWNLOAD_CANCELLED.load(Ordering::SeqCst)
-            || CURRENT_DOWNLOAD_SESSION.load(Ordering::SeqCst) != session_id
-        {
+        if is_download_cancelled(session_id) {
             info!("download_file cancelled (session {})", session_id);
             download_err = Some("下载已取消".to_string());
             break;
@@ -683,35 +455,9 @@ async fn download_file_attempt(
         }
         downloaded += len;
         downloaded_shared.store(downloaded, Ordering::Relaxed);
-        if try_next_if_slow && total > 1024 * 1024 && speed_window.elapsed().as_secs() >= 15 {
-            let speed = (downloaded - window_bytes) / speed_window.elapsed().as_secs().max(1);
-            let remaining_seconds = total.saturating_sub(downloaded) as f64 / speed.max(1) as f64;
-            let faster = next_source_speed.is_some_and(|next| {
-                next as f64 > speed as f64 * 1.5
-                    && 6.0 + total as f64 / (next.max(1) as f64) < remaining_seconds * 0.75
-            });
-            // Switching restarts the file. Include that cost and leave nearly
-            // completed downloads alone; unknown backups retain the old stall rule.
-            let stalled = next_source_speed.is_none()
-                && speed < 8 * 1024
-                && downloaded < total / 4
-                && speed_window.elapsed().as_secs() >= 30;
-            if remaining_seconds > 15.0 && (faster || stalled) {
-                download_err = Some("备用线路预计更快，切换下载线路".into());
-                break;
-            }
-            if next_source_speed.is_some() || speed_window.elapsed().as_secs() >= 30 {
-                speed_window = tokio::time::Instant::now();
-                window_bytes = downloaded;
-            }
-        }
     }
 
-    // 最后再检查一次取消标志
-    if download_err.is_none()
-        && (DOWNLOAD_CANCELLED.load(Ordering::SeqCst)
-            || CURRENT_DOWNLOAD_SESSION.load(Ordering::SeqCst) != session_id)
-    {
+    if download_err.is_none() && is_download_cancelled(session_id) {
         info!(
             "download_file cancelled before finalization (session {})",
             session_id
@@ -719,16 +465,13 @@ async fn download_file_attempt(
         download_err = Some("下载已取消".to_string());
     }
 
-    // 关闭发送端，通知写入线程所有数据已发送完毕
     drop(write_tx);
 
-    // 等待写入线程完成，确保文件句柄关闭后再进行重命名等后续操作
     let write_thread_result = write_handle
         .await
         .map_err(|e| format!("写入任务异常: {}", e))?;
 
     if let Some(err) = download_err {
-        // 写入线程通常持有更具体的 I/O 错误信息（如磁盘满），优先返回
         if let Err(write_err) = write_thread_result {
             return Err(write_err);
         }
@@ -739,7 +482,7 @@ async fn download_file_attempt(
     if total > 0 && downloaded != total {
         return Err(format!("下载大小不符: 预期 {total}，实际 {downloaded}"));
     }
-    if let Some(expected) = expected {
+    if let Some(expected_hash) = expected_sha256 {
         let path = temp_path.clone();
         let actual = tokio::task::spawn_blocking(move || -> Result<String, String> {
             use sha2::{Digest, Sha256};
@@ -761,7 +504,7 @@ async fn download_file_attempt(
         })
         .await
         .map_err(|e| format!("磁盘校验任务失败: {e}"))??;
-        if actual != expected.sha256 {
+        if actual != expected_hash {
             return Err("下载包 SHA-256 不符".into());
         }
         info!("[下载] SHA-256 校验通过");
@@ -770,7 +513,6 @@ async fn download_file_attempt(
         return Err("下载已取消".into());
     }
 
-    // 发送最终进度
     let _ = app.emit(
         "download-progress",
         DownloadProgressEvent {
@@ -783,12 +525,10 @@ async fn download_file_attempt(
         },
     );
 
-    // 将可能存在的旧文件移动到 old 文件夹
     if actual_save_path_obj.exists() {
         let _ = move_to_old_folder(actual_save_path_obj);
     }
 
-    // 重命名临时文件（使用异步版本避免阻塞 runtime 线程）
     tokio::fs::rename(&temp_path, &actual_save_path)
         .await
         .map_err(|e| format!("重命名文件失败: {}", e))?;
@@ -799,7 +539,6 @@ async fn download_file_attempt(
         downloaded, actual_save_path, session_id
     );
 
-    // 显式 drop progress_guard 以停止进度上报任务
     drop(progress_guard);
 
     Ok(DownloadResult {
@@ -809,37 +548,16 @@ async fn download_file_attempt(
     })
 }
 
-/// 取消下载
+/// 取消下载（仅置位取消标志，由活跃会话的 `TempFileGuard` 负责清理带 `session_id` 的临时文件）
 #[tauri::command]
 pub fn cancel_download(save_path: String) -> Result<(), String> {
     info!("cancel_download called for: {}", save_path);
-
-    // 设置取消标志，让下载循环退出
     DOWNLOAD_CANCELLED.store(true, Ordering::SeqCst);
-
-    // 同时尝试删除临时文件（如果已经创建）
-    let temp_path = format!("{}.downloading", save_path);
-    let path = std::path::Path::new(&temp_path);
-
-    if path.exists() {
-        if let Err(e) = std::fs::remove_file(path) {
-            // 文件可能正在被写入，记录警告但不报错
-            warn!("cancel_download: failed to remove {}: {}", temp_path, e);
-        } else {
-            info!("cancel_download: removed {}", temp_path);
-        }
-    }
-
     Ok(())
 }
 
-/// 从 HTTP 响应中提取文件名
-///
-/// 优先级：
-/// 1. Content-Disposition header 中的 filename
-/// 2. 最终 URL（重定向后）的路径部分
+/// 从 HTTP 响应中提取文件名（优先 Content-Disposition，其次重定向后最终 URL 路径）
 fn extract_filename_from_response(response: &reqwest::Response) -> Option<String> {
-    // 1. 尝试从 Content-Disposition header 提取
     if let Some(cd) = response.headers().get("content-disposition") {
         if let Ok(cd_str) = cd.to_str() {
             if let Some(filename) = parse_content_disposition(cd_str) {
@@ -850,17 +568,13 @@ fn extract_filename_from_response(response: &reqwest::Response) -> Option<String
         }
     }
 
-    // 2. 尝试从最终 URL 提取（重定向后的 URL）
     let final_url = response.url();
     let path = final_url.path();
 
-    // 获取路径的最后一部分
     if let Some(last_segment) = path.rsplit('/').next() {
         if !last_segment.is_empty() {
-            // URL 解码
             if let Ok(decoded) = urlencoding::decode(last_segment) {
                 let filename = decoded.to_string();
-                // 确保有扩展名，并清理文件名
                 if filename.contains('.') {
                     if let Some(safe) = sanitize_filename(&filename) {
                         return Some(safe);
@@ -874,23 +588,16 @@ fn extract_filename_from_response(response: &reqwest::Response) -> Option<String
 }
 
 /// 清理文件名，防止目录遍历攻击
-///
-/// - 移除路径分隔符（/ 和 \）
-/// - 移除 .. 片段
-/// - 只保留文件名部分
 fn sanitize_filename(filename: &str) -> Option<String> {
-    // 获取最后一个路径分隔符后的部分（处理 path/to/file.exe 或 path\to\file.exe）
     let name = filename
         .rsplit(|c| c == '/' || c == '\\')
         .next()
         .unwrap_or(filename);
 
-    // 过滤掉 .. 和空文件名
     if name.is_empty() || name == "." || name == ".." || name.starts_with("..") {
         return None;
     }
 
-    // 确保有扩展名
     if !name.contains('.') {
         return None;
     }
@@ -899,19 +606,11 @@ fn sanitize_filename(filename: &str) -> Option<String> {
 }
 
 /// 解析 Content-Disposition header 提取文件名（大小写不敏感）
-///
-/// 支持格式：
-/// - attachment; filename="example.exe"
-/// - attachment; filename=example.exe
-/// - attachment; filename*=UTF-8''%E4%B8%AD%E6%96%87.exe
-/// - Attachment; Filename="example.exe" (大小写变体)
 fn parse_content_disposition(header: &str) -> Option<String> {
     let header_lower = header.to_lowercase();
 
-    // 首先尝试 filename*=（RFC 5987 编码，优先级更高）
     if let Some(start) = header_lower.find("filename*=") {
         let rest = &header[start + 10..];
-        // 格式: UTF-8''encoded_filename 或 utf-8''encoded_filename
         if let Some(quote_pos) = rest.find("''") {
             let encoded = rest[quote_pos + 2..].split(';').next().unwrap_or("").trim();
             if let Ok(decoded) = urlencoding::decode(encoded) {
@@ -923,12 +622,9 @@ fn parse_content_disposition(header: &str) -> Option<String> {
         }
     }
 
-    // 然后尝试普通的 filename=（但要确保不是 filename*=）
-    // 查找 "filename=" 但排除 "filename*="
     let mut search_start = 0;
     while let Some(pos) = header_lower[search_start..].find("filename=") {
         let absolute_pos = search_start + pos;
-        // 检查是否是 filename*=（前一个字符是 *）
         if absolute_pos > 0 && header.as_bytes().get(absolute_pos - 1) == Some(&b'*') {
             search_start = absolute_pos + 9;
             continue;
@@ -949,4 +645,92 @@ fn parse_content_disposition(header: &str) -> Option<String> {
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        is_allowed_redirect_url, validate_download_url, validate_save_path_in_cache,
+        DOWNLOAD_DISABLED_ERROR,
+    };
+
+    #[test]
+    fn download_url_whitelist_allows_official_vcredist_and_rejects_others() {
+        for allowed in [
+            "https://aka.ms/vs/17/release/vc_redist.x64.exe",
+            "https://aka.ms/vs/17/release/vc_redist.x86.exe",
+            "https://aka.ms/vs/17/release/vc_redist.arm64.exe",
+        ] {
+            assert!(
+                validate_download_url(allowed).is_ok(),
+                "expected allowed URL: {allowed}"
+            );
+        }
+
+        for rejected in [
+            "https://github.com/MaaPetit/MaaPetit/releases/download/v0.1.8/MaaPetit.zip",
+            "https://ghproxy.net/https://aka.ms/vs/17/release/vc_redist.x64.exe",
+            "https://aka.ms.evil.example/vs/17/release/vc_redist.x64.exe",
+            "http://aka.ms/vs/17/release/vc_redist.x64.exe",
+            "https://user@aka.ms/vs/17/release/vc_redist.x64.exe",
+            "https://:pass@aka.ms/vs/17/release/vc_redist.x64.exe",
+            "https://aka.ms:8443/vs/17/release/vc_redist.x64.exe",
+            "https://aka.ms/vs/17/release/vc_redist.x64.exe/../../evil.exe",
+            "https://aka.ms/vs/17/release/sub/../vc_redist.x64.exe",
+            "https://aka.ms/vs/17/release/vc_redist.%2e%2e/evil.exe",
+            "https://aka.ms/vs/17/release/vc_redist.x64.exe%2f..%2fevil.exe",
+            "https://aka.ms/vs/17/release/vc_redist.x64.exe\\..\\evil.exe",
+            "https://aka.ms/vs/17/release/vc_redist.x64.exe/extra",
+            "https://aka.ms/vs/17/release/vc_redist.",
+            "https://aka.ms/vs/17/release/vc_redist.x64.exe?next=https://evil.example",
+            "https://aka.ms/other/path",
+            "not-a-url",
+            "",
+        ] {
+            let err = validate_download_url(rejected).expect_err(&format!(
+                "expected rejected URL: {rejected}"
+            ));
+            assert_eq!(err, DOWNLOAD_DISABLED_ERROR, "URL: {rejected}");
+        }
+    }
+
+    #[test]
+    fn redirect_policy_allows_only_microsoft_https_and_save_path_stays_in_cache() {
+        for ok in [
+            "https://aka.ms/vs/17/release/vc_redist.x64.exe",
+            "https://download.visualstudio.microsoft.com/download/pr/vc_redist.x64.exe",
+            "https://download.microsoft.com/download/vc_redist.x64.exe",
+            "https://az764295.vo.msecnd.net/vc_redist.x64.exe",
+        ] {
+            let u = reqwest::Url::parse(ok).unwrap();
+            assert!(is_allowed_redirect_url(&u), "expected allowed redirect: {ok}");
+        }
+        for bad in [
+            "http://download.visualstudio.microsoft.com/vc_redist.x64.exe",
+            "https://evilmicrosoft.com/vc_redist.x64.exe",
+            "https://github.com/architect9331/MaaPetit/releases/latest",
+            "https://download.microsoft.com:8443/vc_redist.x64.exe",
+            "https://user@download.microsoft.com/vc_redist.x64.exe",
+        ] {
+            let u = reqwest::Url::parse(bad).unwrap();
+            assert!(!is_allowed_redirect_url(&u), "expected blocked redirect: {bad}");
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "maapetit_dl_test_{}",
+            std::process::id()
+        ));
+        let cache = base.join("cache");
+        let outside = base.join("MaaPetit.exe");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&cache).unwrap();
+
+        let inside = cache.join("vc_redist.x64.exe");
+        assert!(validate_save_path_in_cache(&inside.to_string_lossy(), &cache).is_ok());
+        assert!(validate_save_path_in_cache(&outside.to_string_lossy(), &cache).is_err());
+        let traversal = cache.join("..").join("MaaPetit.exe");
+        assert!(validate_save_path_in_cache(&traversal.to_string_lossy(), &cache).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

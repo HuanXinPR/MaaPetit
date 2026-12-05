@@ -70,6 +70,8 @@ export interface SavedInstance {
   // 定时执行策略列表
   schedulePolicies?: SchedulePolicy[];
   preActions?: ActionConfig[];
+  // 队列循环执行设置
+  loopSettings?: import('./interface').LoopSettings;
   /** @deprecated 旧版单前置程序字段，仅用于向后兼容读取 */
   preAction?: LegacyActionConfig;
 }
@@ -98,6 +100,7 @@ export interface RecentlyClosedInstance {
   savedDevice?: SavedDeviceInfo;
   tasks: SavedTask[]; // 保存的任务配置
   schedulePolicies?: SchedulePolicy[]; // 定时执行策略
+  loopSettings?: import('./interface').LoopSettings; // 队列循环执行设置
   preActions?: ActionConfig[];
   /** @deprecated 旧版单前置程序字段，仅用于向后兼容读取 */
   preAction?: LegacyActionConfig;
@@ -115,6 +118,10 @@ export interface MirrorChyanSettings {
   cdkEncrypted?: string; // 加密后的 CDK（持久化用，XOR + Base64）
   channel: UpdateChannel; // 更新频道：stable(正式版) / beta(公测版)
   githubPat?: string; // GitHub Personal Access Token（支持 classic 和 fine-grained）
+  /** 用户自定义的 GitHub 镜像前缀列表（持久化在用户配置中，更新软件不会被覆盖） */
+  customMirrors?: string[];
+  /** 关闭并发测速与 GitHub 直连，仅按顺序使用用户填写的自定义镜像站 */
+  customMirrorsOnly?: boolean;
 }
 
 // 代理设置
@@ -171,7 +178,7 @@ export interface AppSettings {
   runResultWebhook?: string; // 运行结束后推送结果的地址
   hotkeys?: HotkeySettings; // 快捷键设置
   tcpCompatMode?: boolean; // 通信兼容模式，强制使用 TCP 而非 IPC
-  webServerEnabled?: boolean; // Web 服务器是否启用（默认 true，重启生效）
+  webServerEnabled?: boolean; // Web 服务器是否启用（默认 false，重启生效）
   allowLanAccess?: boolean; // Web UI 允许局域网访问（绑定 0.0.0.0，重启生效）
   webServerPort?: number; // Web 服务器监听端口（默认 12701，重启生效）
   minimizeToTray?: boolean; // 关闭时最小化到托盘（默认 false）
@@ -180,12 +187,10 @@ export interface AppSettings {
   autoStartRemovedInstanceName?: string; // 被删除的自动执行配置名称（用于提示用户）
   /** 前置动作轮询设备就绪后、连接前的额外延迟秒数（默认 5，仅通过编辑 mxu.json 修改） */
   preActionConnectDelaySec?: number;
-  /** 是否开启错误与运行诊断上报（帮助改进软件），默认 true；调试 / 开发版本强制关闭 */
+  /** 是否开启错误与运行诊断上报（帮助改进软件），默认 false；调试 / 开发版本强制关闭 */
   helpImproveSoftware?: boolean;
-  /** 是否开启路线与坐标调优数据上报（帮助改进软件），默认 true；调试 / 开发版本强制关闭 */
+  /** 是否开启路线与坐标调优数据上报（帮助改进软件），默认 false；调试 / 开发版本强制关闭 */
   helpImproveRouteTelemetry?: boolean;
-  /** 是否开启祝福闪光匿名统计上报（帮助改进软件），默认 true */
-  helpImproveBlessingStats?: boolean;
 }
 
 // MXU 配置文件完整结构
@@ -204,8 +209,6 @@ export interface MxuConfig {
   lastActiveInstanceId?: string;
   /** 是否已完成预设初始化（首次启动自动创建预设 tab） */
   presetInitialized?: boolean;
-  /** MaaPetit 默认页签布局版本，用于一次性更新默认预设。 */
-  nikkiPresetVersion?: number;
 }
 
 // 默认窗口大小
@@ -265,9 +268,9 @@ export const defaultConfig: MxuConfig = {
     lastLogCleanupAt: 0,
     windowSize: defaultWindowSize,
     mirrorChyan: defaultMirrorChyanSettings,
-    helpImproveSoftware: true,
-    helpImproveRouteTelemetry: true,
-    helpImproveBlessingStats: true,
+    helpImproveSoftware: false,
+    helpImproveRouteTelemetry: false,
+    webServerEnabled: false,
   },
 };
 

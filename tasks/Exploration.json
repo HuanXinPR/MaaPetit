@@ -295,6 +295,36 @@
           }
         }
       ]
+    },
+    "AssistRhythm": {
+      "type": "switch",
+      "label": "自动节奏挑战",
+      "description": "参加星空街市阿莱舞台「节奏挑战」时自动识别主持人动作并按节拍回放 A/W/D，不依赖音频、自适应曲速。",
+      "default_case": "No",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "开启",
+          "pipeline_override": {
+            "MaaPetit_Assist_Rhythm": {
+              "custom_action_param": {
+                "value": true
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "关闭",
+          "pipeline_override": {
+            "MaaPetit_Assist_Rhythm": {
+              "custom_action_param": {
+                "value": false
+              }
+            }
+          }
+        }
+      ]
     }
   }
 }

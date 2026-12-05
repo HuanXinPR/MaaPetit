@@ -5,7 +5,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCacheDir, joinPath } from '@/utils/paths';
 import { loggers } from '@/utils/logger';
-import { formatSize, formatSpeed } from './UpdateInfoCard';
+import { formatSize, formatSpeed } from '@/utils/format';
 
 const log = loggers.app;
 
@@ -73,13 +73,13 @@ export function VCRedistModal({ show, onClose }: VCRedistModalProps) {
 
       log.info(`开始下载 VC++ 运行库: ${vcredistUrl} -> ${downloadPath}`);
 
-      const sessionId = await invoke<number>('download_file', {
+      const downloadResult = await invoke<{ session_id: number }>('download_file', {
         url: vcredistUrl,
         savePath: downloadPath,
         totalSize: null,
       });
 
-      currentSessionId.current = sessionId;
+      currentSessionId.current = downloadResult.session_id;
       log.info('VC++ 运行库下载完成');
 
       // 2. 运行安装程序并等待

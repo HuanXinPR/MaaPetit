@@ -17,7 +17,6 @@ import {
   ChevronsLeft,
   ChevronsRight,
   PanelRightClose,
-  Bell,
   History,
   Share2,
   FileText,
@@ -36,11 +35,6 @@ type CloseConfirmData =
   | { type: 'multi'; ids: string[] }
   | null;
 
-const LazyUpdatePanel = lazy(async () => {
-  const module = await import('./UpdatePanel');
-  return { default: module.UpdatePanel };
-});
-
 const LazyRecentlyClosedPanel = lazy(async () => {
   const module = await import('./RecentlyClosedPanel');
   return { default: module.RecentlyClosedPanel };
@@ -58,7 +52,6 @@ export function TabBar() {
   }>({ isDragging: false, draggedIndex: -1, dragOverIndex: null });
   const [showRecentlyClosedPanel, setShowRecentlyClosedPanel] = useState(false);
   const tabRefs = useRef<Map<string, HTMLDivElement>>(new Map());
-  const bellButtonRef = useRef<HTMLButtonElement>(null);
   const recentlyClosedButtonRef = useRef<HTMLButtonElement>(null);
 
   const {
@@ -73,11 +66,7 @@ export function TabBar() {
     setTheme,
     setCurrentPage,
     projectInterface,
-    updateInfo,
     recentlyClosed,
-    downloadStatus,
-    showUpdateDialog,
-    setShowUpdateDialog,
     animatingTabIds,
     closingTabIds,
     removeAnimatingTabId,
@@ -97,11 +86,7 @@ export function TabBar() {
       setTheme: state.setTheme,
       setCurrentPage: state.setCurrentPage,
       projectInterface: state.projectInterface,
-      updateInfo: state.updateInfo,
       recentlyClosed: state.recentlyClosed,
-      downloadStatus: state.downloadStatus,
-      showUpdateDialog: state.showUpdateDialog,
-      setShowUpdateDialog: state.setShowUpdateDialog,
       animatingTabIds: state.animatingTabIds,
       closingTabIds: state.closingTabIds,
       removeAnimatingTabId: state.removeAnimatingTabId,
@@ -111,10 +96,6 @@ export function TabBar() {
     })),
   );
   const isMobile = useIsMobile();
-
-  // 使用全局状态控制更新面板显示
-  const showUpdatePanel = showUpdateDialog;
-  const setShowUpdatePanel = setShowUpdateDialog;
 
   const { state: menuState, showAt: showMenuAt, hide: hideMenu } = useContextMenu();
 
@@ -537,42 +518,6 @@ export function TabBar() {
       <div className="flex shrink-0 items-center gap-1.5 px-3">
         {/* 功能入口平时在右侧面板；面板收起时显示为图标 */}
         {rightPanelCollapsed && !isMobile && <AccountStatusActions compact />}
-        {/* 更新通知图标 - 有更新、正在下载或有错误时显示 */}
-        {(updateInfo?.hasUpdate || updateInfo?.errorCode || downloadStatus === 'downloading') && (
-          <button
-            ref={bellButtonRef}
-            onClick={() => setShowUpdatePanel(!showUpdatePanel)}
-            className={clsx(
-              'relative p-2 rounded-lg transition-colors',
-              showUpdatePanel ? 'bg-accent/10' : 'hover:bg-bg-hover',
-            )}
-            title={
-              updateInfo?.hasUpdate
-                ? t('mirrorChyan.newVersion')
-                : updateInfo?.errorCode
-                  ? t('mirrorChyan.checkFailed')
-                  : t('mirrorChyan.newVersion')
-            }
-          >
-            <Bell
-              className={clsx(
-                'w-5 h-5',
-                // 有错误码时用 warning 色，否则用 accent 色
-                updateInfo?.errorCode ? 'text-warning' : 'text-accent',
-                !showUpdatePanel && 'animate-bell-shake',
-              )}
-            />
-            {!showUpdatePanel && (
-              <span
-                className={clsx(
-                  'absolute top-1 right-1 w-2 h-2 rounded-full animate-pulse',
-                  // 有更新用 error 色（紧急），仅有错误用 warning 色（提示）
-                  updateInfo?.hasUpdate ? 'bg-error' : 'bg-warning',
-                )}
-              />
-            )}
-          </button>
-        )}
         {/* 最近关闭按钮 - 仅在有记录时显示 */}
         {recentlyClosed.length > 0 && (
           <button
@@ -614,13 +559,6 @@ export function TabBar() {
       {/* 右键菜单 */}
       {menuState.isOpen && (
         <ContextMenu items={menuState.items} position={menuState.position} onClose={hideMenu} />
-      )}
-
-      {/* 更新面板 */}
-      {showUpdatePanel && (
-        <Suspense fallback={null}>
-          <LazyUpdatePanel onClose={() => setShowUpdatePanel(false)} anchorRef={bellButtonRef} />
-        </Suspense>
       )}
 
       {/* 最近关闭面板 */}

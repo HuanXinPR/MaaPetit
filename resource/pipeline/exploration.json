@@ -14,7 +14,9 @@
     "action": "Custom",
     "custom_action": "maapetit.feature_settings",
     "custom_action_param": {
-      "mode": "first"
+      "mode": "first",
+      "skip_npc_menu": true,
+      "blacklist": ""
     }
   },
   "MaaPetit_Assist_Pickup": {
@@ -62,6 +64,13 @@
     }
   },
   "MaaPetit_Assist_AutoBug": {
+    "action": "Custom",
+    "custom_action": "maapetit.feature_settings",
+    "custom_action_param": {
+      "value": false
+    }
+  },
+  "MaaPetit_Assist_Rhythm": {
     "action": "Custom",
     "custom_action": "maapetit.feature_settings",
     "custom_action_param": {

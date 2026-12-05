@@ -111,6 +111,34 @@ NPC_GIFT_PREFERENCES: dict[str, dict[str, tuple[str, ...]]] = {
     "萨飞里": {"like": ("藤草", "棕色", "手套"), "dislike": ("浴缸",)},
 }
 
+# Verified resident OCR variant aliases (bidirectional lookup).
+# Sources: STAR_EXPRESS_NPCS, NPC_GIFT_PREFERENCES, dsk1D2A/planet-plugin, Xeraikexier/XerPLANETBot.
+RESIDENT_NAME_ALIASES: dict[str, tuple[str, ...]] = {
+    "萨飞里": ("萨菲里",),
+    "绵朵莉": ("棉朵莉",),
+    "缇卡": ("媞卡",),
+    "热贝尔": ("热贝儿",),
+}
+
+
+def resident_name_candidates(name: str) -> tuple[str, ...]:
+    """Return deduplicated resident name candidates (input first) with bidirectional OCR aliases."""
+    stripped = str(name or "").strip()
+    if not stripped:
+        return ()
+    ordered: list[str] = [stripped]
+
+    def _add(candidate: str) -> None:
+        if candidate and candidate not in ordered:
+            ordered.append(candidate)
+
+    for canonical, aliases in RESIDENT_NAME_ALIASES.items():
+        if stripped == canonical or stripped in aliases:
+            _add(canonical)
+            for alias in aliases:
+                _add(alias)
+    return tuple(ordered)
+
 # Official phone app labels (BMobilePhoneCfg slot 397 + BOpenStateCfg slot 525)
 PHONE_APPS: dict[str, tuple[str, ...]] = {
     "lemi_footprints": ("络米足迹", "每日足迹"),

@@ -471,6 +471,395 @@ pub async fn maa_find_adb_devices(
     find_adb_devices_impl(state.inner().clone()).await
 }
 
+#[derive(Debug, Clone)]
+struct DesktopWindowCandidate {
+    handle: u64,
+    class_name: String,
+    window_name: String,
+    visible: bool,
+    iconic: bool,
+    cloaked: bool,
+    client_width: i32,
+    client_height: i32,
+    window_rect: Option<[i32; 4]>,
+    primary_monitor: Option<bool>,
+    from_enum_windows: bool,
+}
+
+fn select_matching_desktop_windows<'a>(
+    candidates: &'a [DesktopWindowCandidate],
+    class_re: Option<&regex::Regex>,
+    window_re: Option<&regex::Regex>,
+) -> Vec<(usize, &'a DesktopWindowCandidate)> {
+    let mut matched: Vec<(usize, &DesktopWindowCandidate)> = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| {
+            if !w.visible {
+                return false;
+            }
+            if let Some(re) = class_re {
+                if !re.is_match(&w.class_name) {
+                    return false;
+                }
+            }
+            if let Some(re) = window_re {
+                if !re.is_match(&w.window_name) {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+
+    // 优先把可见、未跨虚拟桌面隐藏、未最小化且具备正常客户区尺寸的真实游戏窗口排在最前
+    matched.sort_by(|(idx_a, a), (idx_b, b)| {
+        let area_a = i64::from(a.client_width.max(0)) * i64::from(a.client_height.max(0));
+        let area_b = i64::from(b.client_width.max(0)) * i64::from(b.client_height.max(0));
+        let usable_a = a.client_width >= 320 && a.client_height >= 180;
+        let usable_b = b.client_width >= 320 && b.client_height >= 180;
+
+        a.cloaked
+            .cmp(&b.cloaked)
+            .then_with(|| a.iconic.cmp(&b.iconic))
+            .then_with(|| usable_b.cmp(&usable_a))
+            .then_with(|| area_b.cmp(&area_a))
+            .then_with(|| idx_a.cmp(idx_b))
+    });
+
+    matched
+}
+
+fn collect_near_miss_windows<'a>(
+    candidates: &'a [DesktopWindowCandidate],
+    class_re: Option<&regex::Regex>,
+    window_re: Option<&regex::Regex>,
+) -> Vec<&'a DesktopWindowCandidate> {
+    candidates
+        .iter()
+        .filter(|w| {
+            let class_hit = class_re.is_some_and(|re| re.is_match(&w.class_name));
+            let title_hit = window_re.is_some_and(|re| re.is_match(&w.window_name));
+            let class_lower = w.class_name.to_ascii_lowercase();
+            let title_lower = w.window_name.to_ascii_lowercase();
+            let keyword_hit = class_lower.contains("unity")
+                || class_lower.contains("unreal")
+                || title_lower.contains("petit")
+                || w.window_name.contains("星布谷地");
+            class_hit || title_hit || keyword_hit
+        })
+        .take(12)
+        .collect()
+}
+
+fn merge_window_candidates(
+    primary: Vec<DesktopWindowCandidate>,
+    fallback_toolkit: Vec<DesktopWindowCandidate>,
+) -> Vec<DesktopWindowCandidate> {
+    let mut merged = Vec::with_capacity(primary.len() + fallback_toolkit.len());
+    let mut seen = std::collections::HashSet::with_capacity(primary.len() + fallback_toolkit.len());
+    for item in primary.into_iter().chain(fallback_toolkit.into_iter()) {
+        if item.handle != 0 && seen.insert(item.handle) {
+            merged.push(item);
+        }
+    }
+    merged
+}
+
+#[cfg(target_os = "windows")]
+mod win32_window_probe {
+    use super::DesktopWindowCandidate;
+    use std::ffi::c_void;
+    use std::mem::size_of;
+
+    const MONITOR_DEFAULTTONEAREST: u32 = 2;
+    const MONITORINFOF_PRIMARY: u32 = 1;
+    const DWMWA_CLOAKED: u32 = 14;
+    const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MonitorInfo {
+        cb_size: u32,
+        rc_monitor: Rect,
+        rc_work: Rect,
+        dw_flags: u32,
+    }
+
+    impl Default for MonitorInfo {
+        fn default() -> Self {
+            Self {
+                cb_size: size_of::<MonitorInfo>() as u32,
+                rc_monitor: Rect::default(),
+                rc_work: Rect::default(),
+                dw_flags: 0,
+            }
+        }
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumWindows(
+            cb: unsafe extern "system" fn(*mut c_void, isize) -> i32,
+            lparam: isize,
+        ) -> i32;
+        fn EnumDisplayMonitors(
+            hdc: *mut c_void,
+            lprc_clip: *const Rect,
+            cb: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut Rect, isize) -> i32,
+            dw_data: isize,
+        ) -> i32;
+        fn IsWindow(hwnd: *mut c_void) -> i32;
+        fn IsWindowVisible(hwnd: *mut c_void) -> i32;
+        fn IsIconic(hwnd: *mut c_void) -> i32;
+        fn GetClassNameW(hwnd: *mut c_void, lp_class_name: *mut u16, n_max_count: i32) -> i32;
+        fn GetWindowTextLengthW(hwnd: *mut c_void) -> i32;
+        fn GetWindowTextW(hwnd: *mut c_void, lp_string: *mut u16, n_max_count: i32) -> i32;
+        fn GetWindowRect(hwnd: *mut c_void, lp_rect: *mut Rect) -> i32;
+        fn GetClientRect(hwnd: *mut c_void, lp_rect: *mut Rect) -> i32;
+        fn MonitorFromWindow(hwnd: *mut c_void, dw_flags: u32) -> *mut c_void;
+        fn GetMonitorInfoW(hmonitor: *mut c_void, lpmi: *mut MonitorInfo) -> i32;
+        fn SetThreadDpiAwarenessContext(dpi_context: isize) -> isize;
+    }
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmGetWindowAttribute(
+            hwnd: *mut c_void,
+            dw_attribute: u32,
+            pv_attribute: *mut c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+
+    struct PerMonitorDpiGuard {
+        prev: isize,
+    }
+
+    impl PerMonitorDpiGuard {
+        fn enter() -> Self {
+            let prev = unsafe {
+                SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+            };
+            Self { prev }
+        }
+    }
+
+    impl Drop for PerMonitorDpiGuard {
+        fn drop(&mut self) {
+            if self.prev != 0 {
+                unsafe {
+                    let _ = SetThreadDpiAwarenessContext(self.prev);
+                }
+            }
+        }
+    }
+
+    unsafe fn is_cloaked(hwnd: *mut c_void) -> bool {
+        let mut cloaked: u32 = 0;
+        let hr = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast::<c_void>(),
+            size_of::<u32>() as u32,
+        );
+        hr == 0 && cloaked != 0
+    }
+
+    unsafe fn monitor_info_for_hwnd(hwnd: *mut c_void) -> Option<(bool, Rect)> {
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if hmon.is_null() {
+            return None;
+        }
+        let mut mi = MonitorInfo::default();
+        if GetMonitorInfoW(hmon, &mut mi) == 0 {
+            return None;
+        }
+        Some(((mi.dw_flags & MONITORINFOF_PRIMARY) != 0, mi.rc_monitor))
+    }
+
+    unsafe fn read_window_candidate(hwnd: *mut c_void) -> DesktopWindowCandidate {
+        let mut class_buf = [0u16; 256];
+        let class_len = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
+        let class_name = if class_len > 0 {
+            String::from_utf16_lossy(&class_buf[..class_len as usize])
+        } else {
+            String::new()
+        };
+
+        let title_len = GetWindowTextLengthW(hwnd);
+        let window_name = if title_len > 0 {
+            let cap = (title_len as usize).saturating_add(1).min(1024);
+            let mut title_buf = vec![0u16; cap];
+            let copied = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), cap as i32);
+            if copied > 0 {
+                String::from_utf16_lossy(&title_buf[..copied as usize])
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+
+        let mut wrect = Rect::default();
+        let window_rect = if GetWindowRect(hwnd, &mut wrect) != 0 {
+            Some([wrect.left, wrect.top, wrect.right, wrect.bottom])
+        } else {
+            None
+        };
+
+        let mut crect = Rect::default();
+        let (client_width, client_height) = if GetClientRect(hwnd, &mut crect) != 0 {
+            (crect.right - crect.left, crect.bottom - crect.top)
+        } else {
+            (0, 0)
+        };
+
+        let primary_monitor = monitor_info_for_hwnd(hwnd).map(|(is_primary, _)| is_primary);
+
+        DesktopWindowCandidate {
+            handle: hwnd as usize as u64,
+            class_name,
+            window_name,
+            visible: IsWindowVisible(hwnd) != 0,
+            iconic: IsIconic(hwnd) != 0,
+            cloaked: is_cloaked(hwnd),
+            client_width,
+            client_height,
+            window_rect,
+            primary_monitor,
+            from_enum_windows: true,
+        }
+    }
+
+    unsafe extern "system" fn enum_windows_cb(hwnd: *mut c_void, lparam: isize) -> i32 {
+        if hwnd.is_null() || lparam == 0 {
+            return 1;
+        }
+        let out = &mut *(lparam as *mut Vec<DesktopWindowCandidate>);
+        out.push(read_window_candidate(hwnd));
+        1
+    }
+
+    unsafe extern "system" fn enum_monitors_cb(
+        hmon: *mut c_void,
+        _hdc: *mut c_void,
+        _rect: *mut Rect,
+        lparam: isize,
+    ) -> i32 {
+        if hmon.is_null() || lparam == 0 {
+            return 1;
+        }
+        let out = &mut *(lparam as *mut Vec<(bool, [i32; 4])>);
+        let mut mi = MonitorInfo::default();
+        if GetMonitorInfoW(hmon, &mut mi) != 0 {
+            out.push((
+                (mi.dw_flags & MONITORINFOF_PRIMARY) != 0,
+                [
+                    mi.rc_monitor.left,
+                    mi.rc_monitor.top,
+                    mi.rc_monitor.right,
+                    mi.rc_monitor.bottom,
+                ],
+            ));
+        }
+        1
+    }
+
+    /// 使用原子化的 Win32 `EnumWindows` 枚举全部显示器上的顶层窗口（规避 GetTopWindow/GetNextWindow Z-order 断链）。
+    pub(super) fn enumerate_all_windows() -> Result<Vec<DesktopWindowCandidate>, String> {
+        let _dpi_guard = PerMonitorDpiGuard::enter();
+        let mut windows = Vec::with_capacity(256);
+        let ok = unsafe {
+            EnumWindows(
+                enum_windows_cb,
+                (&mut windows as *mut Vec<DesktopWindowCandidate>) as isize,
+            )
+        };
+        if ok == 0 {
+            return Err("Win32 EnumWindows failed".to_string());
+        }
+        Ok(windows)
+    }
+
+    /// 采集当前全部活跃显示器的物理坐标拓扑，用于双屏排障日志。
+    pub(super) fn describe_monitors() -> String {
+        let _dpi_guard = PerMonitorDpiGuard::enter();
+        let mut monitors: Vec<(bool, [i32; 4])> = Vec::new();
+        unsafe {
+            let _ = EnumDisplayMonitors(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                enum_monitors_cb,
+                (&mut monitors as *mut Vec<(bool, [i32; 4])>) as isize,
+            );
+        }
+        if monitors.is_empty() {
+            return "monitors=unknown".to_string();
+        }
+        let parts: Vec<String> = monitors
+            .iter()
+            .enumerate()
+            .map(|(idx, (is_primary, r))| {
+                let role = if *is_primary { "primary" } else { "secondary" };
+                format!(
+                    "#{idx}({role}: {}x{} @ [{},{},{},{}])",
+                    r[2] - r[0],
+                    r[3] - r[1],
+                    r[0],
+                    r[1],
+                    r[2],
+                    r[3]
+                )
+            })
+            .collect();
+        format!("monitors({}): [{}]", monitors.len(), parts.join(", "))
+    }
+
+    /// 采集目标窗口句柄在多屏中的坐标与状态摘要。
+    pub(super) fn describe_hwnd(handle: u64) -> String {
+        if handle == 0 {
+            return "hwnd=0x0(null)".to_string();
+        }
+        let _dpi_guard = PerMonitorDpiGuard::enter();
+        let hwnd = handle as usize as *mut c_void;
+        unsafe {
+            if IsWindow(hwnd) == 0 {
+                return format!("hwnd=0x{handle:X}(invalid)");
+            }
+            let c = read_window_candidate(hwnd);
+            let mon_desc = match monitor_info_for_hwnd(hwnd) {
+                Some((is_primary, mr)) => {
+                    let role = if is_primary { "primary" } else { "secondary" };
+                    format!("{role}[{},{},{},{}]", mr.left, mr.top, mr.right, mr.bottom)
+                }
+                None => "unknown".to_string(),
+            };
+            format!(
+                "hwnd=0x{handle:X} class={:?} title={:?} visible={} iconic={} cloaked={} client={}x{} rect={:?} monitor={}",
+                c.class_name,
+                c.window_name,
+                c.visible,
+                c.iconic,
+                c.cloaked,
+                c.client_width,
+                c.client_height,
+                c.window_rect,
+                mon_desc
+            )
+        }
+    }
+}
+
 /// 查找桌面窗口的内部实现（可从 Tauri 命令和 HTTP 处理器共享调用）
 pub async fn find_win32_windows_impl(
     state: Arc<MaaState>,
@@ -479,51 +868,168 @@ pub async fn find_win32_windows_impl(
 ) -> Result<Vec<Win32Window>, String> {
     super::maa_library::ensure_loaded(&state)?;
     tokio::task::spawn_blocking(move || {
-        #[cfg(target_os = "macos")]
-        ensure_macos_requirements(false)?;
-
-        #[cfg(target_os = "macos")]
-        let windows = catch_macos_maafw_ffi("MaaToolkitDesktopWindowFindAll", || {
-            Toolkit::find_desktop_windows()
-        })?
-        .map_err(|e| e.to_string())?;
-        #[cfg(not(target_os = "macos"))]
-        let windows = Toolkit::find_desktop_windows().map_err(|e| e.to_string())?;
-
         let class_re = class_regex.as_ref().and_then(|r| regex::Regex::new(r).ok());
         let window_re = window_regex
             .as_ref()
             .and_then(|r| regex::Regex::new(r).ok());
 
-        let mut result_windows = Vec::new();
+        #[cfg(target_os = "windows")]
+        let (all_candidates, enum_count, toolkit_count) = {
+            let enum_res = win32_window_probe::enumerate_all_windows();
+            let toolkit_res = Toolkit::find_desktop_windows().map_err(|e| e.to_string());
 
-        for w in windows {
-            if let Some(re) = &class_re {
-                if !re.is_match(&w.class_name) {
-                    continue;
+            let enum_list = match enum_res {
+                Ok(list) => list,
+                Err(err) => {
+                    warn!("Win32 EnumWindows failed, falling back to Toolkit only: {err}");
+                    Vec::new()
                 }
-            }
-            if let Some(re) = &window_re {
-                if !re.is_match(&w.window_name) {
-                    continue;
+            };
+            let toolkit_list: Vec<DesktopWindowCandidate> = match toolkit_res {
+                Ok(list) => list
+                    .into_iter()
+                    .map(|w| DesktopWindowCandidate {
+                        handle: w.hwnd as u64,
+                        class_name: w.class_name,
+                        window_name: w.window_name,
+                        visible: true,
+                        iconic: false,
+                        cloaked: false,
+                        client_width: 0,
+                        client_height: 0,
+                        window_rect: None,
+                        primary_monitor: None,
+                        from_enum_windows: false,
+                    })
+                    .collect(),
+                Err(err) => {
+                    if enum_list.is_empty() {
+                        return Err(err);
+                    }
+                    warn!("Toolkit::find_desktop_windows failed, using EnumWindows results: {err}");
+                    Vec::new()
                 }
-            }
+            };
+            let ec = enum_list.len();
+            let tc = toolkit_list.len();
+            (merge_window_candidates(enum_list, toolkit_list), ec, tc)
+        };
 
-            result_windows.push(Win32Window {
-                handle: w.hwnd as u64,
-                class_name: w.class_name,
-                window_name: w.window_name,
-            });
-        }
+        #[cfg(not(target_os = "windows"))]
+        let all_candidates: Vec<DesktopWindowCandidate> = {
+            #[cfg(target_os = "macos")]
+            ensure_macos_requirements(false)?;
+
+            #[cfg(target_os = "macos")]
+            let windows = catch_macos_maafw_ffi("MaaToolkitDesktopWindowFindAll", || {
+                Toolkit::find_desktop_windows()
+            })?
+            .map_err(|e| e.to_string())?;
+            #[cfg(not(target_os = "macos"))]
+            let windows = Toolkit::find_desktop_windows().map_err(|e| e.to_string())?;
+
+            windows
+                .into_iter()
+                .map(|w| DesktopWindowCandidate {
+                    handle: w.hwnd as u64,
+                    class_name: w.class_name,
+                    window_name: w.window_name,
+                    visible: true,
+                    iconic: false,
+                    cloaked: false,
+                    client_width: 0,
+                    client_height: 0,
+                    window_rect: None,
+                    primary_monitor: None,
+                    from_enum_windows: false,
+                })
+                .collect()
+        };
+
+        let matched =
+            select_matching_desktop_windows(&all_candidates, class_re.as_ref(), window_re.as_ref());
+
+        let result_windows: Vec<Win32Window> = matched
+            .iter()
+            .map(|(_, w)| Win32Window {
+                handle: w.handle,
+                class_name: w.class_name.clone(),
+                window_name: w.window_name.clone(),
+            })
+            .collect();
 
         if let Ok(mut cached) = state.cached_win32_windows.lock() {
             *cached = result_windows.clone();
         }
 
+        #[cfg(target_os = "windows")]
+        {
+            if result_windows.is_empty() {
+                let near_misses = collect_near_miss_windows(
+                    &all_candidates,
+                    class_re.as_ref(),
+                    window_re.as_ref(),
+                );
+                let near_summary: Vec<String> = near_misses
+                    .iter()
+                    .map(|w| {
+                        format!(
+                            "0x{:X}(class={:?}, title={:?}, vis={}, iconic={}, cloaked={}, client={}x{}, primary={:?})",
+                            w.handle,
+                            w.class_name,
+                            w.window_name,
+                            w.visible,
+                            w.iconic,
+                            w.cloaked,
+                            w.client_width,
+                            w.client_height,
+                            w.primary_monitor
+                        )
+                    })
+                    .collect();
+                warn!(
+                    "find_win32_windows_impl: 0 matched window(s) (enum_total={}, toolkit_total={}, {}, class_regex={:?}, window_regex={:?}, near_misses=[{}])",
+                    enum_count,
+                    toolkit_count,
+                    win32_window_probe::describe_monitors(),
+                    class_regex,
+                    window_regex,
+                    near_summary.join("; ")
+                );
+            } else {
+                let matched_summary: Vec<String> = matched
+                    .iter()
+                    .map(|(_, w)| {
+                        format!(
+                            "0x{:X}(title={:?}, client={}x{}, iconic={}, cloaked={}, primary={:?}, src={})",
+                            w.handle,
+                            w.window_name,
+                            w.client_width,
+                            w.client_height,
+                            w.iconic,
+                            w.cloaked,
+                            w.primary_monitor,
+                            if w.from_enum_windows { "EnumWindows" } else { "Toolkit" }
+                        )
+                    })
+                    .collect();
+                info!(
+                    "find_win32_windows_impl: {} window(s) (enum_total={}, toolkit_total={}, {}): [{}]",
+                    result_windows.len(),
+                    enum_count,
+                    toolkit_count,
+                    win32_window_probe::describe_monitors(),
+                    matched_summary.join("; ")
+                );
+            }
+        }
+
+        #[cfg(not(target_os = "windows"))]
         info!(
             "find_win32_windows_impl: {} window(s)",
             result_windows.len()
         );
+
         Ok(result_windows)
     })
     .await
@@ -709,6 +1215,25 @@ pub fn maa_destroy_instance(
 // 控制器命令
 // ============================================================================
 
+fn win32_screencap_method_name(method: u64) -> &'static str {
+    use maa_framework::common::Win32ScreencapMethod;
+    if method == Win32ScreencapMethod::FRAME_POOL.bits() {
+        "FramePool"
+    } else if method == Win32ScreencapMethod::DXGI_DESKTOP_DUP_WINDOW.bits() {
+        "DXGI_DesktopDup_Window"
+    } else if method == Win32ScreencapMethod::SCREEN_DC.bits() {
+        "ScreenDC"
+    } else if method == Win32ScreencapMethod::PRINT_WINDOW.bits() {
+        "PrintWindow"
+    } else if method == Win32ScreencapMethod::GDI.bits() {
+        "GDI"
+    } else if method == Win32ScreencapMethod::DXGI_DESKTOP_DUP.bits() {
+        "DXGI_DesktopDup"
+    } else {
+        "custom"
+    }
+}
+
 /// Try configured window captures in order, publishing one connection result.
 fn connect_win32_ordered(
     state: &MaaState,
@@ -733,6 +1258,12 @@ fn connect_win32_ordered(
             methods.push(*method);
         }
     }
+    #[cfg(target_os = "windows")]
+    info!(
+        "connect_win32_ordered target: {} ({})",
+        win32_window_probe::describe_hwnd(*handle),
+        win32_window_probe::describe_monitors()
+    );
     let conn_id = next_synthetic_conn_id();
     let mut details = serde_json::json!({"ctrl_id": conn_id, "action": "Connect"});
     on_event("Controller.Action.Starting", &details.to_string());
@@ -741,15 +1272,7 @@ fn connect_win32_ordered(
     let mut failures = Vec::new();
     for method in methods {
         use maa_framework::common::{Win32InputMethod, Win32ScreencapMethod};
-        let name = if method == Win32ScreencapMethod::FRAME_POOL.bits() {
-            "FramePool"
-        } else if method == Win32ScreencapMethod::DXGI_DESKTOP_DUP_WINDOW.bits() {
-            "DXGI_DesktopDup_Window"
-        } else if method == Win32ScreencapMethod::SCREEN_DC.bits() {
-            "ScreenDC"
-        } else {
-            "custom"
-        };
+        let name = win32_screencap_method_name(method);
         info!("Trying Win32 screenshot method {name} ({method})");
         // Native bitmask selection chooses the fastest candidate. Separate
         // controllers preserve the configured preference instead.
@@ -792,7 +1315,8 @@ fn connect_win32_ordered(
             failures.join("; ")
         );
         details["error"] =
-            "游戏截图初始化失败，已尝试全部截图方式。请检查游戏窗口和系统截图功能。".into();
+            "游戏截图初始化失败，已尝试全部截图方式（含回退）。请确认游戏窗口未最小化；双屏或双显卡环境请尝试切换无边框窗口或移至主显示器后重试。"
+                .into();
     }
     let Some(controller) = last_controller else {
         on_event("Controller.Action.Failed", &details.to_string());
@@ -1457,32 +1981,39 @@ pub fn stop_task_impl(state: &MaaState, instance_id: &str) -> Result<(), String>
     let mut instances = state.instances.lock().map_err(|e| e.to_string())?;
     let instance = instances.get_mut(instance_id).ok_or("Instance not found")?;
     instance.start_generation = instance.start_generation.wrapping_add(1);
+    let was_stopping = instance.stop_in_progress;
+    let prev_stop_at = instance.stop_started_at;
+    instance.stop_in_progress = true;
+    instance.stop_started_at = Some(Instant::now());
+
+    // 先唤醒后台 `pc` 调度器，确保在 Goto 等待或轮间 sleep 期间毫秒级退出
+    if let Some(cancel) = instance.scheduler_cancel.as_ref() {
+        cancel.notify_waiters();
+    }
+
     let Some(tasker) = instance.tasker.as_ref() else {
-        instance.stop_in_progress = true;
-        instance.stop_started_at = Some(Instant::now());
         return Ok(());
     };
 
-    if instance.stop_in_progress {
-        if !tasker.running() {
+    if was_stopping {
+        if !instance.is_busy() {
             instance.stop_in_progress = false;
             instance.stop_started_at = None;
             return Ok(());
         }
-        let elapsed = instance
-            .stop_started_at
+        let elapsed = prev_stop_at
             .map(|t| t.elapsed())
             .unwrap_or(Duration::from_secs(0));
         if elapsed < Duration::from_millis(500) {
+            // 仅对重复 `post_stop` 节流，保留上面的 `notify_waiters` 唤醒
+            instance.stop_started_at = prev_stop_at;
             return Ok(());
         }
     }
 
-    instance.stop_in_progress = true;
-    instance.stop_started_at = Some(Instant::now());
     instance.task_ids.clear();
 
-    // 将剩余 pending 任务标记为 failed，更新整体状态
+    // 将剩余 pending/running 任务标记为 failed，更新整体状态
     {
         let state = &mut instance.task_run_state;
         for status in state.statuses.values_mut() {
@@ -1547,7 +2078,7 @@ pub fn maa_is_running(state: State<Arc<MaaState>>, instance_id: String) -> Resul
     let instances = state.instances.lock().map_err(|e| e.to_string())?;
     let instance = instances.get(&instance_id).ok_or("Instance not found")?;
 
-    Ok(instance.tasker.as_ref().is_some_and(|t| t.running()))
+    Ok(instance.is_busy())
 }
 
 // ============================================================================
@@ -1664,4 +2195,259 @@ pub async fn maa_screenshot_unsubscribe(
         .screenshot_service
         .unsubscribe(&instance_id, &subscriber_id);
     Ok(())
+}
+
+#[cfg(test)]
+mod dual_monitor_window_tests {
+    use super::*;
+
+    fn make_candidate(
+        handle: u64,
+        class_name: &str,
+        window_name: &str,
+        visible: bool,
+        iconic: bool,
+        cloaked: bool,
+        client_size: (i32, i32),
+        rect: [i32; 4],
+        primary_monitor: Option<bool>,
+        from_enum_windows: bool,
+    ) -> DesktopWindowCandidate {
+        DesktopWindowCandidate {
+            handle,
+            class_name: class_name.to_string(),
+            window_name: window_name.to_string(),
+            visible,
+            iconic,
+            cloaked,
+            client_width: client_size.0,
+            client_height: client_size.1,
+            window_rect: Some(rect),
+            primary_monitor,
+            from_enum_windows,
+        }
+    }
+
+    #[test]
+    fn merges_enum_windows_and_toolkit_without_duplicates() {
+        let enum_list = vec![
+            make_candidate(
+                0x1001,
+                "UnityWndClass",
+                "星布谷地",
+                true,
+                false,
+                false,
+                (1920, 1080),
+                [-1920, 0, 0, 1080],
+                Some(false),
+                true,
+            ),
+            make_candidate(
+                0x2002,
+                "Chrome_WidgetWin_1",
+                "Browser",
+                true,
+                false,
+                false,
+                (1200, 800),
+                [0, 0, 1200, 800],
+                Some(true),
+                true,
+            ),
+        ];
+        // 模拟 MaaToolkit GetTopWindow 断链漏掉副屏 0x1001，仅返回 0x2002 与一个额外句柄 0x3003
+        let toolkit_list = vec![
+            make_candidate(
+                0x2002,
+                "Chrome_WidgetWin_1",
+                "Browser",
+                true,
+                false,
+                false,
+                (0, 0),
+                [0, 0, 0, 0],
+                None,
+                false,
+            ),
+            make_candidate(
+                0x3003,
+                "UnityWndClass",
+                "PetitPlanet",
+                true,
+                false,
+                false,
+                (0, 0),
+                [0, 0, 0, 0],
+                None,
+                false,
+            ),
+        ];
+
+        let merged = merge_window_candidates(enum_list, toolkit_list);
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].handle, 0x1001);
+        assert!(merged[0].from_enum_windows);
+        assert_eq!(merged[1].handle, 0x2002);
+        assert!(merged[1].from_enum_windows);
+        assert_eq!(merged[2].handle, 0x3003);
+        assert!(!merged[2].from_enum_windows);
+    }
+
+    #[test]
+    fn prefers_visible_full_size_secondary_monitor_game_window() {
+        let class_re = regex::Regex::new("^(UnityWndClass|UnrealWindow)$").unwrap();
+        let window_re = regex::Regex::new(r"^\s*(Petit\s*Planet|星布谷地)\s*$").unwrap();
+
+        let candidates = vec![
+            // 隐形 Unity 辅助窗口（不可见应被过滤）
+            make_candidate(
+                0x10,
+                "UnityWndClass",
+                "星布谷地",
+                false,
+                false,
+                false,
+                (1280, 720),
+                [0, 0, 1280, 720],
+                Some(true),
+                true,
+            ),
+            // 位于其他虚拟桌面的 cloaked 窗口
+            make_candidate(
+                0x11,
+                "UnityWndClass",
+                "星布谷地",
+                true,
+                false,
+                true,
+                (1920, 1080),
+                [0, 0, 1920, 1080],
+                Some(true),
+                true,
+            ),
+            // 0x0 占位子窗
+            make_candidate(
+                0x12,
+                "UnityWndClass",
+                "星布谷地",
+                true,
+                false,
+                false,
+                (0, 0),
+                [0, 0, 0, 0],
+                Some(true),
+                true,
+            ),
+            // 最小化窗口
+            make_candidate(
+                0x13,
+                "UnityWndClass",
+                "PetitPlanet",
+                true,
+                true,
+                false,
+                (0, 0),
+                [-32000, -32000, -31840, -31972],
+                Some(false),
+                true,
+            ),
+            // 位于左侧副屏（负坐标）的真实 1920x1080 游戏窗口
+            make_candidate(
+                0x14,
+                "UnityWndClass",
+                "星布谷地",
+                true,
+                false,
+                false,
+                (1920, 1080),
+                [-1920, 0, 0, 1080],
+                Some(false),
+                true,
+            ),
+        ];
+
+        let matched =
+            select_matching_desktop_windows(&candidates, Some(&class_re), Some(&window_re));
+        let handles: Vec<u64> = matched.iter().map(|(_, w)| w.handle).collect();
+        assert_eq!(handles, vec![0x14, 0x12, 0x13, 0x11]);
+    }
+
+    #[test]
+    fn collects_near_miss_candidates_for_zero_match_diagnostics() {
+        let class_re = regex::Regex::new("^(UnityWndClass|UnrealWindow)$").unwrap();
+        let window_re = regex::Regex::new(r"^\s*(Petit\s*Planet|星布谷地)\s*$").unwrap();
+
+        let candidates = vec![
+            make_candidate(
+                0x21,
+                "Chrome_WidgetWin_1",
+                "HoYoPlay",
+                true,
+                false,
+                false,
+                (1280, 720),
+                [0, 0, 1280, 720],
+                Some(true),
+                true,
+            ),
+            make_candidate(
+                0x22,
+                "UnityWndClass",
+                "星布谷地",
+                false,
+                false,
+                false,
+                (1920, 1080),
+                [-1920, 0, 0, 1080],
+                Some(false),
+                true,
+            ),
+            make_candidate(
+                0x23,
+                "Qt5152QWindowIcon",
+                "PetitPlanet Launcher",
+                true,
+                false,
+                false,
+                (1280, 720),
+                [0, 0, 1280, 720],
+                Some(true),
+                true,
+            ),
+        ];
+
+        assert!(
+            select_matching_desktop_windows(&candidates, Some(&class_re), Some(&window_re))
+                .is_empty()
+        );
+        let near = collect_near_miss_windows(&candidates, Some(&class_re), Some(&window_re));
+        let handles: Vec<u64> = near.iter().map(|w| w.handle).collect();
+        assert_eq!(handles, vec![0x22, 0x23]);
+    }
+
+    #[test]
+    fn maps_all_win32_screencap_method_names() {
+        use maa_framework::common::Win32ScreencapMethod;
+        assert_eq!(
+            win32_screencap_method_name(Win32ScreencapMethod::FRAME_POOL.bits()),
+            "FramePool"
+        );
+        assert_eq!(
+            win32_screencap_method_name(Win32ScreencapMethod::DXGI_DESKTOP_DUP_WINDOW.bits()),
+            "DXGI_DesktopDup_Window"
+        );
+        assert_eq!(
+            win32_screencap_method_name(Win32ScreencapMethod::SCREEN_DC.bits()),
+            "ScreenDC"
+        );
+        assert_eq!(
+            win32_screencap_method_name(Win32ScreencapMethod::PRINT_WINDOW.bits()),
+            "PrintWindow"
+        );
+        assert_eq!(
+            win32_screencap_method_name(Win32ScreencapMethod::GDI.bits()),
+            "GDI"
+        );
+    }
 }

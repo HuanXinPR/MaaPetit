@@ -62,6 +62,18 @@ NODE_ALIASES: dict[str, str] = {
     "jump": "MaaPetit_Key_Jump",
 }
 
+# 与 `resource/pipeline/game_keys.json` 中实际声明的 7 个键位节点严格一致，
+# 避免查询未声明动作（如 forward）时触发 MaaFramework C++ 层 [ERR] 日志噪音。
+PIPELINE_KEY_NODES: frozenset[str] = frozenset({
+    "phone",
+    "map",
+    "backpack",
+    "menu",
+    "interact",
+    "jump",
+    "skip",
+})
+
 MOVEMENT = {"forward", "left", "backward", "right"}
 MACRO_KEYS = MOVEMENT | {"jump", "sprint", "primary_action"}
 SPECIAL = {
@@ -126,7 +138,7 @@ class GameKeys:
             raise ValueError(f"未登记的游戏动作：{name}。")
         if name not in self.cache:
             value = self.values.get(name, DEFAULTS[name][0])
-            if self.context is not None:
+            if self.context is not None and name in PIPELINE_KEY_NODES:
                 params = node_action_params(self.context, node_name(name))
                 value = params.get("key", params.get("value", value))
             try:

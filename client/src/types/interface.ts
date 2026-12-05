@@ -450,6 +450,20 @@ export interface Instance {
   // 定时执行策略列表
   schedulePolicies?: SchedulePolicy[];
   preActions?: ActionConfig[];
+  /** 配置页任务队列外层循环设置 */
+  loopSettings?: LoopSettings;
+}
+
+/** 配置页任务队列外层循环设置 */
+export interface LoopSettings {
+  /** 是否启用列表循环执行 */
+  enabled: boolean;
+  /** 循环总轮数：0 = 无限循环，1..=999 = 指定轮数 */
+  count: number;
+  /** 每轮结束后的等待间隔（秒，0..=86400） */
+  intervalSecs: number;
+  /** 遇到任务失败时是否立即停止循环 */
+  stopOnError: boolean;
 }
 
 /** v2.3.0: 预设中的任务配置 */

@@ -1,7 +1,9 @@
 {
   "global_option": [
     "GameKey_Skip",
-    "AssistDialogueChoice"
+    "AssistDialogueChoice",
+    "AssistDialogueChoiceSkipNpc",
+    "AssistDialogueChoiceBlacklist"
   ],
   "setting": [
     {
@@ -9,7 +11,9 @@
       "label": "游戏键位与对话辅助",
       "option": [
         "GameKey_Skip",
-        "AssistDialogueChoice"
+        "AssistDialogueChoice",
+        "AssistDialogueChoiceSkipNpc",
+        "AssistDialogueChoiceBlacklist"
       ],
       "default_expand": true
     }
@@ -55,6 +59,55 @@
           }
         }
       ]
+    },
+    "AssistDialogueChoiceSkipNpc": {
+      "type": "switch",
+      "label": "对话选项默认避开友邻与功能菜单",
+      "description": "开启后，若右侧对话选项包含内置黑名单词（如星海旅行、去星空街市、聊一聊、送礼、友邻服饰、搬家、商店、购买、没什么事、再见等），自动暂停选择交由你手动操作；剧情普通对白仍正常自动推进。",
+      "default_case": "Yes",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "开启（推荐）",
+          "pipeline_override": {
+            "MaaPetit_Assist_DialogueChoice": {
+              "custom_action_param": {
+                "skip_npc_menu": true
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "关闭",
+          "pipeline_override": {
+            "MaaPetit_Assist_DialogueChoice": {
+              "custom_action_param": {
+                "skip_npc_menu": false
+              }
+            }
+          }
+        }
+      ]
+    },
+    "AssistDialogueChoiceBlacklist": {
+      "type": "input",
+      "label": "对话选项自定义排除关键词（黑名单）",
+      "description": "可选；右侧任意可见选项包含此处任一关键词时暂停自动选择（支持逗号、顿号或空格分隔），与默认友邻菜单保护叠加生效。",
+      "inputs": [
+        {
+          "name": "keywords",
+          "label": "排除词",
+          "default": ""
+        }
+      ],
+      "pipeline_override": {
+        "MaaPetit_Assist_DialogueChoice": {
+          "custom_action_param": {
+            "blacklist": "{keywords}"
+          }
+        }
+      }
     },
     "GameKey_Skip": {
       "type": "select",

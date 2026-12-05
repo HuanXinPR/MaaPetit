@@ -29,6 +29,7 @@ import {
 import type {
   ActionConfig,
   Instance,
+  LoopSettings,
   OptionDefinition,
   OptionValue,
   ProjectInterface,
@@ -83,6 +84,7 @@ import {
   mapInstance,
   mapInstanceTasks,
   mapTask,
+  migrateLegacyGlobalOptions,
   moveItem,
   sanitizeOptionValues,
 } from './helpers';
@@ -91,17 +93,26 @@ import { cacheTaskEnabledForController } from '@/utils/taskControllerCache';
 // 从独立模块导入类型和辅助函数
 import type { AppState, LogEntry, TaskRunStatus } from './types';
 
-/** 低于该速度（字节/秒）视为慢速下载 */
-const SLOW_DOWNLOAD_SPEED_BPS = 1024 * 1024;
-
 /** 将“最小化到托盘”设置同步到 Tauri 后端；非 Tauri 环境（WebUI）无托盘，直接跳过 */
 async function syncMinimizeToTray(enabled: boolean): Promise<void> {
   if (!isTauri()) return;
   await invoke('set_minimize_to_tray', { enabled });
 }
 
-/** 慢速需要持续这么久才认定为「确实慢」，避免下载刚开始时误报 */
-export const SLOW_DOWNLOAD_DURATION_MS = 5000;
+/** 规范化实例队列循环配置 */
+function normalizeLoopSettings(raw?: Partial<LoopSettings> | null): LoopSettings | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const count = Number(raw.count ?? 0);
+  const intervalSecs = Number(raw.intervalSecs ?? 0);
+  return {
+    enabled: Boolean(raw.enabled),
+    count: Number.isFinite(count) ? Math.max(0, Math.min(999, Math.trunc(count))) : 0,
+    intervalSecs: Number.isFinite(intervalSecs)
+      ? Math.max(0, Math.min(86400, Math.trunc(intervalSecs)))
+      : 0,
+    stopOnError: Boolean(raw.stopOnError),
+  };
+}
 
 /**
  * 规范化定时策略：仅保留 times（分钟精度）字段，丢弃旧版整点 hours 字段。
@@ -223,10 +234,6 @@ function forwardLogToStdout(message: string) {
 
 // 重新导出类型供外部使用
 export type {
-  DownloadProgress,
-  DownloadStatus,
-  InstallStatus,
-  JustUpdatedInfo,
   Language,
   LogEntry,
   LogType,
@@ -234,7 +241,6 @@ export type {
   ScheduleExecutionInfo,
   TaskRunStatus,
   Theme,
-  UpdateInfo,
 } from './types';
 
 // 最近关闭列表最大条目数
@@ -264,9 +270,8 @@ export const useAppStore = create<AppState>()(
     autoClearLogsOnLaunch: true,
     logRetentionDays: 0,
     lastLogCleanupAt: 0,
-    helpImproveSoftware: true,
-    helpImproveRouteTelemetry: true,
-    helpImproveBlessingStats: true,
+    helpImproveSoftware: false,
+    helpImproveRouteTelemetry: false,
     customAccents: [],
     setTheme: (theme) => {
       set({ theme });
@@ -311,23 +316,23 @@ export const useAppStore = create<AppState>()(
     },
     setLastLogCleanupAt: (timestamp) => set({ lastLogCleanupAt: timestamp }),
     setHelpImproveSoftware: (enabled) => {
-      // 调试 / 开发版本强制关闭，忽略开启请求
+      // 调试 / 开发版本强制关闭，忽略开启请求；关闭主开关时同步关闭路线遥测，避免保活 Sentry 或前后端状态不一致
       const blocked = isTelemetryBlockedByBuild(get().projectInterface);
       const next = blocked ? false : enabled;
-      const routeNext = blocked ? false : get().helpImproveRouteTelemetry;
-      set({ helpImproveSoftware: next });
+      const routeNext = blocked || !next ? false : get().helpImproveRouteTelemetry;
+      set(
+        next
+          ? { helpImproveSoftware: next }
+          : { helpImproveSoftware: next, helpImproveRouteTelemetry: false },
+      );
       void setTelemetryEnabled(next, routeNext);
     },
     setHelpImproveRouteTelemetry: (enabled) => {
       const blocked = isTelemetryBlockedByBuild(get().projectInterface);
-      const next = blocked ? false : enabled;
       const diagNext = blocked ? false : get().helpImproveSoftware;
+      const next = blocked || !diagNext ? false : enabled;
       set({ helpImproveRouteTelemetry: next });
       void setTelemetryEnabled(diagNext, next);
-    },
-    setHelpImproveBlessingStats: (enabled) => {
-      const blocked = isTelemetryBlockedByBuild(get().projectInterface);
-      set({ helpImproveBlessingStats: blocked ? false : enabled });
     },
     addCustomAccent: (accent) => {
       set((state) => ({
@@ -550,6 +555,9 @@ export const useAppStore = create<AppState>()(
               collapsedOptions: t.collapsedOptions,
             })),
             schedulePolicies: instanceToClose.schedulePolicies,
+            loopSettings: instanceToClose.loopSettings
+              ? { ...instanceToClose.loopSettings }
+              : undefined,
             preActions: instanceToClose.preActions,
           };
           // 添加到列表头部，并限制最大条目数
@@ -991,6 +999,9 @@ export const useAppStore = create<AppState>()(
         })),
         isRunning: false,
         preActions: sourceInstance.preActions?.map((a) => ({ ...a, id: generateId() })),
+        loopSettings: sourceInstance.loopSettings
+          ? { ...sourceInstance.loopSettings }
+          : undefined,
       };
 
       // 复制源实例的控制器和资源选择
@@ -1027,7 +1038,6 @@ export const useAppStore = create<AppState>()(
 
     // v2.3.0: 预设初始化标记（持久化）
     presetInitialized: false,
-    nikkiPresetVersion: 0,
     setPresetInitialized: (value) => set({ presetInitialized: value }),
 
     // 全局 UI 状态
@@ -1230,29 +1240,6 @@ export const useAppStore = create<AppState>()(
             };
           });
 
-        // Split the former forced prepass into its own task once on upgrade.
-        // The interface snapshot prevents re-adding it after manual removal.
-        if (pi?.task.some((task) => task.name === 'starlight_crystals') &&
-            !snapshotTaskNames.has('starlight_crystals') &&
-            !savedTasks.some((task) => task.taskName === 'starlight_crystals')) {
-          const xinghaiIndex = savedTasks.findIndex((task) => task.taskName === 'xinghai');
-          if (xinghaiIndex >= 0) {
-            const source = savedTasks[xinghaiIndex];
-            const crystalOption = source.optionValues.XinghaiForceCrystal;
-            const wasSelected = crystalOption?.type === 'switch' ? crystalOption.value : true;
-            savedTasks.splice(xinghaiIndex, 0, {
-              id: generateId(),
-              taskName: 'starlight_crystals',
-              enabled: source.enabled && wasSelected,
-              enabledByController: source.enabledByController && Object.fromEntries(
-                Object.entries(source.enabledByController).map(([name, enabled]) => [name, enabled && wasSelected]),
-              ),
-              optionValues: {},
-              expanded: false,
-            });
-          }
-        }
-
         return {
           id: inst.id,
           name: inst.name,
@@ -1265,6 +1252,7 @@ export const useAppStore = create<AppState>()(
           isRunning: prevRunningByInstance.get(inst.id) ?? false,
           schedulePolicies: normalizeSchedulePolicies(inst),
           preActions: migratePreActions(inst),
+          loopSettings: normalizeLoopSettings(inst.loopSettings),
         };
       });
 
@@ -1362,19 +1350,14 @@ export const useAppStore = create<AppState>()(
         logRetentionDays: [7, 30, 90].includes(config.settings.logRetentionDays ?? 0)
           ? config.settings.logRetentionDays! : 0,
         lastLogCleanupAt: config.settings.lastLogCleanupAt ?? 0,
-        // 默认开启；调试 / 开发版本强制关闭
+        // 默认关闭（opt-in）；调试 / 开发版本强制关闭
         helpImproveSoftware: isTelemetryBlockedByBuild(get().projectInterface)
           ? false
-          : (config.settings.helpImproveSoftware ?? true),
+          : (config.settings.helpImproveSoftware ?? false),
         helpImproveRouteTelemetry: isTelemetryBlockedByBuild(get().projectInterface)
           ? false
-          : (config.settings.helpImproveRouteTelemetry ?? true),
-        helpImproveBlessingStats: isTelemetryBlockedByBuild(get().projectInterface)
-          ? false
-          : (config.settings.helpImproveBlessingStats ??
-            (config.globalOptionValues?.CollectionStats?.type === 'switch'
-              ? config.globalOptionValues.CollectionStats.value
-              : true)),
+          : ((config.settings.helpImproveSoftware ?? false) &&
+            (config.settings.helpImproveRouteTelemetry ?? false)),
         customAccents: effectiveCustomAccents,
         selectedController,
         selectedResource,
@@ -1409,7 +1392,7 @@ export const useAppStore = create<AppState>()(
         devMode: config.settings.devMode ?? false,
         tcpCompatMode: config.settings.tcpCompatMode ?? false,
         allowLanAccess: config.settings.allowLanAccess ?? false,
-        webServerEnabled: config.settings.webServerEnabled ?? true,
+        webServerEnabled: config.settings.webServerEnabled ?? false,
         webServerPort: config.settings.webServerPort ?? 12701,
         autoStartInstanceId: config.settings.autoStartInstanceId,
         autoRunOnLaunch: config.settings.autoRunOnLaunch ?? false,
@@ -1441,18 +1424,22 @@ export const useAppStore = create<AppState>()(
         showAddTaskPanel: detectedNewTaskNames.length > 0,
         // v2.3.0: 恢复预设初始化标记
         presetInitialized: config.presetInitialized ?? false,
-        nikkiPresetVersion: config.nikkiPresetVersion ?? 0,
-        // 全局任务设置值：以 global_option 的默认值为基底，合并已保存值（保存值优先）
+        // 全局任务设置值：先迁移旧版 FocusLostBehavior="Background" → InputMode="Auto" + Pause，
+        // 再以 global_option 的默认值为基底合并已保存值（保存值优先）
         globalOptionValues: (() => {
           const globalKeys = pi?.global_option;
           const projectName = pi?.name;
+          const rawGlobal = migrateLegacyGlobalOptions({
+            ...legacyFishingOptions(config.instances),
+            ...config.globalOptionValues,
+          });
           if (!globalKeys || globalKeys.length === 0 || !pi?.option) {
-            return restoreOptionValuesFromConfig({ ...legacyFishingOptions(config.instances), ...config.globalOptionValues }, pi, projectName);
+            return restoreOptionValuesFromConfig(rawGlobal, pi, projectName);
           }
           const defaults = initializeAllOptionValues(globalKeys, pi.option);
           return {
             ...defaults,
-            ...restoreOptionValuesFromConfig({ ...legacyFishingOptions(config.instances), ...config.globalOptionValues }, pi, projectName),
+            ...restoreOptionValuesFromConfig(rawGlobal, pi, projectName),
           };
         })(),
       });
@@ -1609,6 +1596,15 @@ export const useAppStore = create<AppState>()(
         instances: mapInstance(state.instances, instanceId, (i) => ({ ...i, savedDevice })),
       })),
 
+    // 保存实例队列循环执行设置
+    setInstanceLoopSettings: (instanceId, loopSettings) =>
+      set((state) => ({
+        instances: mapInstance(state.instances, instanceId, (i) => ({
+          ...i,
+          loopSettings: normalizeLoopSettings(loopSettings),
+        })),
+      })),
+
     addPreAction: (
       instanceId: string,
       action: ActionConfig,
@@ -1711,6 +1707,7 @@ export const useAppStore = create<AppState>()(
         const maaTaskIdMapping: Record<string, Record<number, string>> = {};
         const instancePendingTaskIds: Record<string, number[]> = {};
         const instanceCurrentTaskIndex: Record<string, number> = {};
+        const instanceLoopState: Record<string, { loopCount: number; maxLoops: number | null }> = {};
 
         // 更新实例的 isRunning 状态（仅当有实例的 isRunning 发生变化时才构造新数组）
         let instancesChanged = false;
@@ -1750,6 +1747,10 @@ export const useAppStore = create<AppState>()(
 
             instancePendingTaskIds[instanceId] = trs.pendingTaskIds ?? [];
             instanceCurrentTaskIndex[instanceId] = trs.currentTaskIndex ?? 0;
+            instanceLoopState[instanceId] = {
+              loopCount: trs.loopCount ?? 0,
+              maxLoops: trs.maxLoops ?? null,
+            };
 
             // 映射 overall_status → instanceTaskStatus
             if (skipRunning) {
@@ -1776,6 +1777,7 @@ export const useAppStore = create<AppState>()(
           maaTaskIdMapping,
           instancePendingTaskIds,
           instanceCurrentTaskIndex,
+          instanceLoopState,
           cachedAdbDevices: states.cachedAdbDevices,
           cachedWin32Windows: states.cachedWin32Windows,
           cachedWlrootsSockets: states.cachedWlrootsSockets,
@@ -1841,6 +1843,20 @@ export const useAppStore = create<AppState>()(
       set((state) => ({
         mirrorChyanSettings: { ...state.mirrorChyanSettings, channel },
       })),
+    setMirrorChyanCustomMirrors: (customMirrors) =>
+      set((state) => ({
+        mirrorChyanSettings: {
+          ...state.mirrorChyanSettings,
+          customMirrors: customMirrors.length > 0 ? customMirrors : undefined,
+        },
+      })),
+    setMirrorChyanCustomMirrorsOnly: (only) =>
+      set((state) => ({
+        mirrorChyanSettings: {
+          ...state.mirrorChyanSettings,
+          customMirrorsOnly: only ? true : undefined,
+        },
+      })),
 
     // 代理设置
     proxySettings: undefined,
@@ -1875,8 +1891,8 @@ export const useAppStore = create<AppState>()(
     allowLanAccess: false,
     setAllowLanAccess: (enabled) => set({ allowLanAccess: enabled }),
 
-    // Web 服务器启用开关（默认 true，需重启生效）
-    webServerEnabled: true,
+    // Web 服务器启用开关（默认 false，需重启生效）
+    webServerEnabled: false,
     setWebServerEnabled: (enabled) => set({ webServerEnabled: enabled }),
 
     // Web 服务器端口（默认 12701，需重启生效）
@@ -1939,63 +1955,6 @@ export const useAppStore = create<AppState>()(
     // 前置动作连接延迟（默认 5 秒）
     preActionConnectDelaySec: 5,
 
-    // 更新检查状态
-    updateInfo: null,
-    updateCheckLoading: false,
-    showUpdateDialog: false,
-    setUpdateInfo: (info) => set({ updateInfo: info }),
-    setUpdateCheckLoading: (loading) => set({ updateCheckLoading: loading }),
-    setShowUpdateDialog: (show) => set({ showUpdateDialog: show }),
-
-    // 下载状态
-    downloadStatus: 'idle',
-    downloadProgress: null,
-    downloadSavePath: null,
-    slowDownloadSince: null,
-    // 每次状态变化都重置慢速计时：'downloading' 表示新一轮下载开始，其余状态表示下载已结束
-    setDownloadStatus: (status) => set({ downloadStatus: status, slowDownloadSince: null }),
-    // 要求 downloadedSize > 0 才起算：下载开始前先写入的那条 speed 为 0 的占位进度，
-    // 以及 Rust 建连/重定向期间（进度事件还没开始推送）都不应计入慢速时长
-    setDownloadProgress: (progress) =>
-      set((state) => ({
-        downloadProgress: progress,
-        slowDownloadSince:
-          progress && progress.downloadedSize > 0 && progress.speed < SLOW_DOWNLOAD_SPEED_BPS
-            ? (state.slowDownloadSince ?? Date.now())
-            : null,
-      })),
-    setDownloadSavePath: (path) => set({ downloadSavePath: path }),
-    resetDownloadState: () =>
-      set({
-        downloadStatus: 'idle',
-        downloadProgress: null,
-        downloadSavePath: null,
-        slowDownloadSince: null,
-      }),
-
-    // 安装状态
-    showInstallConfirmModal: false,
-    installStatus: 'idle',
-    installError: null,
-    justUpdatedInfo: null,
-    setShowInstallConfirmModal: (show) =>
-      set({
-        showInstallConfirmModal: show,
-        // 打开模态框时自动关闭更新气泡
-        ...(show && { showUpdateDialog: false }),
-      }),
-    setInstallStatus: (status) => set({ installStatus: status }),
-    setInstallError: (error) => set({ installError: error }),
-    setJustUpdatedInfo: (info) => set({ justUpdatedInfo: info }),
-    autoInstallPending: false,
-    setAutoInstallPending: (pending) => set({ autoInstallPending: pending }),
-    resetInstallState: () =>
-      set({
-        installStatus: 'idle',
-        installError: null,
-        autoInstallPending: false,
-      }),
-
     // 最近关闭的实例
     recentlyClosed: [],
 
@@ -2028,6 +1987,7 @@ export const useAppStore = create<AppState>()(
         isRunning: false,
         schedulePolicies: normalizeSchedulePolicies(closedInstance),
         preActions: migratePreActions(closedInstance),
+        loopSettings: normalizeLoopSettings(closedInstance.loopSettings),
       };
 
       // 恢复选中的控制器和资源状态
@@ -2063,6 +2023,7 @@ export const useAppStore = create<AppState>()(
     maaTaskIdMapping: {},
     instancePendingTaskIds: {},
     instanceCurrentTaskIndex: {},
+    instanceLoopState: {},
 
     findMaaTaskIdBySelectedTaskId: (instanceId, selectedTaskId) => {
       const mapping = get().maaTaskIdMapping[instanceId];
@@ -2088,6 +2049,9 @@ export const useAppStore = create<AppState>()(
         ),
         instanceCurrentTaskIndex: Object.fromEntries(
           Object.entries(state.instanceCurrentTaskIndex).filter(([id]) => id !== instanceId),
+        ),
+        instanceLoopState: Object.fromEntries(
+          Object.entries(state.instanceLoopState).filter(([id]) => id !== instanceId),
         ),
       }));
     },
@@ -2303,6 +2267,7 @@ function generateConfig(): MxuConfig {
       ),
       schedulePolicies: inst.schedulePolicies,
       preActions: inst.preActions,
+      ...(inst.loopSettings ? { loopSettings: inst.loopSettings } : {}),
     })),
     // WebUI 模式下保留后端原始的外观 & 布局设置，避免覆盖桌面端偏好
     ...(() => {
@@ -2322,7 +2287,6 @@ function generateConfig(): MxuConfig {
           lastLogCleanupAt: state.lastLogCleanupAt,
           helpImproveSoftware: state.helpImproveSoftware,
           helpImproveRouteTelemetry: state.helpImproveRouteTelemetry,
-          helpImproveBlessingStats: state.helpImproveBlessingStats,
           windowSize: bl?.windowSize ?? state.windowSize,
           windowPosition: bl?.windowPosition ?? state.windowPosition,
           showOptionPreview: bl?.showOptionPreview ?? state.showOptionPreview,
@@ -2371,14 +2335,35 @@ function generateConfig(): MxuConfig {
     lastActiveInstanceId: state.activeInstanceId || undefined,
     // 保存预设初始化标记
     presetInitialized: state.presetInitialized || undefined,
-    nikkiPresetVersion: state.nikkiPresetVersion || undefined,
   };
 }
 
 // 防抖保存配置
 let saveTimeout: ReturnType<typeof setTimeout> | null = null;
+// 外部配置同步（如 MCP 控制桥 / WebUI）导入期间的保存抑制深度，避免 500ms 后反写覆盖外部修改
+let suppressConfigSaveDepth = 0;
+
+/**
+ * 在不触发自动防抖写盘的前提下同步执行回调（支持重入）。
+ * 同时清除尚未落盘的旧防抖定时器，防止外部配置同步后被旧快照覆盖。
+ */
+export function runWithoutConfigSave<T>(fn: () => T): T {
+  if (saveTimeout) {
+    clearTimeout(saveTimeout);
+    saveTimeout = null;
+  }
+  suppressConfigSaveDepth += 1;
+  try {
+    return fn();
+  } finally {
+    suppressConfigSaveDepth -= 1;
+  }
+}
 
 function debouncedSaveConfig() {
+  if (suppressConfigSaveDepth > 0) {
+    return;
+  }
   if (saveTimeout) {
     clearTimeout(saveTimeout);
   }
@@ -2422,7 +2407,6 @@ useAppStore.subscribe(
     lastLogCleanupAt: state.lastLogCleanupAt,
     helpImproveSoftware: state.helpImproveSoftware,
     helpImproveRouteTelemetry: state.helpImproveRouteTelemetry,
-    helpImproveBlessingStats: state.helpImproveBlessingStats,
     mirrorChyanSettings: state.mirrorChyanSettings,
     proxySettings: state.proxySettings,
     welcomeShownHash: state.welcomeShownHash,
@@ -2445,7 +2429,6 @@ useAppStore.subscribe(
     recentlyClosed: state.recentlyClosed,
     newTaskNames: state.newTaskNames,
     presetInitialized: state.presetInitialized,
-    nikkiPresetVersion: state.nikkiPresetVersion,
   }),
   () => {
     debouncedSaveConfig();

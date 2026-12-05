@@ -88,12 +88,15 @@ pub fn handle_task_callback(
             Some(i) => i,
             None => return,
         };
+        let scheduler_active = instance.scheduler_running;
         let state = &mut instance.task_run_state;
 
         if is_started {
-            // 任务开始：定位该任务在队列中的索引，更新当前索引和状态
-            if let Some(idx) = state.pending_task_ids.iter().position(|&id| id == task_id) {
-                state.current_task_index = idx;
+            // `pc` 调度器活跃时由调度器维护 `current_task_index = pc`，避免跨轮/跳转后下标错乱
+            if !scheduler_active {
+                if let Some(idx) = state.pending_task_ids.iter().position(|&id| id == task_id) {
+                    state.current_task_index = idx;
+                }
             }
             if let Some(selected_id) = state.mappings.get(&task_id).cloned() {
                 state.statuses.insert(selected_id, "running".to_string());
@@ -106,24 +109,29 @@ pub fn handle_task_callback(
                 state.statuses.insert(selected_id, status_str.to_string());
             }
 
-            // 检查所有已入队任务是否均已完成
-            let all_completed = state.pending_task_ids.iter().all(|id| {
-                state
-                    .mappings
-                    .get(id)
-                    .and_then(|sel_id| state.statuses.get(sel_id))
-                    .map(|s| s == "succeeded" || s == "failed")
-                    .unwrap_or(false)
-            });
+            // 调度器逐项提交期间禁止提前判定 all_done 或杀掉常驻 mxu-agent，
+            // 由 `pc` 调度器退出时统一收口。
+            if scheduler_active {
+                false
+            } else {
+                let all_completed = state.pending_task_ids.iter().all(|id| {
+                    state
+                        .mappings
+                        .get(id)
+                        .and_then(|sel_id| state.statuses.get(sel_id))
+                        .map(|s| s == "succeeded" || s == "failed")
+                        .unwrap_or(false)
+                });
 
-            if all_completed {
-                let has_failed = state.statuses.values().any(|s| s == "failed");
-                state.overall_status =
-                    Some(if has_failed { "Failed" } else { "Succeeded" }.to_string());
-                instance.task_ids.clear();
+                if all_completed {
+                    let has_failed = state.statuses.values().any(|s| s == "failed");
+                    state.overall_status =
+                        Some(if has_failed { "Failed" } else { "Succeeded" }.to_string());
+                    instance.task_ids.clear();
+                }
+
+                all_completed
             }
-
-            all_completed
         }
     }; // 锁在此处释放
 
@@ -265,18 +273,24 @@ pub fn build_user_agent() -> String {
     format!("MXU/{} ({}; {}) Tauri/{}", version, os, arch, tauri_version)
 }
 
-/// 原子写入文件：先写入同目录 `.tmp` 临时文件并落盘 (`sync_all`)，再原子重命名覆盖目标文件。
+static ATOMIC_WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 原子写入文件：先写入同目录唯一临时文件并落盘 (`sync_all`)，再原子重命名覆盖目标文件。
+/// 临时文件名包含 PID 与原子递增序号，防止多线程/多进程并发写入相互踩踏。
 pub fn write_atomic(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> Result<(), std::io::Error> {
     use std::io::Write;
+    use std::sync::atomic::Ordering;
 
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
         }
     }
+    let pid = std::process::id();
+    let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_name = match path.file_name().and_then(|n| n.to_str()) {
-        Some(name) => format!("{name}.tmp"),
-        None => "write.tmp".to_string(),
+        Some(name) => format!("{name}.{pid}.{seq}.tmp"),
+        None => format!("write.{pid}.{seq}.tmp"),
     };
     let tmp_path = path.with_file_name(tmp_name);
     let write_res = (|| -> Result<(), std::io::Error> {

@@ -126,9 +126,6 @@ export default {
     helpImproveRouteTelemetry: 'ルートと座標の最適化',
     helpImproveRouteTelemetryHint:
       'ルート各ポイントの到達ズレ、スタック復帰、採集統計を送信し、引っかかりやすい場所の分析と座標の微調整に役立てます。',
-    helpImproveBlessingStats: '祝福の輝き統計',
-    helpImproveBlessingStatsHint:
-      '最大レベルの色回数とプーリン獲得量を匿名で送信し、虹色確率の確認と推奨戦略の改善に役立てます（UID や端末情報は含まれません）。',
     helpImproveSoftwareDisabledHint: 'デバッグ / 開発版のため、匿名データ送信は無効になっています',
     maxLogsPerInstance: 'インスタンスあたりのログ上限',
     maxLogsPerInstanceHint: '上限を超えると古いログから自動的に破棄します（推奨 500～2000）',
@@ -140,6 +137,23 @@ export default {
 
   // 特殊タスク
   specialTask: {
+    goto: {
+      label: '↩️ 指定タスクへジャンプ',
+      optionLabel: 'ジャンプ設定',
+      optionDescription: '到達時に指定タスクへジャンプします（並び替え時もIDで追従）',
+      targetTaskLabel: '対象タスク',
+      targetStepLabel: '対象番号 (#1~#50)',
+      byStepOnly: '番号で直接指定',
+      disabledTag: '無効',
+      maxJumpsLabel: '最大ジャンプ回数（0=無限）',
+      maxJumpsHint: '0で無限、1〜999で上限到達後に次のタスクへ進みます',
+      infinite: '無限',
+      waitSecondsLabel: 'ジャンプ前待機（秒）',
+      disabledWhileRunning: '実行中はジャンプノードを追加できません',
+      previewTarget: '対象',
+      previewJumps: '回数',
+      previewWait: '待機',
+    },
     sleep: {
       label: '⏳ カウントダウン',
       optionLabel: 'カウントダウン設定',
@@ -270,6 +284,8 @@ export default {
 
   // タスク項目
   taskItem: {
+    stepIndexHint: '実行キュー #{{index}} 番目',
+    stepDisabledHint: '無効（有効化すると実行番号が割り当てられます）',
     options: 'オプション設定',
     noOptions: '設定可能なオプションはありません',
     enabled: '有効',
@@ -442,6 +458,8 @@ export default {
     selectWindow: 'ウィンドウを選択してください',
     noDevices: 'デバイスが見つかりません',
     noWindows: 'ウィンドウが見つかりません',
+    noWindowsHint:
+      'ゲームウィンドウが見つかりません。ランチャーではなくゲーム本体が起動済みで現在の仮想デスクトップ上にあることを確認し、マルチモニター環境ではボーダレス/ウィンドウ表示および管理者実行をお試しください',
     playcoverHint: 'PlayCover アプリのリッスンアドレスを入力',
     lastSelected: '前回の選択 · クリックして検索',
     savedDeviceNotFound:
@@ -765,6 +783,20 @@ export default {
   },
 
   // スケジュール
+  loop: {
+    button: 'ループ',
+    title: 'ループ実行設定',
+    enableLabel: 'キューのループ実行を有効化',
+    countLabel: 'ループ回数',
+    infinite: '無限ループ',
+    fixedCount: '回数指定',
+    intervalLabel: 'ループ間隔（秒）',
+    stopOnErrorLabel: 'タスク失敗時にループを停止',
+    runningReadonlyHint: '実行中は変更できません（停止後に編集可能）',
+    runningBadge: '{{current}}/{{total}} 周目',
+    timesShort: '{{count}}回',
+  },
+
   schedule: {
     title: 'スケジュール実行',
     button: 'スケジュール',

@@ -5,13 +5,14 @@ import ctypes
 from ctypes import wintypes
 import os
 import re
+import time as wall_time
 
 from maa.custom_action import CustomAction
 
 from client_config import parse_custom_param
 from daily.runtime import Runtime
 from registration import agent_action
-from task_control import task_time
+from task_control import TaskStopped
 
 
 WM_CLOSE = 0x0010
@@ -20,7 +21,7 @@ PROCESS_SYNCHRONIZE = 0x00100000
 WAIT_OBJECT_0 = 0x00000000
 
 ALLOWED_CLASSES = {"UnityWndClass", "UnrealWindow"}
-TITLE_PATTERN = re.compile(r"\s*(Petit Planet|星布谷地)\s*")
+TITLE_PATTERN = re.compile(r"\s*(Petit\s*Planet|星布谷地)\s*")
 
 
 def _is_process_alive(kernel32, pid: int) -> bool:
@@ -46,12 +47,23 @@ def _terminate_process(kernel32, pid: int) -> bool:
         kernel32.CloseHandle(handle)
 
 
+def _sleep_stoppable(runtime: Runtime, seconds: float) -> None:
+    deadline = wall_time.monotonic() + max(0.0, float(seconds))
+    while True:
+        if runtime.stopped:
+            raise TaskStopped("任务已停止。")
+        remaining = deadline - wall_time.monotonic()
+        if remaining <= 0:
+            return
+        wall_time.sleep(min(0.05, remaining))
+
+
 @agent_action("maapetit.close_game")
 class CloseGameAction(CustomAction):
     """Gracefully close the connected 《星布谷地》 window, with optional force-exit fallback."""
 
     def run(self, context, argv):
-        runtime = Runtime(context)
+        runtime = Runtime(context, allow_background=True)
         params = parse_custom_param(argv.custom_action_param)
         force_kill = bool(params.get("force_kill", True))
         graceful_wait = max(1.0, min(20.0, float(params.get("graceful_wait", 6.0))))
@@ -115,15 +127,18 @@ class CloseGameAction(CustomAction):
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_val))
         pid = int(pid_val.value)
 
+        if runtime.stopped:
+            raise TaskStopped("任务已停止。")
+
         runtime.log("正在关闭《星布谷地》游戏窗口……")
         user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
 
-        deadline = task_time.monotonic() + graceful_wait
-        while task_time.monotonic() < deadline:
+        deadline = wall_time.monotonic() + graceful_wait
+        while wall_time.monotonic() < deadline:
             if not user32.IsWindow(hwnd) and (pid <= 0 or not _is_process_alive(kernel32, pid)):
                 runtime.log("已正常关闭《星布谷地》。")
                 return True
-            task_time.sleep(0.25)
+            _sleep_stoppable(runtime, 0.25)
 
         if force_kill and pid > 0 and _is_process_alive(kernel32, pid):
             runtime.log("窗口未在预期时间内退出，正在强制结束《星布谷地》进程……", detail=True)

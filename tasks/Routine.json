@@ -138,6 +138,346 @@
           }
         }
       }
+    },
+    "NpcChat_Target": {
+      "type": "select",
+      "label": "目标友邻",
+      "description": "选择要自动循环闲聊的友邻；若不在列表中请选择「自定义友邻名称」并在下方输入。",
+      "default_case": "yunguo",
+      "cases": [
+        {
+          "name": "yunguo",
+          "label": "云果",
+          "pipeline_override": {
+            "MaaPetit_NpcChat": {
+              "custom_action_param": {
+                "target_mode": "云果"
+              }
+            }
+          }
+        },
+        {
+          "name": "mianduoli",
+          "label": "绵朵莉",
+          "pipeline_override": {
+            "MaaPetit_NpcChat": {
+              "custom_action_param": {
+                "target_mode": "绵朵莉"
+              }
+            }
+          }
+        },
+        {
+          "name": "huanxue",
+          "label": "幻雪",
+          "pipeline_override": {
+            "MaaPetit_NpcChat": {
+              "custom_action_param": {
+                "target_mode": "幻雪"
+              }
+            }
+          }
+        },
+        {
+          "name": "yizuoqi",
+          "label": "伊佐奇",
+          "pipeline_override": {
+            "MaaPetit_NpcChat": {
+              "custom_action_param": {
+                "target_mode": "伊佐奇"
+              }
+            }
+          }
+        },
+        {
+          "name": "duojielang",
+          "label": "多杰朗",
+          "pipeline_override": {
+            "MaaPetit_NpcChat": {
+              "custom_action_param": {
+                "target_mode": "多杰朗"
+              }
+            }
+          }
+        },
+        {
+          "name": "manman",
+          "label": "蛮蛮",
+          "pipeline_override": {
+            "MaaPetit_NpcChat": {
+              "custom_action_param": {
+                "target_mode": "蛮蛮"
+              }
+            }
+          }
+        },
+        {
+          "name": "rebeier",
+          "label": "热贝尔",
+          "pipeline_override": {
+            "MaaPetit_NpcChat": {
+              "custom_action_param": {
+                "target_mode": "热贝尔"
+              }
+            }
+          }
+        },
+        {
+          "name": "heyu",
+          "label": "鹤玉",
+          "pipeline_override": {
+            "MaaPetit_NpcChat": {
+              "custom_action_param": {
+                "target_mode": "鹤玉"
+              }
+            }
+          }
+        },
+        {
+          "name": "safeili",
+          "label": "萨飞里",
+          "pipeline_override": {
+            "MaaPetit_NpcChat": {
+              "custom_action_param": {
+                "target_mode": "萨飞里"
+              }
+            }
+          }
+        },
+        {
+          "name": "hapeinuo",
+          "label": "哈佩诺",
+          "pipeline_override": {
+            "MaaPetit_NpcChat": {
+              "custom_action_param": {
+                "target_mode": "哈佩诺"
+              }
+            }
+          }
+        },
+        {
+          "name": "tika",
+          "label": "缇卡",
+          "pipeline_override": {
+            "MaaPetit_NpcChat": {
+              "custom_action_param": {
+                "target_mode": "缇卡"
+              }
+            }
+          }
+        },
+        {
+          "name": "naleina",
+          "label": "纳蕾娜",
+          "pipeline_override": {
+            "MaaPetit_NpcChat": {
+              "custom_action_param": {
+                "target_mode": "纳蕾娜"
+              }
+            }
+          }
+        },
+        {
+          "name": "bayan",
+          "label": "巴彦",
+          "pipeline_override": {
+            "MaaPetit_NpcChat": {
+              "custom_action_param": {
+                "target_mode": "巴彦"
+              }
+            }
+          }
+        },
+        {
+          "name": "aisashani",
+          "label": "艾莎莎尼",
+          "pipeline_override": {
+            "MaaPetit_NpcChat": {
+              "custom_action_param": {
+                "target_mode": "艾莎莎尼"
+              }
+            }
+          }
+        },
+        {
+          "name": "mobai",
+          "label": "莫白",
+          "pipeline_override": {
+            "MaaPetit_NpcChat": {
+              "custom_action_param": {
+                "target_mode": "莫白"
+              }
+            }
+          }
+        },
+        {
+          "name": "gelian",
+          "label": "格连",
+          "pipeline_override": {
+            "MaaPetit_NpcChat": {
+              "custom_action_param": {
+                "target_mode": "格连"
+              }
+            }
+          }
+        },
+        {
+          "name": "moersi",
+          "label": "墨尔斯",
+          "pipeline_override": {
+            "MaaPetit_NpcChat": {
+              "custom_action_param": {
+                "target_mode": "墨尔斯"
+              }
+            }
+          }
+        },
+        {
+          "name": "custom",
+          "label": "自定义友邻名称（下方填名字）",
+          "pipeline_override": {
+            "MaaPetit_NpcChat": {
+              "custom_action_param": {
+                "target_mode": "custom"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "NpcChat_CustomName": {
+      "type": "input",
+      "label": "自定义友邻名称",
+      "description": "仅当「目标友邻」选择「自定义友邻名称」时生效；内置常见 OCR 异体字别名双向匹配。",
+      "inputs": [
+        {
+          "name": "custom_name",
+          "label": "友邻名称",
+          "default": ""
+        }
+      ],
+      "pipeline_override": {
+        "MaaPetit_NpcChat": {
+          "custom_action_param": {
+            "custom_name": "{custom_name}"
+          }
+        }
+      }
+    },
+    "NpcChat_Rounds": {
+      "type": "select",
+      "label": "聊天轮数",
+      "description": "设置连续闲聊轮数；选「持续循环」会一直聊到手动停止。提示：每日通常仅首次闲聊增加好感。",
+      "default_case": "rounds_5",
+      "cases": [
+        {
+          "name": "rounds_1",
+          "label": "1 轮",
+          "pipeline_override": {
+            "MaaPetit_NpcChat": {
+              "custom_action_param": {
+                "max_rounds": 1
+              }
+            }
+          }
+        },
+        {
+          "name": "rounds_3",
+          "label": "3 轮",
+          "pipeline_override": {
+            "MaaPetit_NpcChat": {
+              "custom_action_param": {
+                "max_rounds": 3
+              }
+            }
+          }
+        },
+        {
+          "name": "rounds_5",
+          "label": "5 轮（推荐）",
+          "pipeline_override": {
+            "MaaPetit_NpcChat": {
+              "custom_action_param": {
+                "max_rounds": 5
+              }
+            }
+          }
+        },
+        {
+          "name": "rounds_10",
+          "label": "10 轮",
+          "pipeline_override": {
+            "MaaPetit_NpcChat": {
+              "custom_action_param": {
+                "max_rounds": 10
+              }
+            }
+          }
+        },
+        {
+          "name": "rounds_20",
+          "label": "20 轮",
+          "pipeline_override": {
+            "MaaPetit_NpcChat": {
+              "custom_action_param": {
+                "max_rounds": 20
+              }
+            }
+          }
+        },
+        {
+          "name": "rounds_50",
+          "label": "50 轮",
+          "pipeline_override": {
+            "MaaPetit_NpcChat": {
+              "custom_action_param": {
+                "max_rounds": 50
+              }
+            }
+          }
+        },
+        {
+          "name": "rounds_0",
+          "label": "持续循环直到手动停止",
+          "pipeline_override": {
+            "MaaPetit_NpcChat": {
+              "custom_action_param": {
+                "max_rounds": 0
+              }
+            }
+          }
+        }
+      ]
+    },
+    "NpcChat_NavMode": {
+      "type": "select",
+      "label": "定位方式",
+      "description": "默认先检查是否已在对话中或面前已有 [F] 交互提示，未找到时才打开地图寻路；室内建议选「仅原地聊天」。",
+      "default_case": "auto",
+      "cases": [
+        {
+          "name": "auto",
+          "label": "自动定位（先检面前/对话中，再地图寻路）",
+          "pipeline_override": {
+            "MaaPetit_NpcChat": {
+              "custom_action_param": {
+                "nav_mode": "auto"
+              }
+            }
+          }
+        },
+        {
+          "name": "nearby_only",
+          "label": "仅原地聊天（不开地图，适合室内）",
+          "pipeline_override": {
+            "MaaPetit_NpcChat": {
+              "custom_action_param": {
+                "nav_mode": "nearby_only"
+              }
+            }
+          }
+        }
+      ]
     }
   },
   "task": [
@@ -173,7 +513,7 @@
     {
       "name": "claim_footprints",
       "label": "领取足迹手册",
-      "description": "按 L（或从手机打开络米足迹）进入足迹手册，优先通过右下角橙色礼盒跳转按钮直达可领取页面，依次领完所有已达成的足迹奖励。",
+      "description": "按 L（或从手机打开络米足迹）进入足迹手册，依次领完「常驻」页面中所有已达成的足迹奖励，若已解锁「每日」页签也会自动切换并领完攒满的绕星球圈数奖励。",
       "group": [
         "routine"
       ],
@@ -224,6 +564,25 @@
       "option": [
         "Nav_Mode",
         "Nav_CustomNpc"
+      ]
+    },
+    {
+      "name": "npc_chat",
+      "label": "自动找友邻聊天",
+      "description": "自动循环找指定友邻闲聊：优先复用当前对话或面前的 [F] 交互提示，友邻走开时再通过地图信标寻路；按 OCR 精准点击「找你聊天。」并避开送礼、传送与退出项。提示：每日通常仅首次闲聊增加好感。",
+      "group": [
+        "routine"
+      ],
+      "default_check": false,
+      "entry": "MaaPetit_NpcChat",
+      "controller": [
+        "petit_windows"
+      ],
+      "option": [
+        "NpcChat_Target",
+        "NpcChat_CustomName",
+        "NpcChat_Rounds",
+        "NpcChat_NavMode"
       ]
     },
     {

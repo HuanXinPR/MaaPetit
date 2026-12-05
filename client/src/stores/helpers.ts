@@ -374,7 +374,7 @@ export const isTaskCompatible = (
   resourceName: string | undefined,
 ): boolean => isScopeCompatible(taskDef, controllerName, resourceName, 'allow');
 
-/** 支持「后台运行」模式的纯界面领奖 / 进程控制任务 */
+/** 支持「后台运行」模式的领奖 / 钓鱼 / 沙滩拾取 / 进程控制任务 */
 const BACKGROUND_SUPPORTED_TASKS = new Set<string>([
   'claim_mail',
   'claim_events',
@@ -382,25 +382,83 @@ const BACKGROUND_SUPPORTED_TASKS = new Set<string>([
   'claim_encyclopedia',
   'redeem_codes',
   'close_game',
+  'fishing_spot',
+  'fishing_coastal',
+  'coastal_pickup',
+  'fishing_river',
 ]);
 
-/** 判断当前全局设置是否启用了「后台运行」模式 */
+/** 生效的全局输入模式 */
+export type EffectiveInputMode = 'auto' | 'foreground' | 'background';
+
+/**
+ * 旧版全局配置迁移：将已移除的 `FocusLostBehavior="Background"` 自动迁移为
+ * `InputMode="Auto"` + `FocusLostBehavior="Pause"`（若已显式设置 `InputMode`，含 `Foreground`，则保留）。
+ */
+export const migrateLegacyGlobalOptions = (
+  raw: Record<string, OptionValue> | undefined | null,
+): Record<string, OptionValue> => {
+  if (!raw || typeof raw !== 'object') return {};
+  const focusLost = raw.FocusLostBehavior;
+  if (focusLost && focusLost.type === 'select' && focusLost.caseName?.trim().toLowerCase() === 'background') {
+    const migrated: Record<string, OptionValue> = {
+      ...raw,
+      FocusLostBehavior: { type: 'select', caseName: 'Pause' },
+    };
+    const existingInput = migrated.InputMode;
+    const isMissing =
+      !existingInput ||
+      (existingInput.type === 'select' && !existingInput.caseName?.trim());
+    if (isMissing) {
+      migrated.InputMode = { type: 'select', caseName: 'Auto' };
+    }
+    return migrated;
+  }
+  return raw;
+};
+
+/** 解析当前生效的输入模式（仅在未显式设置 `InputMode` 时兼容旧版 `FocusLostBehavior="Background"` → `'auto'`） */
+export const getEffectiveInputMode = (
+  globalOptionValues: Record<string, OptionValue> | undefined,
+  projectInterface: ProjectInterface | null | undefined,
+): EffectiveInputMode => {
+  const rawInput = globalOptionValues?.InputMode;
+  const legacyFocus = globalOptionValues?.FocusLostBehavior;
+  const isLegacyBg =
+    legacyFocus?.type === 'select' && legacyFocus.caseName?.trim().toLowerCase() === 'background';
+
+  let caseName: string | undefined;
+  if (rawInput && rawInput.type === 'select' && rawInput.caseName?.trim()) {
+    caseName = rawInput.caseName;
+  } else if (isLegacyBg) {
+    return 'auto';
+  } else {
+    const optDef = projectInterface?.option?.InputMode;
+    if (optDef && (!optDef.type || optDef.type === 'select')) {
+      caseName = optDef.default_case || optDef.cases?.[0]?.name;
+    }
+  }
+
+  switch (caseName?.trim().toLowerCase()) {
+    case 'auto':
+      return 'auto';
+    case 'background':
+      return 'background';
+    default:
+      return 'foreground';
+  }
+};
+
+/**
+ * 仅当显式选择「后台兼容」（`InputMode === 'Background'`）时返回 `true`；
+ * `auto` 与 `foreground` 模式允许勾选全部任务。
+ */
 export const isBackgroundModeEnabled = (
   globalOptionValues: Record<string, OptionValue> | undefined,
   projectInterface: ProjectInterface | null | undefined,
-): boolean => {
-  const value = globalOptionValues?.FocusLostBehavior;
-  if (value && value.type === 'select') {
-    return value.caseName === 'Background';
-  }
-  const optDef = projectInterface?.option?.FocusLostBehavior;
-  if (optDef && (!optDef.type || optDef.type === 'select')) {
-    return (optDef.default_case || optDef.cases?.[0]?.name) === 'Background';
-  }
-  return false;
-};
+): boolean => getEffectiveInputMode(globalOptionValues, projectInterface) === 'background';
 
-/** 判断任务在后台运行模式下是否允许执行（MXU 内置/前置任务及纯界面领奖任务允许，3D 寻路/钓鱼等仅限前台） */
+/** 判断任务在显式「后台兼容」模式下是否允许执行（MXU 内置/前置任务、领奖、钓鱼与沙滩拾取允许） */
 export const isTaskBackgroundAllowed = (
   taskName: string | undefined,
   backgroundMode: boolean,

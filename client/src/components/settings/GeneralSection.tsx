@@ -359,7 +359,7 @@ export function GeneralSection() {
         </div>
       </div>
 
-      {/* ⑧ 帮助改进软件（三个独立子开关） */}
+      {/* ⑧ 帮助改进软件（两个独立子开关） */}
       <div className="bg-bg-secondary rounded-xl p-4 border border-border space-y-4">
         <div className="flex items-center gap-3">
           <HeartHandshake className="w-5 h-5 text-accent" />
@@ -403,8 +403,8 @@ export function GeneralSection() {
             </p>
           </div>
           <SwitchButton
-            value={telemetryBlocked ? false : helpImproveRouteTelemetry}
-            disabled={telemetryBlocked}
+            value={telemetryBlocked || !helpImproveSoftware ? false : helpImproveRouteTelemetry}
+            disabled={telemetryBlocked || !helpImproveSoftware}
             onChange={(v) => setHelpImproveRouteTelemetry(v)}
           />
         </div>

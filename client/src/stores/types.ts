@@ -42,59 +42,12 @@ export interface LogEntry {
 
 export type Theme = 'light' | 'dark' | 'system';
 export type Language = 'system' | 'zh-CN' | 'zh-TW' | 'en-US' | 'ja-JP' | 'ko-KR';
-export type PageView = 'main' | 'settings' | 'blessing' | 'exploration' | 'resonance' | 'wardrobe' | 'routes';
+export type PageView = 'main' | 'settings' | 'exploration';
 
 // 定时执行状态信息
 export interface ScheduleExecutionInfo {
   policyName: string;
   startTime: number; // timestamp
-}
-
-// 更新信息类型
-export interface FullUpdatePackage {
-  url: string;
-  filename: string;
-  size: number;
-}
-
-export interface UpdateInfo {
-  hasUpdate: boolean;
-  versionName: string;
-  releaseNote: string;
-  downloadUrl?: string;
-  updateType?: 'incremental' | 'full';
-  channel?: string;
-  fileSize?: number;
-  sha256?: string;
-  filename?: string;
-  downloadSource?: 'mirrorchyan' | 'github';
-  fullPackage?: FullUpdatePackage;
-  // MirrorChyan API 错误信息
-  errorCode?: number;
-  errorMessage?: string;
-}
-
-// 下载进度类型
-export interface DownloadProgress {
-  sourceName?: string;
-  downloadedSize: number;
-  totalSize: number;
-  speed: number;
-  progress: number; // 0-100
-}
-
-// 下载状态类型
-export type DownloadStatus = 'idle' | 'downloading' | 'completed' | 'failed';
-
-// 安装状态类型
-export type InstallStatus = 'idle' | 'installing' | 'completed' | 'failed';
-
-// 更新完成信息（重启后显示）
-export interface JustUpdatedInfo {
-  previousVersion: string;
-  newVersion: string;
-  releaseNote: string;
-  channel?: string;
 }
 
 // 全局快捷键注册失败信息
@@ -125,12 +78,10 @@ export interface AppState {
   autoClearLogsOnLaunch: boolean;
   logRetentionDays: number;
   lastLogCleanupAt: number;
-  /** 是否开启错误与运行诊断上报（帮助改进软件），默认 true；调试 / 开发版本强制关闭 */
+  /** 是否开启错误与运行诊断上报（帮助改进软件），默认 false；调试 / 开发版本强制关闭 */
   helpImproveSoftware: boolean;
-  /** 是否开启路线与坐标调优数据上报（帮助改进软件），默认 true；调试 / 开发版本强制关闭 */
+  /** 是否开启路线与坐标调优数据上报（帮助改进软件），默认 false；调试 / 开发版本强制关闭 */
   helpImproveRouteTelemetry: boolean;
-  /** 是否开启祝福闪光匿名统计上报（帮助改进软件），默认 true */
-  helpImproveBlessingStats: boolean;
   customAccents: CustomAccent[];
   setTheme: (theme: Theme) => void;
   setAccentColor: (accent: AccentColor) => void;
@@ -144,7 +95,6 @@ export interface AppState {
   setLastLogCleanupAt: (timestamp: number) => void;
   setHelpImproveSoftware: (enabled: boolean) => void;
   setHelpImproveRouteTelemetry: (enabled: boolean) => void;
-  setHelpImproveBlessingStats: (enabled: boolean) => void;
   addCustomAccent: (accent: CustomAccent) => void;
   updateCustomAccent: (id: string, accent: CustomAccent) => void;
   removeCustomAccent: (id: string) => void;
@@ -200,7 +150,6 @@ export interface AppState {
   skippedPresetInstanceIds: Set<string>;
   /** v2.3.0: 是否已完成预设初始化（首次启动自动建立预设 tab） */
   presetInitialized: boolean;
-  nikkiPresetVersion: number;
   setPresetInitialized: (value: boolean) => void;
   /** 添加 MXU 特殊任务到实例 */
   addMxuSpecialTask: (
@@ -297,6 +246,11 @@ export interface AppState {
 
   // 设备信息保存
   setInstanceSavedDevice: (instanceId: string, savedDevice: SavedDeviceInfo) => void;
+  // 队列循环执行设置
+  setInstanceLoopSettings: (
+    instanceId: string,
+    loopSettings: import('@/types/interface').LoopSettings,
+  ) => void;
 
   addPreAction: (
     instanceId: string,
@@ -335,6 +289,8 @@ export interface AppState {
             pendingTaskIds: number[];
             currentTaskIndex: number;
             overallStatus: string | null;
+            loopCount?: number;
+            maxLoops?: number | null;
           };
         }
       >;
@@ -376,6 +332,8 @@ export interface AppState {
   mirrorChyanSettings: MirrorChyanSettings;
   setMirrorChyanCdk: (cdk: string) => void;
   setMirrorChyanChannel: (channel: UpdateChannel) => void;
+  setMirrorChyanCustomMirrors: (mirrors: string[]) => void;
+  setMirrorChyanCustomMirrorsOnly: (only: boolean) => void;
 
   // 代理设置
   proxySettings: ProxySettings | undefined;
@@ -462,39 +420,6 @@ export interface AppState {
   /** 前置动作轮询设备就绪后、连接前的额外延迟秒数（默认 5，仅通过编辑 mxu.json 修改） */
   preActionConnectDelaySec: number;
 
-  // 更新检查状态
-  updateInfo: UpdateInfo | null;
-  updateCheckLoading: boolean;
-  showUpdateDialog: boolean;
-  setUpdateInfo: (info: UpdateInfo | null) => void;
-  setUpdateCheckLoading: (loading: boolean) => void;
-  setShowUpdateDialog: (show: boolean) => void;
-
-  // 下载状态
-  downloadStatus: DownloadStatus;
-  downloadProgress: DownloadProgress | null;
-  downloadSavePath: string | null;
-  /** 下载速度持续低于阈值的起始时间戳，速度回升或下载结束时置为 null */
-  slowDownloadSince: number | null;
-  setDownloadStatus: (status: DownloadStatus) => void;
-  setDownloadProgress: (progress: DownloadProgress | null) => void;
-  setDownloadSavePath: (path: string | null) => void;
-  resetDownloadState: () => void;
-
-  // 安装状态
-  showInstallConfirmModal: boolean;
-  installStatus: InstallStatus;
-  installError: string | null;
-  justUpdatedInfo: JustUpdatedInfo | null;
-  /** 自动安装待执行标记（由 tryAutoInstallUpdate 设置，InstallConfirmModal 消费） */
-  autoInstallPending: boolean;
-  setShowInstallConfirmModal: (show: boolean) => void;
-  setInstallStatus: (status: InstallStatus) => void;
-  setInstallError: (error: string | null) => void;
-  setJustUpdatedInfo: (info: JustUpdatedInfo | null) => void;
-  setAutoInstallPending: (pending: boolean) => void;
-  resetInstallState: () => void;
-
   // 最近关闭的实例
   recentlyClosed: RecentlyClosedInstance[];
   reopenRecentlyClosed: (id: string) => string | null;
@@ -506,6 +431,8 @@ export interface AppState {
   maaTaskIdMapping: Record<string, Record<number, string>>;
   instancePendingTaskIds: Record<string, number[]>;
   instanceCurrentTaskIndex: Record<string, number>;
+  /** 后端回报的当前循环轮次与上限（只读缓存） */
+  instanceLoopState: Record<string, { loopCount: number; maxLoops: number | null }>;
   /** 通过 selectedTaskId 反查 maaTaskId（用于 pipeline override） */
   findMaaTaskIdBySelectedTaskId: (instanceId: string, selectedTaskId: string) => number | null;
   /** 清空指定实例的本地任务运行状态缓存 */

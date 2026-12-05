@@ -91,10 +91,13 @@ class Runtime:
     def __init__(self, context, *, allow_background: bool = False):
         self.context = context
         session = active_session()
+        if session is not None:
+            if callable(getattr(session, "log_input_mode_once", None)):
+                session.log_input_mode_once()
         bg_setting = bool(session.background_mode()) if session is not None else False
         self.allow_background = bool(allow_background and bg_setting)
-        if session is not None and self.allow_background:
-            session._allow_background = True
+        if session is not None:
+            session._allow_background = self.allow_background
         self.controller = session.controller if session else context.tasker.controller
         self.game_keys = GameKeys(context)
         self._evidence = session.evidence if session else FailureEvidence()
@@ -109,9 +112,15 @@ class Runtime:
             return session.stopped()
         return bool(self.context.tasker.stopping)
 
+    def _sync_session_background(self) -> None:
+        session = active_session()
+        if session is not None:
+            session._allow_background = self.allow_background
+
     def _foreground_guard(self, *, require_foreground: bool = False) -> None:
         session = active_session()
         if session is not None:
+            session._allow_background = self.allow_background
             use_bg = self.allow_background and not require_foreground
             session.wait(require_foreground=not use_bg, allow_background=use_bg)
 
@@ -132,6 +141,7 @@ class Runtime:
 
     def sleep(self, seconds: float) -> None:
         if seconds > 0:
+            self._sync_session_background()
             task_time.sleep(seconds)
 
     def log(self, text: str, *, detail: bool = False, ui_text: str | None = None) -> None:
@@ -147,6 +157,7 @@ class Runtime:
     def capture(self, *, stop_on_bad_frame: bool = True):
         session = active_session()
         if session is not None:
+            session._allow_background = self.allow_background
             session.wait(allow_background=self.allow_background)
         job = self.controller.post_screencap()
         job.wait()
@@ -165,7 +176,7 @@ class Runtime:
         cx, cy = _clamp_point(x, y)
         if self._use_background_input():
             succeeded = bool(
-                self._foreground_input().click_window_pos(cx, cy, with_cursor_pos=True, hold_alt=hold_alt)
+                self._foreground_input().click_window_pos(cx, cy, with_cursor_pos=False, hold_alt=hold_alt)
             )
         else:
             succeeded = bool(self.controller.post_click(cx, cy).wait().succeeded)
@@ -216,12 +227,22 @@ class Runtime:
     ) -> bool:
         self._foreground_guard()
         use_bg = self._use_background_input()
+        session = active_session()
+        no_brief_focus = bool(
+            session is not None
+            and (
+                (callable(getattr(session, "strict_background_mode", None)) and session.strict_background_mode())
+                or (callable(getattr(session, "background_mode", None)) and session.background_mode())
+            )
+        )
+        # 后台消息模式（Background / Auto 失焦分支）统一走带焦点 burst 的纯 click_window_key，绝不暗中抢夺系统焦点。
+        use_brief_focus = bool(allow_brief_focus and not no_brief_focus)
         if isinstance(target, int):
             if use_bg:
                 adapter = self._foreground_input()
                 succeeded = bool(
                     adapter.pulse_key_brief_focus(target)
-                    if allow_brief_focus
+                    if use_brief_focus
                     else adapter.click_window_key(target)
                 )
             else:
@@ -229,13 +250,16 @@ class Runtime:
         else:
             binding = self.game_keys.get(target) if target in DEFAULTS else parse_key(target)
             if binding.kind == "mouse":
-                self._foreground_guard(require_foreground=True)
-                succeeded = self._foreground_input().click_mouse(binding.code)
+                if use_bg:
+                    succeeded = bool(self._foreground_input().bg_click_mouse(binding.code))
+                else:
+                    self._foreground_guard(require_foreground=True)
+                    succeeded = self._foreground_input().click_mouse(binding.code)
             elif use_bg:
                 adapter = self._foreground_input()
                 succeeded = bool(
                     adapter.pulse_key_brief_focus(binding.code)
-                    if allow_brief_focus
+                    if use_brief_focus
                     else adapter.click_window_key(binding.code)
                 )
             else:
@@ -245,6 +269,7 @@ class Runtime:
         return succeeded
 
     def hold_key(self, target: str, seconds: float) -> bool:
+        self._sync_session_background()
         duration = float(seconds)
         if duration <= 0:
             return self.press_key(target, post_delay=0.0)
@@ -336,11 +361,13 @@ class Runtime:
         exact: bool = False,
         regex: bool = False,
     ) -> OCRHit | None:
+        self._sync_session_background()
         deadline = task_time.monotonic() + max(0.1, float(timeout))
         while not self.stopped:
             hit = self.find_text(patterns, roi=roi, exact=exact, regex=regex)
             if hit is not None:
                 return hit
+            self._sync_session_background()
             if task_time.monotonic() >= deadline:
                 return None
             self.sleep(interval)
@@ -354,6 +381,7 @@ class Runtime:
         threshold: float = 0.8,
         frame=None,
     ) -> tuple[int, int, int, int] | None:
+        self._sync_session_background()
         tpl_list = [templates] if isinstance(templates, str) else list(templates)
         image_root = RESOURCE / "image"
         existing = [tpl for tpl in tpl_list if (image_root / tpl).is_file()]

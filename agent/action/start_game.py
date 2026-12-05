@@ -8,13 +8,19 @@ Handles the full sequence from the title screen into the playable 3D world:
 """
 from __future__ import annotations
 
+import ctypes
+from ctypes import wintypes
+import os
+import time as wall_time
+
 from maa.custom_action import CustomAction
 
 from client_config import parse_custom_param
 from daily.runtime import Runtime
 from game_view import GameFrameSizeError
+from navigation.models import GameWindowClosed
 from registration import agent_action
-from task_control import task_time as time
+from task_control import TaskStopped, active_session, task_time as time
 
 
 TITLE_BTN_ROI = (480, 545, 320, 95)
@@ -46,6 +52,35 @@ def _is_in_game_ready(runtime: Runtime, frame) -> bool:
     return False
 
 
+def _is_hwnd_alive(runtime: Runtime) -> bool:
+    if os.name != "nt":
+        return True
+    try:
+        info = runtime.controller.info
+    except Exception:
+        return True
+    hwnd = info.get("hwnd") if isinstance(info, dict) else None
+    if not isinstance(info, dict) or info.get("type") != "win32" or type(hwnd) is not int or hwnd <= 0:
+        return True
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.IsWindow.argtypes = [wintypes.HWND]
+    user32.IsWindow.restype = wintypes.BOOL
+    return bool(user32.IsWindow(hwnd))
+
+
+def _wait_window_closed_stoppable(runtime: Runtime, seconds: float) -> bool:
+    deadline = wall_time.monotonic() + max(0.0, float(seconds))
+    while True:
+        if not _is_hwnd_alive(runtime):
+            return True
+        if runtime.stopped:
+            raise TaskStopped("任务已停止。")
+        remaining = deadline - wall_time.monotonic()
+        if remaining <= 0:
+            return not _is_hwnd_alive(runtime)
+        wall_time.sleep(min(0.05, remaining))
+
+
 @agent_action("maapetit.start_game", stop_on_failure=True)
 class StartGameAction(CustomAction):
     def __init__(self):
@@ -54,9 +89,15 @@ class StartGameAction(CustomAction):
         self.restart_requested = False
 
     def run(self, context, argv):
-        started = time.monotonic()
         self.elapsed_seconds = 0.0
         self.restart_requested = False
+        session = active_session()
+        started_wall = wall_time.monotonic()
+        started_paused = session.paused_seconds if session is not None else 0.0
+
+        def _active_elapsed() -> float:
+            paused = (session.paused_seconds - started_paused) if session is not None else 0.0
+            return max(0.0, wall_time.monotonic() - started_wall - paused)
 
         options = parse_custom_param(argv.custom_action_param)
         timeout = max(30, min(int(options.get("timeout", 900)), 900))
@@ -64,20 +105,23 @@ class StartGameAction(CustomAction):
         # Keep foreground during title-screen clicks; startup pauses cleanly when unfocused.
         runtime = Runtime(context, allow_background=False)
 
-        runtime.log(f"正在检测《星布谷地》启动与主页状态（超时上限 {timeout} 秒）……")
-        deadline = time.monotonic() + timeout
-        clicked_start = False
-        clicked_enter = False
-        last_action_at = 0.0
-        login_hint_logged = False
-
         try:
+            started = time.monotonic()
+            runtime.log(f"正在检测《星布谷地》启动与主页状态（超时上限 {timeout} 秒）……")
+            deadline = started + timeout
+            clicked_start = False
+            clicked_enter = False
+            last_action_at = 0.0
+            login_hint_logged = False
+
             while time.monotonic() < deadline and not runtime.stopped:
                 try:
-                    frame = runtime.capture(stop_on_bad_frame=(time.monotonic() - started >= 25.0))
+                    frame = runtime.capture(stop_on_bad_frame=(_active_elapsed() >= 25.0))
                 except GameFrameSizeError:
                     time.sleep(1.0)
                     continue
+                except (TaskStopped, GameWindowClosed):
+                    raise
                 except Exception:
                     if runtime.stopped:
                         return False
@@ -125,12 +169,39 @@ class StartGameAction(CustomAction):
                 if runtime.find_text(RESTART_KEYWORDS, roi=CENTER_DIALOG_ROI, frame=frame) is not None:
                     btn = runtime.find_text(CONFIRM_KEYWORDS, roi=CENTER_DIALOG_ROI, frame=frame)
                     if btn is not None and now - last_action_at >= 2.0:
+                        if allow_restart:
+                            if not _is_hwnd_alive(runtime):
+                                self.restart_requested = True
+                                context.tasker.post_stop()
+                                return False
+                            runtime.log("检测到资源更新完成重启提示，已点击确认。")
+                            clicked = runtime.click_box(btn.box, post_delay=0.0)
+                            if not clicked:
+                                last_action_at = time.monotonic()
+                                continue
+                            if not _wait_window_closed_stoppable(runtime, 2.5) and _is_hwnd_alive(runtime):
+                                # Check without session.wait() whether fade-in swallowed the click;
+                                # if the dialog is already gone, hand off to prepare_game()'s 15s HWND teardown wait.
+                                try:
+                                    cap_job = runtime.controller.post_screencap().wait()
+                                    check_frame = runtime.controller.cached_image if getattr(cap_job, "succeeded", True) else None
+                                except Exception:
+                                    check_frame = None
+                                if (
+                                    check_frame is not None
+                                    and _is_hwnd_alive(runtime)
+                                    and runtime.find_text(RESTART_KEYWORDS, roi=CENTER_DIALOG_ROI, frame=check_frame) is not None
+                                ):
+                                    retry_btn = runtime.find_text(CONFIRM_KEYWORDS, roi=CENTER_DIALOG_ROI, frame=check_frame) or btn
+                                    rx, ry, rw, rh = retry_btn.box
+                                    runtime.controller.post_click(rx + rw // 2, ry + rh // 2).wait()
+                                    _wait_window_closed_stoppable(runtime, 2.0)
+                            self.restart_requested = True
+                            context.tasker.post_stop()
+                            return False
                         runtime.log("检测到资源更新完成重启提示，已点击确认。")
                         runtime.click_box(btn.box, post_delay=1.0)
                         last_action_at = time.monotonic()
-                        if allow_restart:
-                            self.restart_requested = True
-                            return False
                     time.sleep(1.0)
                     continue
 
@@ -167,4 +238,4 @@ class StartGameAction(CustomAction):
             context.tasker.post_stop()
             return False
         finally:
-            self.elapsed_seconds = max(0.0, time.monotonic() - started)
+            self.elapsed_seconds = _active_elapsed()

@@ -3,12 +3,15 @@ import { createPortal } from 'react-dom';
 import clsx from 'clsx';
 import {
   Bug,
+  ChefHat,
   ChevronDown,
   ChevronsUp,
   Clock,
   Fish,
+  Flower2,
   Hand,
   MessageSquareMore,
+  Music,
   Shell,
   SlidersHorizontal,
   Sparkles,
@@ -30,6 +33,8 @@ import {
 } from '@/services/explorationService';
 import { explorationFeatures, type ExplorationFeature } from '@/types/exploration';
 import { isTauri } from '@/utils/paths';
+import { CookingWorkbenchModal } from './CookingWorkbenchModal';
+import { FlowerWorkbenchModal } from './FlowerWorkbenchModal';
 import { SwitchTrack } from './ui/SwitchTrack';
 
 export interface AccountStatusActionsProps {
@@ -94,6 +99,13 @@ const ASSIST_ITEMS: readonly AssistItemMeta[] = [
     hint: '手持捕虫网且出现黄色蝴蝶提示时自动按左键',
     icon: Bug,
   },
+  {
+    key: 'AssistRhythm',
+    label: '自动节奏挑战',
+    shortLabel: '节奏',
+    hint: '阿莱舞台节奏挑战中纯视觉识别动作并按拍回放 A/W/D',
+    icon: Music,
+  },
 ];
 
 export function AccountStatusActions({ compact = false }: AccountStatusActionsProps) {
@@ -110,6 +122,8 @@ export function AccountStatusActions({ compact = false }: AccountStatusActionsPr
   const { enabled: assistEnabled, status: assistStatus, error: assistError } = useExplorationStore();
   const [now, setNow] = useState(() => Date.now());
   const [menuOpen, setMenuOpen] = useState(false);
+  const [flowerOpen, setFlowerOpen] = useState(false);
+  const [cookingOpen, setCookingOpen] = useState(false);
   const [compactPopoverPos, setCompactPopoverPos] = useState<{ top: number; right: number } | null>(null);
   const configBtnRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
@@ -235,9 +249,9 @@ export function AccountStatusActions({ compact = false }: AccountStatusActionsPr
               />
               <div className="min-w-0">
                 <div className="flex items-center gap-1.5">
-                  <span className="text-xs font-medium text-text-primary">{item.label}</span>
+                  <span className="text-[13px] font-medium text-text-primary">{item.label}</span>
                 </div>
-                <p className="truncate text-[10px] text-text-muted">{item.hint}</p>
+                <p className="truncate text-xs text-text-muted">{item.hint}</p>
               </div>
             </div>
             <input
@@ -258,19 +272,37 @@ export function AccountStatusActions({ compact = false }: AccountStatusActionsPr
     return (
       <div className="flex items-center gap-1.5 px-1">
         <span
-          className="inline-flex items-center gap-1 rounded-md border border-border bg-bg-secondary px-2 py-0.5 text-[11px] text-text-secondary tabular-nums"
+          className="inline-flex items-center gap-1.5 rounded-md border border-border bg-bg-secondary px-2.5 py-1 text-xs text-text-secondary tabular-nums"
           title={`游戏日 ${dayKey}（06:00 重置），距下次日切 ${resetCountdown}`}
         >
-          <Clock className="h-3 w-3 text-accent" />
+          <Clock className="h-3.5 w-3.5 text-accent" />
           日切 {resetCountdown}
         </span>
+        <button
+          type="button"
+          onClick={() => setFlowerOpen(true)}
+          className="inline-flex items-center gap-1.5 rounded-md border border-border bg-bg-secondary px-2.5 py-1 text-xs font-medium text-text-primary transition-colors hover:border-accent/40 hover:bg-accent/10 hover:text-accent"
+          title="打开花朵杂交工作台：全花系多代配方反查、花田模拟与收集进度"
+        >
+          <Flower2 className="h-3.5 w-3.5 text-accent" />
+          花朵工作台
+        </button>
+        <button
+          type="button"
+          onClick={() => setCookingOpen(true)}
+          className="inline-flex items-center gap-1.5 rounded-md border border-border bg-bg-secondary px-2.5 py-1 text-xs font-medium text-text-primary transition-colors hover:border-accent/40 hover:bg-accent/10 hover:text-accent"
+          title="打开料理食谱工作台：全 104 道料理体力与 Buff 速查、手头食材反查与图鉴收集进度"
+        >
+          <ChefHat className="h-3.5 w-3.5 text-accent" />
+          料理工作台
+        </button>
         {isTauri() && (
           <>
             <button
               type="button"
               onClick={() => handleToggleMaster(!assistEnabled)}
               className={clsx(
-                'inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors',
+                'inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors',
                 assistEnabled
                   ? assistStatus === 'error'
                     ? 'border-warning/50 bg-warning/15 text-warning hover:bg-warning/25'
@@ -284,7 +316,7 @@ export function AccountStatusActions({ compact = false }: AccountStatusActionsPr
                   : `常驻辅助（快捷键 ${dialogueHotkey}，点击右侧配置按钮勾选需要启用的功能）`)
               }
             >
-              <Sparkles className="h-3 w-3" />
+              <Sparkles className="h-3.5 w-3.5" />
               {assistEnabled
                 ? `常驻辅助·开 (${selectedCount})`
                 : selectedCount > 0
@@ -296,7 +328,7 @@ export function AccountStatusActions({ compact = false }: AccountStatusActionsPr
               type="button"
               onClick={openCompactMenu}
               className={clsx(
-                'inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] font-medium transition-colors',
+                'inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs font-medium transition-colors',
                 menuOpen
                   ? 'border-accent/50 bg-accent/15 text-accent'
                   : 'border-border bg-bg-secondary text-text-secondary hover:bg-bg-hover hover:text-text-primary',
@@ -304,7 +336,7 @@ export function AccountStatusActions({ compact = false }: AccountStatusActionsPr
               title="配置常驻辅助启用项"
               aria-expanded={menuOpen}
             >
-              <SlidersHorizontal className="h-3 w-3" />
+              <SlidersHorizontal className="h-3.5 w-3.5" />
             </button>
             {menuOpen &&
               compactPopoverPos &&
@@ -312,26 +344,26 @@ export function AccountStatusActions({ compact = false }: AccountStatusActionsPr
                 <div
                   ref={popoverRef}
                   style={{ top: compactPopoverPos.top, right: compactPopoverPos.right }}
-                  className="fixed z-[120] w-72 rounded-xl border border-border bg-bg-secondary p-3 shadow-lg space-y-2.5"
+                  className="fixed z-[120] w-80 rounded-xl border border-border bg-bg-secondary p-3.5 shadow-lg space-y-2.5"
                 >
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5">
-                      <SlidersHorizontal className="h-3.5 w-3.5 text-accent" />
-                      <span className="text-xs font-semibold text-text-primary">
+                      <SlidersHorizontal className="h-4 w-4 text-accent" />
+                      <span className="text-[13px] font-semibold text-text-primary">
                         常驻辅助配置（{selectedCount}/{totalCount}）
                       </span>
                     </div>
                     <button
                       type="button"
                       onClick={() => setMenuOpen(false)}
-                      className="rounded p-0.5 text-text-muted hover:bg-bg-hover hover:text-text-primary"
+                      className="rounded p-1 text-text-muted hover:bg-bg-hover hover:text-text-primary"
                       aria-label="关闭配置"
                     >
-                      <X className="h-3.5 w-3.5" />
+                      <X className="h-4 w-4" />
                     </button>
                   </div>
                   {renderFeatureChecklist()}
-                  <p className="text-[10px] text-text-muted">
+                  <p className="text-xs text-text-muted">
                     勾选后自动保存配置，点击总开关一键启停所选项。
                   </p>
                 </div>,
@@ -339,37 +371,74 @@ export function AccountStatusActions({ compact = false }: AccountStatusActionsPr
               )}
           </>
         )}
+        <FlowerWorkbenchModal open={flowerOpen} onClose={() => setFlowerOpen(false)} />
+        <CookingWorkbenchModal open={cookingOpen} onClose={() => setCookingOpen(false)} />
       </div>
     );
   }
 
   return (
-    <div className="rounded-xl border border-border bg-bg-secondary p-3 space-y-2.5">
+    <div className="rounded-xl border border-border bg-bg-secondary p-3.5 space-y-2.5">
       <div className="flex items-center justify-between gap-2">
         <div className="min-w-0">
-          <div className="flex items-center gap-1.5">
-            <span className="text-xs font-semibold text-text-primary">星布谷地 · 快捷辅助</span>
-            <span className="rounded bg-accent/12 px-1.5 py-0.5 text-[10px] font-medium text-accent tabular-nums">
+          <div className="flex items-center gap-2">
+            <span className="text-[13px] font-semibold text-text-primary">星布谷地 · 快捷辅助</span>
+            <span className="rounded bg-accent/12 px-1.5 py-0.5 text-xs font-medium text-accent tabular-nums">
               {dayKey}
             </span>
           </div>
-          <p className="mt-0.5 text-[11px] text-text-secondary tabular-nums">
+          <p className="mt-1 text-xs text-text-secondary tabular-nums">
             距下次 06:00 日切 {resetCountdown}
           </p>
         </div>
       </div>
 
-      <div className="flex items-center justify-between gap-2 rounded-lg border border-border/60 bg-bg-primary/60 px-2.5 py-1.5 text-[11px]">
+      <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 rounded-lg border border-border/60 bg-bg-primary/60 px-3 py-2 text-xs">
         <span className="inline-flex items-center gap-1.5 text-text-secondary">
-          <Store className="h-3.5 w-3.5 text-accent shrink-0" />
-          <span>
-            格连菜市：<strong className="font-medium text-text-primary">{market.label}</strong>
+          <Store className="h-4 w-4 text-accent shrink-0" />
+          <span className="text-[13px] font-semibold text-text-primary">格连菜市</span>
+          <span className="rounded bg-bg-tertiary px-1.5 py-0.5 text-xs font-medium text-text-primary">
+            {market.label}
           </span>
         </span>
-        <span className="text-text-muted tabular-nums">
+        <span className="text-xs text-text-secondary tabular-nums">
           距 {market.nextLabel} {market.countdown}
         </span>
       </div>
+
+      <button
+        type="button"
+        onClick={() => setFlowerOpen(true)}
+        className="flex w-full items-center justify-between gap-2 rounded-lg border border-border/60 bg-bg-primary/60 px-3 py-2.5 text-left transition-colors hover:border-accent/45 hover:bg-accent/10 group"
+        title="打开花朵杂交工作台：全花系多代配方反查、花田摆阵模拟与收集进度"
+      >
+        <span className="inline-flex items-center gap-2 min-w-0">
+          <Flower2 className="h-4 w-4 shrink-0 text-accent" />
+          <span className="truncate text-[13px] font-semibold text-text-primary group-hover:text-accent transition-colors">
+            花朵杂交工作台
+          </span>
+        </span>
+        <span className="shrink-0 text-xs text-text-secondary group-hover:text-accent transition-colors">
+          配方 · 模拟 · 收集
+        </span>
+      </button>
+
+      <button
+        type="button"
+        onClick={() => setCookingOpen(true)}
+        className="flex w-full items-center justify-between gap-2 rounded-lg border border-border/60 bg-bg-primary/60 px-3 py-2.5 text-left transition-colors hover:border-accent/45 hover:bg-accent/10 group"
+        title="打开料理食谱工作台：全 104 道料理体力与 Buff 速查、手头食材反查与图鉴收集进度"
+      >
+        <span className="inline-flex items-center gap-2 min-w-0">
+          <ChefHat className="h-4 w-4 shrink-0 text-accent" />
+          <span className="truncate text-[13px] font-semibold text-text-primary group-hover:text-accent transition-colors">
+            料理食谱工作台
+          </span>
+        </span>
+        <span className="shrink-0 text-xs text-text-secondary group-hover:text-accent transition-colors">
+          食谱 · 反查 · 图鉴
+        </span>
+      </button>
 
       {isTauri() && (
         <div
@@ -384,7 +453,7 @@ export function AccountStatusActions({ compact = false }: AccountStatusActionsPr
         >
           {/* 统一总开关行 */}
           <label
-            className="flex cursor-pointer items-center justify-between gap-2 px-2.5 py-2"
+            className="flex cursor-pointer items-center justify-between gap-2 px-3 py-2.5"
             title={
               assistError ||
               '一键启停所有已勾选的常驻辅助功能，点击下方「配置项」展开二级菜单勾选子项'
@@ -402,15 +471,15 @@ export function AccountStatusActions({ compact = false }: AccountStatusActionsPr
                 )}
               />
               <div className="min-w-0">
-                <div className="flex items-center gap-1.5">
-                  <span className="text-xs font-semibold text-text-primary">常驻辅助</span>
-                  <span className="rounded bg-bg-tertiary px-1 py-0.5 text-[10px] font-mono text-text-secondary">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[13px] font-semibold text-text-primary">常驻辅助</span>
+                  <span className="rounded bg-bg-tertiary px-1.5 py-0.5 text-xs font-mono text-text-secondary">
                     {dialogueHotkey}
                   </span>
                   {assistEnabled && (
                     <span
                       className={clsx(
-                        'rounded px-1.5 py-0.5 text-[10px] font-medium',
+                        'rounded px-1.5 py-0.5 text-xs font-medium',
                         assistStatus === 'running'
                           ? 'bg-accent/15 text-accent'
                           : assistStatus === 'error'
@@ -422,7 +491,7 @@ export function AccountStatusActions({ compact = false }: AccountStatusActionsPr
                     </span>
                   )}
                 </div>
-                <p className="truncate text-[10px] text-text-muted">
+                <p className="mt-0.5 truncate text-xs text-text-muted">
                   {assistError ||
                     (selectedCount > 0
                       ? `已选 ${selectedCount}/${totalCount} 项，总开关一键启停`
@@ -444,16 +513,16 @@ export function AccountStatusActions({ compact = false }: AccountStatusActionsPr
           <button
             type="button"
             onClick={() => setMenuOpen((prev) => !prev)}
-            className="flex w-full items-center justify-between gap-2 border-t border-border/60 px-2.5 py-1.5 text-left transition-colors hover:bg-bg-hover/50"
+            className="flex w-full items-center justify-between gap-2 border-t border-border/60 px-3 py-2 text-left transition-colors hover:bg-bg-hover/50"
             aria-expanded={menuOpen}
           >
-            <div className="flex min-w-0 flex-wrap items-center gap-1">
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
               {selectedCount > 0 ? (
                 enabledItems.map((item) => (
                   <span
                     key={item.key}
                     className={clsx(
-                      'inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-medium',
+                      'inline-flex items-center rounded px-2 py-0.5 text-xs font-medium',
                       assistEnabled
                         ? 'bg-accent/15 text-accent'
                         : 'bg-bg-tertiary text-text-secondary',
@@ -463,29 +532,32 @@ export function AccountStatusActions({ compact = false }: AccountStatusActionsPr
                   </span>
                 ))
               ) : (
-                <span className="text-[10px] text-text-muted">点击配置常驻功能项</span>
+                <span className="text-xs text-text-muted">点击配置常驻功能项</span>
               )}
             </div>
-            <span className="inline-flex shrink-0 items-center gap-1 text-[10px] font-medium text-text-secondary">
-              <SlidersHorizontal className="h-3 w-3" />
+            <span className="inline-flex shrink-0 items-center gap-1 text-xs font-medium text-text-secondary">
+              <SlidersHorizontal className="h-3.5 w-3.5" />
               <span>{menuOpen ? '收起' : '配置'}</span>
               <ChevronDown
-                className={clsx('h-3 w-3 transition-transform', menuOpen && 'rotate-180')}
+                className={clsx('h-3.5 w-3.5 transition-transform', menuOpen && 'rotate-180')}
               />
             </span>
           </button>
 
           {/* 二级配置菜单（默认折叠，展开后勾选各项） */}
           {menuOpen && (
-            <div className="border-t border-border/60 bg-bg-secondary/70 p-2 space-y-2 rounded-b-lg">
+            <div className="border-t border-border/60 bg-bg-secondary/70 p-2.5 space-y-2 rounded-b-lg">
               {renderFeatureChecklist()}
-              <p className="px-1 text-[10px] text-text-muted">
+              <p className="px-1 text-xs text-text-muted">
                 勾选即时保存；常驻总开关开启时实时生效，关闭后保留所选配置。
               </p>
             </div>
           )}
         </div>
       )}
+
+      <FlowerWorkbenchModal open={flowerOpen} onClose={() => setFlowerOpen(false)} />
+      <CookingWorkbenchModal open={cookingOpen} onClose={() => setCookingOpen(false)} />
     </div>
   );
 }

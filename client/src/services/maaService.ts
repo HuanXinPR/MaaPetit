@@ -513,8 +513,10 @@ export const maaService = {
     piEnvs?: Record<string, string>,
     controllerInfo?: ControllerTelemetryInfo,
     logRedactSecrets?: string[],
+    loopConfig?: (import('@/types/interface').LoopSettings & { loopStartIndex?: number }) | null,
+    startFromIndex?: number,
   ): Promise<number[]> {
-    const { devMode, projectInterface, helpImproveRouteTelemetry, helpImproveBlessingStats } = useAppStore.getState();
+    const { devMode, projectInterface, helpImproveSoftware, helpImproveRouteTelemetry } = useAppStore.getState();
     const hasDeveloperTask = tasks.some((task) => task.entry === ROUTE_TEST_ENTRY ||
       isDeveloperTask(projectInterface?.task.find((def) => def.entry === task.entry)));
     if (hasDeveloperTask && !devMode) {
@@ -530,7 +532,7 @@ export const maaService = {
       // 是否还在执行以 MaaTaskerRunning 的实时结果为准。
       if (Object.values(state.instances).some(item => item.isRunning))
         throw new Error('请先停止正在运行的任务组，再启动日常或辅助功能。');
-    piEnvs = { ...piEnvs, PI_MAAPETIT_DEV_MODE: devMode ? '1' : '0', PI_MAAPETIT_ROUTE_TELEMETRY: helpImproveRouteTelemetry ? '1' : '0', PI_MAAPETIT_BLESSING_STATS: helpImproveBlessingStats ? '1' : '0', PI_MAAPETIT_RUN_PLAN: JSON.stringify({
+    piEnvs = { ...piEnvs, PI_MAAPETIT_DEV_MODE: devMode ? '1' : '0', PI_MAAPETIT_ROUTE_TELEMETRY: helpImproveSoftware && helpImproveRouteTelemetry ? '1' : '0', PI_MAAPETIT_RUN_PLAN: JSON.stringify({
       schema_version: 1, id: crypto.randomUUID(), instance: instanceId,
       entries: tasks.map(task => task.entry),
     }) };
@@ -552,6 +554,24 @@ export const maaService = {
         tcpCompatMode,
       );
     }
+    const serializedLoopConfig = loopConfig?.enabled
+      ? {
+          enabled: true,
+          count: Math.max(0, Math.min(999, Math.trunc(loopConfig.count || 0))),
+          interval_secs: Math.max(0, Math.min(86400, Math.trunc(loopConfig.intervalSecs || 0))),
+          stop_on_error: Boolean(loopConfig.stopOnError),
+          loop_start_index:
+            typeof loopConfig.loopStartIndex === 'number' &&
+            Number.isInteger(loopConfig.loopStartIndex) &&
+            loopConfig.loopStartIndex > 0
+              ? loopConfig.loopStartIndex
+              : 0,
+        }
+      : null;
+    const normalizedStartIndex =
+      typeof startFromIndex === 'number' && Number.isInteger(startFromIndex) && startFromIndex >= 0
+        ? startFromIndex
+        : null;
     if (!isTauri()) {
       const result = await apiPost<{ taskIds: number[] }>(
         `/maa/instances/${instanceId}/tasks/start`,
@@ -562,6 +582,8 @@ export const maaService = {
           tcp_compat_mode: tcpCompatMode || false,
           pi_envs: agentConfigs && agentConfigs.length > 0 && piEnvs ? piEnvs : null,
           controller_info: controllerInfo ?? null,
+          loop_config: serializedLoopConfig,
+          start_from_index: normalizedStartIndex,
         },
       );
       log.info('任务已提交 (HTTP), taskIds:', result.taskIds);
@@ -576,6 +598,8 @@ export const maaService = {
       tcpCompatMode: tcpCompatMode || false,
       piEnvs: hasAgent && piEnvs ? piEnvs : null,
       controllerInfo: controllerInfo ?? null,
+      loopConfig: serializedLoopConfig,
+      startFromIndex: normalizedStartIndex,
     });
     log.info('任务已提交, taskIds:', taskIds);
     return taskIds;
@@ -706,6 +730,8 @@ export const maaService = {
           pendingTaskIds: number[];
           currentTaskIndex: number;
           overallStatus: string | null;
+          loopCount: number;
+          maxLoops: number | null;
         };
       }
     >;
@@ -721,6 +747,8 @@ export const maaService = {
         pending_task_ids: number[];
         current_task_index: number;
         overall_status: string | null;
+        loop_count?: number;
+        max_loops?: number | null;
       };
       type RawInstanceState = {
         connected: boolean;
@@ -756,6 +784,8 @@ export const maaService = {
             pendingTaskIds: number[];
             currentTaskIndex: number;
             overallStatus: string | null;
+            loopCount: number;
+            maxLoops: number | null;
           };
         }
       > = {};
@@ -773,6 +803,8 @@ export const maaService = {
             pendingTaskIds: trs.pending_task_ids ?? [],
             currentTaskIndex: trs.current_task_index ?? 0,
             overallStatus: trs.overall_status ?? null,
+            loopCount: typeof trs.loop_count === 'number' ? trs.loop_count : 0,
+            maxLoops: typeof trs.max_loops === 'number' ? trs.max_loops : null,
           },
         };
       }

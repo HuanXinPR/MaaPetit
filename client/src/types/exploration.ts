@@ -43,6 +43,12 @@ export const explorationFeatures = [
     description: '手持捕虫网且画面出现黄色蝴蝶捕捉提示图标时自动按左键捕捉。',
     defaultValue: false,
   },
+  {
+    key: 'AssistRhythm',
+    label: '自动节奏挑战',
+    description: '参加阿莱舞台「节奏挑战」时纯视觉识别主持人动作并按节拍自动按键，不依赖声音。',
+    defaultValue: false,
+  },
 ] as const;
 
 export type ExplorationFeature = typeof explorationFeatures[number]['key'];

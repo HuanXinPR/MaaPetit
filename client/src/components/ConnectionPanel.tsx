@@ -526,12 +526,14 @@ export function ConnectionPanel() {
         setCachedWin32Windows(windows);
         if (!isActiveInstance(instanceId)) return;
 
-        // 自动连接策略（与 Adb 一致）
+        // 自动连接策略（与 Adb 一致；若仅发现 1 个匹配游戏窗口则直接回退选中，避免标题细微变化误报未找到）
         let autoSelected: Win32Window | null = null;
         if (savedDevice?.windowName) {
           const matched = windows.filter((w) => w.window_name === savedDevice.windowName);
           if (matched.length === 1) {
             autoSelected = matched[0];
+          } else if (matched.length === 0 && windows.length === 1) {
+            autoSelected = windows[0];
           }
         } else if (windows.length > 0) {
           // 没有保存窗口时自动选择第一个
@@ -552,6 +554,8 @@ export function ConnectionPanel() {
         } else if (windows.length > 0) {
           // 有保存窗口但匹配失败，显示下拉框让用户选择
           setShowDeviceDropdown(true);
+        } else {
+          setDeviceError(t('controller.noWindowsHint'));
         }
       } else if (controllerType === 'WlRoots') {
         const sockets = await maaService.findWlrootsSockets();
@@ -1244,9 +1248,11 @@ export function ConnectionPanel() {
         setCachedWin32Windows(windows);
         if (!isActiveInstance(instanceId)) return;
 
-        // 尝试匹配保存的窗口名称
+        // 尝试匹配保存的窗口名称；若当前仅存在唯一匹配游戏窗口则直接连接
         if (savedDevice?.windowName) {
-          const matched = windows.find((w) => w.window_name === savedDevice.windowName);
+          const matched =
+            windows.find((w) => w.window_name === savedDevice.windowName) ??
+            (windows.length === 1 ? windows[0] : undefined);
           if (matched) {
             // 找到匹配的，自动连接
             setIsSearching(false);
@@ -1254,7 +1260,11 @@ export function ConnectionPanel() {
             return;
           }
           // 没找到匹配的，显示错误提示
-          setDeviceError(t('controller.savedWindowNotFound'));
+          setDeviceError(
+            windows.length === 0
+              ? t('controller.noWindowsHint')
+              : t('controller.savedWindowNotFound'),
+          );
         }
 
         // 显示搜索结果供用户选择

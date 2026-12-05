@@ -184,6 +184,21 @@
     },
     "timeout": 150000
   },
+  "MaaPetit_NpcChat": {
+    "recognition": "DirectHit",
+    "action": "Custom",
+    "custom_action": "maapetit.npc_chat",
+    "custom_action_param": {
+      "target_mode": "云果",
+      "custom_name": "",
+      "max_rounds": 5,
+      "nav_mode": "auto",
+      "nav_timeout_s": 65.0,
+      "round_timeout_s": 90.0,
+      "reacquire_wait_s": 2.5
+    },
+    "timeout": 7200000
+  },
   "MaaPetit_RedeemCodes": {
     "recognition": "DirectHit",
     "action": "Custom",
@@ -205,6 +220,7 @@
       "reel_timeout": 45.0,
       "auto_eat": true,
       "auto_aim": true,
+      "target_quality": "all",
       "record_harvest": true
     },
     "timeout": 1800000
@@ -214,12 +230,64 @@
     "action": "Custom",
     "custom_action": "maapetit.coastal_fishing",
     "custom_action_param": {
+      "max_catches": 0,
+      "bite_timeout": 18.0,
+      "reel_timeout": 45.0,
+      "auto_eat": true,
+      "target_quality": "all",
+      "record_harvest": true,
+      "coast_offset_px": 165,
+      "patrol_mode": "unlimited",
+      "patrol_minutes": 10.0,
+      "auto_return_coast": true
+    },
+    "timeout": 7200000
+  },
+  "MaaPetit_BazaarBridgeFishing": {
+    "recognition": "DirectHit",
+    "action": "Custom",
+    "custom_action": "maapetit.bazaar_bridge_fishing",
+    "custom_action_param": {
+      "max_catches": 0,
+      "bite_timeout": 18.0,
+      "reel_timeout": 45.0,
+      "auto_eat": true,
+      "record_harvest": true
+    },
+    "timeout": 7200000
+  },
+  "MaaPetit_CoastalPickup": {
+    "recognition": "DirectHit",
+    "action": "Custom",
+    "custom_action": "maapetit.coastal_pickup",
+    "custom_action_param": {
+      "filter_mode": "shell_coral",
+      "patrol_minutes": 5.0,
+      "interval_minutes": 30.0,
+      "max_cycles": 0,
+      "beach_offset_px": 225.0,
+      "auto_jump": true,
+      "patrol_mode": "scheduled",
+      "auto_return_coast": true
+    },
+    "timeout": 28800000
+  },
+  "MaaPetit_RiverFishing": {
+    "recognition": "DirectHit",
+    "action": "Custom",
+    "custom_action": "maapetit.river_fishing",
+    "custom_action_param": {
       "max_catches": 50,
       "bite_timeout": 18.0,
       "reel_timeout": 45.0,
       "auto_eat": true,
       "record_harvest": true,
-      "coast_offset_px": 140
+      "river_offset_px": 120.0,
+      "nav_mode": "none",
+      "nav_target": "",
+      "patrol_mode": "by_catches",
+      "patrol_minutes": 8.0,
+      "auto_find_river": true
     },
     "timeout": 7200000
   },

@@ -5,7 +5,6 @@ import {
   Paintbrush,
   Keyboard,
   Settings2,
-  Download,
   Bug,
   Info,
   Menu,
@@ -29,7 +28,6 @@ import {
   AppearanceSection,
   HotkeySection,
   GeneralSection,
-  UpdateSection,
   DebugSection,
   AboutSection,
   CustomAccentModal,
@@ -273,15 +271,12 @@ export function SettingsPage({ onClose }: SettingsPageProps) {
     items.push({ id: 'hotkeys', icon: Keyboard, labelKey: 'settings.hotkeys' });
     items.push({ id: 'ai-assistant', icon: Bot, labelKey: 'settings.aiAssistant' });
     items.push({ id: 'webserver', icon: Globe, labelKey: 'webserver.title' });
-    if (projectInterface?.mirrorchyan_rid || projectInterface?.github) {
-      items.push({ id: 'update', icon: Download, labelKey: 'mirrorChyan.title' });
-    }
     items.push(
       { id: 'debug', icon: Bug, labelKey: 'debug.title' },
       { id: 'about', icon: Info, labelKey: 'about.title' },
     );
     return items;
-  }, [projectInterface?.mirrorchyan_rid, projectInterface?.github, settingsSections.length]);
+  }, [settingsSections.length]);
 
   // 当前高亮的 section
   const [activeSection, setActiveSection] = useState('appearance');
@@ -501,9 +496,6 @@ export function SettingsPage({ onClose }: SettingsPageProps) {
 
             {/* Web 服务设置 */}
             <WebServerSection />
-
-            {/* MirrorChyan 更新设置 */}
-            <UpdateSection />
 
             {/* 调试 */}
             <DebugSection />

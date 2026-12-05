@@ -1,0 +1,4469 @@
+/**
+ * 《星布谷地》（Petit Planet）料理食谱数据、体力性价比与手头食材反查引擎。
+ *
+ * 收录 104 道料理（简单菜 / 招牌菜 / 宴客菜 / 自由烹饪 / 秘制菜），涵盖：
+ * - 厨具分类：煮锅、烤箱、榨汁机
+ * - 恢复力气（体力）与单食材回复性价比
+ * - 劳作与探索增益 Buff：钓鱼之力、轻盈潜行、大力敲伐、大力播洒、快速翻土及自由烹饪概率词条
+ * - 手头食材反查（支持父类隐含匹配与普通/特优/顶级品质模式）
+ */
+
+export type CookingApplianceId = 'pot' | 'oven' | 'juicer';
+
+export type DishCategoryId = 'simple' | 'signature' | 'banquet' | 'free' | 'secret';
+
+export type DishQuality = 'normal' | 'purple' | 'gold';
+
+export type IngredientQuality = 'normal' | 'purple' | 'gold';
+
+export type BuffFamilyId =
+  | 'fishing'
+  | 'stealth'
+  | 'chop'
+  | 'sow'
+  | 'till'
+  | 'random'
+  | 'none';
+
+export type BuffTier = 1 | 2 | 3;
+
+export type IngredientId =
+  | 'any_fish'
+  | 'freshwater_fish'
+  | 'sea_fish'
+  | 'any_seafood'
+  | 'shrimp'
+  | 'crab'
+  | 'shellfish'
+  | 'lobster'
+  | 'sea_urchin'
+  | 'any_grain'
+  | 'wheat'
+  | 'rice'
+  | 'milk'
+  | 'egg'
+  | 'meat'
+  | 'any_veg'
+  | 'red_veg'
+  | 'green_veg'
+  | 'yellow_veg'
+  | 'tomato'
+  | 'carrot'
+  | 'potato'
+  | 'cucumber'
+  | 'cabbage'
+  | 'chili'
+  | 'garlic'
+  | 'eggplant'
+  | 'corn'
+  | 'bamboo_shoot'
+  | 'mushroom'
+  | 'any_fruit'
+  | 'red_fruit'
+  | 'green_fruit'
+  | 'yellow_fruit'
+  | 'apple'
+  | 'strawberry'
+  | 'melon'
+  | 'pineapple'
+  | 'mango'
+  | 'avocado'
+  | 'cactus_fruit'
+  | 'plum'
+  | 'blueberry'
+  | 'flower'
+  | 'veg_dish'
+  | 'meat_dish'
+  | 'unknown';
+
+export type PantryGroupId = 'fish' | 'seafood' | 'grain_dairy' | 'vegetable' | 'fruit_flower';
+
+export type PantryQualityMode = 'ignore' | 'normal_only' | 'up_to_purple';
+
+export type RecipeSortMode = 'default' | 'stamina_desc' | 'efficiency_desc';
+
+export interface IngredientSlot {
+  /** 该槽位接受的任意一种食材或类别 ID */
+  accepts: IngredientId[];
+  /** 面向用户的槽位展示名 */
+  label: string;
+  /** 最低品质要求（普通 / 特优紫 / 顶级金） */
+  quality: IngredientQuality;
+  /** 是否为泛类别槽位（如蔬菜类、鱼类） */
+  isCategory: boolean;
+}
+
+export interface CuisineRecipe {
+  id: string;
+  name: string;
+  category: DishCategoryId;
+  appliance: CookingApplianceId;
+  quality: DishQuality;
+  /** 恢复力气数值；待补充的秘制菜为 null */
+  stamina: number | null;
+  ingredients: IngredientSlot[];
+  tags: string[];
+  buffFamily: BuffFamilyId;
+  buffTier: BuffTier | null;
+  buffLabel: string;
+  note: string;
+}
+
+export interface PantryOption {
+  id: IngredientId;
+  label: string;
+  group: PantryGroupId;
+  isCategory?: boolean;
+  /** 拥有该食材时自动满足的父类/泛类标签 */
+  implies: IngredientId[];
+}
+
+export interface PantryPreset {
+  id: string;
+  label: string;
+  description: string;
+  ingredients: IngredientId[];
+  qualityMode: PantryQualityMode;
+}
+
+export interface RecipeFilterOptions {
+  query?: string;
+  appliance?: CookingApplianceId | 'all';
+  category?: DishCategoryId | 'all';
+  buffFamily?: BuffFamilyId | 'all';
+  quality?: DishQuality | 'all';
+  zeroRareOnly?: boolean;
+  sortBy?: RecipeSortMode;
+}
+
+export interface PantryMatchResult {
+  craftable: CuisineRecipe[];
+  almostReady: Array<{
+    recipe: CuisineRecipe;
+    missingSlots: IngredientSlot[];
+  }>;
+}
+
+export const COOKING_APPLIANCES: ReadonlyArray<{ id: CookingApplianceId; label: string }> = [
+  { id: 'pot', label: '煮锅' },
+  { id: 'oven', label: '烤箱' },
+  { id: 'juicer', label: '榨汁机' },
+];
+
+export const DISH_CATEGORIES: ReadonlyArray<{ id: DishCategoryId; label: string; hint: string }> = [
+  { id: 'simple', label: '简单菜', hint: '2 份食材，门槛低、适合日常回体续航' },
+  { id: 'signature', label: '招牌菜', hint: '3 份食材，中阶高回体与一至三阶增益' },
+  { id: 'banquet', label: '宴客菜', hint: '4 份食材，高回复力气与二至三阶强力增益' },
+  { id: 'free', label: '自由烹饪', hint: '任意 2 份素/荤食材即出什锦，挂机零食谱自给' },
+  { id: 'secret', label: '秘制菜', hint: '友邻好感或任务解锁的专属食谱' },
+];
+
+export const DISH_QUALITIES: ReadonlyArray<{ id: DishQuality; label: string; short: string }> = [
+  { id: 'normal', label: '普通品质', short: '普通' },
+  { id: 'purple', label: '特优品质(紫)', short: '特优·紫' },
+  { id: 'gold', label: '顶级品质(金)', short: '顶级·金' },
+];
+
+export const BUFF_FAMILIES: ReadonlyArray<{
+  id: BuffFamilyId;
+  label: string;
+  summary: string;
+}> = [
+  { id: 'fishing', label: '钓鱼之力', summary: '提升钓鱼手感和咬钩/拉杆容错，适合海岸与街市钓鱼' },
+  { id: 'stealth', label: '轻盈潜行', summary: '潜行时不易惊动生物，适合赶海与捕虫' },
+  { id: 'chop', label: '大力敲伐', summary: '提升砍树、敲矿等采集敲伐效率' },
+  { id: 'sow', label: '大力播洒', summary: '提升农田播种、浇水与照料效率' },
+  { id: 'till', label: '快速翻土', summary: '加快开垦与翻土节奏，适合大片种田' },
+  { id: 'random', label: '概率随机', summary: '自由烹饪什锦菜，按食材品质概率获得增益' },
+  { id: 'none', label: '纯回体无词条', summary: '专注回复力气，常用于日常挂机自动吃食物' },
+];
+
+export const PANTRY_GROUPS: ReadonlyArray<{ id: PantryGroupId; label: string }> = [
+  { id: 'fish', label: '鱼类（钓鱼）' },
+  { id: 'seafood', label: '海鲜（赶海）' },
+  { id: 'grain_dairy', label: '谷物与蛋奶肉' },
+  { id: 'vegetable', label: '蔬菜与菌菇' },
+  { id: 'fruit_flower', label: '水果与鲜花' },
+];
+
+export const PANTRY_OPTIONS: ReadonlyArray<PantryOption> = [
+  // 鱼类
+  { id: 'any_fish', label: '任意鱼类', group: 'fish', isCategory: true, implies: ['meat_dish'] },
+  { id: 'freshwater_fish', label: '淡水鱼', group: 'fish', isCategory: true, implies: ['any_fish', 'meat_dish'] },
+  { id: 'sea_fish', label: '海鱼', group: 'fish', isCategory: true, implies: ['any_fish', 'meat_dish'] },
+  // 海鲜
+  { id: 'any_seafood', label: '任意海鲜', group: 'seafood', isCategory: true, implies: ['meat_dish'] },
+  { id: 'shrimp', label: '虾类', group: 'seafood', isCategory: true, implies: ['any_seafood', 'meat_dish'] },
+  { id: 'crab', label: '蟹类', group: 'seafood', isCategory: true, implies: ['any_seafood', 'meat_dish'] },
+  { id: 'shellfish', label: '贝类', group: 'seafood', isCategory: true, implies: ['any_seafood', 'meat_dish'] },
+  { id: 'lobster', label: '龙虾', group: 'seafood', implies: ['any_seafood', 'meat_dish'] },
+  { id: 'sea_urchin', label: '海胆', group: 'seafood', implies: ['any_seafood', 'meat_dish'] },
+  // 谷物与蛋奶肉
+  { id: 'any_grain', label: '任意谷物', group: 'grain_dairy', isCategory: true, implies: ['veg_dish'] },
+  { id: 'wheat', label: '小麦', group: 'grain_dairy', implies: ['any_grain', 'veg_dish'] },
+  { id: 'rice', label: '水稻', group: 'grain_dairy', implies: ['any_grain', 'veg_dish'] },
+  { id: 'milk', label: '奶', group: 'grain_dairy', implies: ['veg_dish'] },
+  { id: 'egg', label: '蛋', group: 'grain_dairy', implies: ['meat_dish'] },
+  { id: 'meat', label: '肉', group: 'grain_dairy', implies: ['meat_dish'] },
+  // 蔬菜与菌菇
+  { id: 'any_veg', label: '任意蔬菜', group: 'vegetable', isCategory: true, implies: ['veg_dish'] },
+  { id: 'red_veg', label: '红色蔬菜', group: 'vegetable', isCategory: true, implies: ['any_veg', 'veg_dish'] },
+  { id: 'green_veg', label: '绿色蔬菜', group: 'vegetable', isCategory: true, implies: ['any_veg', 'veg_dish'] },
+  { id: 'yellow_veg', label: '黄色蔬菜', group: 'vegetable', isCategory: true, implies: ['any_veg', 'veg_dish'] },
+  { id: 'tomato', label: '番茄', group: 'vegetable', implies: ['red_veg', 'any_veg', 'veg_dish'] },
+  { id: 'carrot', label: '胡萝卜', group: 'vegetable', implies: ['any_veg', 'veg_dish'] },
+  { id: 'potato', label: '土豆', group: 'vegetable', implies: ['yellow_veg', 'any_veg', 'veg_dish'] },
+  { id: 'cucumber', label: '黄瓜', group: 'vegetable', implies: ['green_veg', 'any_veg', 'veg_dish'] },
+  { id: 'cabbage', label: '卷心菜', group: 'vegetable', implies: ['green_veg', 'any_veg', 'veg_dish'] },
+  { id: 'chili', label: '辣椒', group: 'vegetable', implies: ['red_veg', 'any_veg', 'veg_dish'] },
+  { id: 'garlic', label: '大蒜', group: 'vegetable', implies: ['any_veg', 'veg_dish'] },
+  { id: 'eggplant', label: '茄子', group: 'vegetable', implies: ['any_veg', 'veg_dish'] },
+  { id: 'corn', label: '玉米', group: 'vegetable', implies: ['yellow_veg', 'any_veg', 'veg_dish'] },
+  { id: 'bamboo_shoot', label: '竹笋', group: 'vegetable', implies: ['green_veg', 'any_veg', 'veg_dish'] },
+  { id: 'mushroom', label: '蘑菇', group: 'vegetable', isCategory: true, implies: ['veg_dish'] },
+  // 水果与鲜花
+  { id: 'any_fruit', label: '任意水果', group: 'fruit_flower', isCategory: true, implies: ['veg_dish'] },
+  { id: 'red_fruit', label: '红色水果', group: 'fruit_flower', isCategory: true, implies: ['any_fruit', 'veg_dish'] },
+  { id: 'green_fruit', label: '绿色水果', group: 'fruit_flower', isCategory: true, implies: ['any_fruit', 'veg_dish'] },
+  { id: 'yellow_fruit', label: '黄色水果', group: 'fruit_flower', isCategory: true, implies: ['any_fruit', 'veg_dish'] },
+  { id: 'apple', label: '苹果', group: 'fruit_flower', implies: ['red_fruit', 'any_fruit', 'veg_dish'] },
+  { id: 'strawberry', label: '草莓', group: 'fruit_flower', implies: ['red_fruit', 'any_fruit', 'veg_dish'] },
+  { id: 'melon', label: '甜瓜', group: 'fruit_flower', implies: ['green_fruit', 'any_fruit', 'veg_dish'] },
+  { id: 'pineapple', label: '菠萝', group: 'fruit_flower', implies: ['yellow_fruit', 'any_fruit', 'veg_dish'] },
+  { id: 'mango', label: '芒果', group: 'fruit_flower', implies: ['yellow_fruit', 'any_fruit', 'veg_dish'] },
+  { id: 'avocado', label: '牛油果', group: 'fruit_flower', implies: ['green_fruit', 'any_fruit', 'veg_dish'] },
+  { id: 'cactus_fruit', label: '仙人掌果', group: 'fruit_flower', implies: ['red_fruit', 'any_fruit', 'veg_dish'] },
+  { id: 'plum', label: '李子', group: 'fruit_flower', implies: ['any_fruit', 'veg_dish'] },
+  { id: 'blueberry', label: '蓝莓', group: 'fruit_flower', implies: ['any_fruit', 'veg_dish'] },
+  { id: 'flower', label: '鲜花', group: 'fruit_flower', isCategory: true, implies: ['veg_dish'] },
+];
+
+export const QUICK_PANTRY_PRESETS: ReadonlyArray<PantryPreset> = [
+  {
+    id: 'fishing_loop',
+    label: '钓鱼巡逻自给',
+    description: '仅用普通鱼获即可做出的挂机补给菜（零稀有材料）',
+    ingredients: ['any_fish', 'freshwater_fish', 'sea_fish'],
+    qualityMode: 'normal_only',
+  },
+  {
+    id: 'beachcombing_loop',
+    label: '赶海巡逻自给',
+    description: '仅用普通海鲜/虾蟹贝即可做出的体力补给菜',
+    ingredients: ['any_seafood', 'shrimp', 'crab', 'shellfish', 'lobster', 'sea_urchin'],
+    qualityMode: 'normal_only',
+  },
+  {
+    id: 'fishing_plus_farm',
+    label: '鱼获 + 常见作物',
+    description: '钓鱼搭配小麦/水稻/番茄，解锁钓鱼之力与高性价比主食',
+    ingredients: ['any_fish', 'freshwater_fish', 'sea_fish', 'wheat', 'rice', 'tomato', 'any_veg'],
+    qualityMode: 'up_to_purple',
+  },
+  {
+    id: 'farm_basics',
+    label: '农田基础作物',
+    description: '仅普通谷物、常见蔬果与蘑菇可做的日常料理',
+    ingredients: ['wheat', 'rice', 'tomato', 'carrot', 'potato', 'cucumber', 'any_veg', 'any_fruit', 'mushroom'],
+    qualityMode: 'normal_only',
+  },
+];
+
+const PANTRY_OPTION_MAP: ReadonlyMap<IngredientId, PantryOption> = new Map(
+  PANTRY_OPTIONS.map((opt) => [opt.id, opt]),
+);
+
+export const CUISINE_RECIPES: ReadonlyArray<CuisineRecipe> = [
+  {
+    "id": "和煦花果茶",
+    "name": "和煦花果茶",
+    "category": "simple",
+    "appliance": "pot",
+    "quality": "normal",
+    "stamina": 30,
+    "ingredients": [
+      {
+        "accepts": [
+          "any_fruit",
+          "flower"
+        ],
+        "label": "水果类/鲜花",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "flower"
+        ],
+        "label": "鲜花",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "饮品"
+    ],
+    "buffFamily": "none",
+    "buffTier": null,
+    "buffLabel": "",
+    "note": ""
+  },
+  {
+    "id": "馥郁瓜果茶",
+    "name": "馥郁瓜果茶",
+    "category": "simple",
+    "appliance": "pot",
+    "quality": "normal",
+    "stamina": 30,
+    "ingredients": [
+      {
+        "accepts": [
+          "any_fruit"
+        ],
+        "label": "水果类",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "any_fruit"
+        ],
+        "label": "水果类",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "饮品"
+    ],
+    "buffFamily": "none",
+    "buffTier": null,
+    "buffLabel": "",
+    "note": ""
+  },
+  {
+    "id": "菌菇汤",
+    "name": "菌菇汤",
+    "category": "simple",
+    "appliance": "pot",
+    "quality": "normal",
+    "stamina": 30,
+    "ingredients": [
+      {
+        "accepts": [
+          "mushroom"
+        ],
+        "label": "蘑菇",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "mushroom"
+        ],
+        "label": "蘑菇",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "素菜",
+      "汤羹"
+    ],
+    "buffFamily": "none",
+    "buffTier": null,
+    "buffLabel": "",
+    "note": ""
+  },
+  {
+    "id": "时鱼汤",
+    "name": "时鱼汤",
+    "category": "simple",
+    "appliance": "pot",
+    "quality": "normal",
+    "stamina": 40,
+    "ingredients": [
+      {
+        "accepts": [
+          "any_fish"
+        ],
+        "label": "鱼类",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "any_fish"
+        ],
+        "label": "鱼类",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "荤菜",
+      "汤羹"
+    ],
+    "buffFamily": "none",
+    "buffTier": null,
+    "buffLabel": "",
+    "note": ""
+  },
+  {
+    "id": "靓仔鱼虾汤",
+    "name": "靓仔鱼虾汤",
+    "category": "simple",
+    "appliance": "pot",
+    "quality": "normal",
+    "stamina": 40,
+    "ingredients": [
+      {
+        "accepts": [
+          "any_seafood"
+        ],
+        "label": "海鲜",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "shrimp"
+        ],
+        "label": "虾类",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "荤菜",
+      "汤羹"
+    ],
+    "buffFamily": "none",
+    "buffTier": null,
+    "buffLabel": "",
+    "note": ""
+  },
+  {
+    "id": "海胆龙虾汤",
+    "name": "海胆龙虾汤",
+    "category": "simple",
+    "appliance": "pot",
+    "quality": "normal",
+    "stamina": 40,
+    "ingredients": [
+      {
+        "accepts": [
+          "sea_urchin"
+        ],
+        "label": "海胆",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "lobster"
+        ],
+        "label": "龙虾",
+        "quality": "normal",
+        "isCategory": false
+      }
+    ],
+    "tags": [
+      "素菜",
+      "汤羹"
+    ],
+    "buffFamily": "none",
+    "buffTier": null,
+    "buffLabel": "",
+    "note": ""
+  },
+  {
+    "id": "菌菇鲜鱼羹",
+    "name": "菌菇鲜鱼羹",
+    "category": "simple",
+    "appliance": "pot",
+    "quality": "normal",
+    "stamina": 40,
+    "ingredients": [
+      {
+        "accepts": [
+          "mushroom"
+        ],
+        "label": "蘑菇",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "any_fish"
+        ],
+        "label": "鱼类",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "荤菜",
+      "汤羹"
+    ],
+    "buffFamily": "none",
+    "buffTier": null,
+    "buffLabel": "",
+    "note": ""
+  },
+  {
+    "id": "暖暖阳汤面",
+    "name": "暖暖阳汤面",
+    "category": "simple",
+    "appliance": "pot",
+    "quality": "normal",
+    "stamina": 40,
+    "ingredients": [
+      {
+        "accepts": [
+          "wheat"
+        ],
+        "label": "小麦",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "wheat"
+        ],
+        "label": "小麦",
+        "quality": "normal",
+        "isCategory": false
+      }
+    ],
+    "tags": [
+      "素菜",
+      "主食"
+    ],
+    "buffFamily": "none",
+    "buffTier": null,
+    "buffLabel": "",
+    "note": ""
+  },
+  {
+    "id": "乡蔬小麦面",
+    "name": "乡蔬小麦面",
+    "category": "simple",
+    "appliance": "pot",
+    "quality": "normal",
+    "stamina": 40,
+    "ingredients": [
+      {
+        "accepts": [
+          "wheat"
+        ],
+        "label": "小麦",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "any_veg"
+        ],
+        "label": "蔬菜类",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "素菜",
+      "主食"
+    ],
+    "buffFamily": "none",
+    "buffTier": null,
+    "buffLabel": "",
+    "note": ""
+  },
+  {
+    "id": "乡野粥",
+    "name": "乡野粥",
+    "category": "simple",
+    "appliance": "pot",
+    "quality": "normal",
+    "stamina": 40,
+    "ingredients": [
+      {
+        "accepts": [
+          "any_grain"
+        ],
+        "label": "谷物类",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "any_veg"
+        ],
+        "label": "蔬菜类",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "素菜",
+      "主食"
+    ],
+    "buffFamily": "none",
+    "buffTier": null,
+    "buffLabel": "",
+    "note": ""
+  },
+  {
+    "id": "谷物粥",
+    "name": "谷物粥",
+    "category": "simple",
+    "appliance": "pot",
+    "quality": "normal",
+    "stamina": 40,
+    "ingredients": [
+      {
+        "accepts": [
+          "any_grain"
+        ],
+        "label": "谷物类",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "any_grain"
+        ],
+        "label": "谷物类",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "素菜",
+      "主食"
+    ],
+    "buffFamily": "chop",
+    "buffTier": 1,
+    "buffLabel": "大力敲伐一阶",
+    "note": ""
+  },
+  {
+    "id": "炒鲜蔬",
+    "name": "炒鲜蔬",
+    "category": "simple",
+    "appliance": "pot",
+    "quality": "normal",
+    "stamina": 40,
+    "ingredients": [
+      {
+        "accepts": [
+          "any_veg"
+        ],
+        "label": "蔬菜类",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "any_veg"
+        ],
+        "label": "蔬菜类",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "素菜",
+      "炒菜"
+    ],
+    "buffFamily": "sow",
+    "buffTier": 1,
+    "buffLabel": "大力播洒一阶",
+    "note": ""
+  },
+  {
+    "id": "番茄龙虾汤",
+    "name": "番茄龙虾汤",
+    "category": "simple",
+    "appliance": "pot",
+    "quality": "normal",
+    "stamina": 40,
+    "ingredients": [
+      {
+        "accepts": [
+          "tomato"
+        ],
+        "label": "番茄",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "lobster"
+        ],
+        "label": "龙虾",
+        "quality": "normal",
+        "isCategory": false
+      }
+    ],
+    "tags": [
+      "荤菜",
+      "汤羹"
+    ],
+    "buffFamily": "chop",
+    "buffTier": 1,
+    "buffLabel": "大力敲伐一阶",
+    "note": ""
+  },
+  {
+    "id": "汤汁番茄鱼",
+    "name": "汤汁番茄鱼",
+    "category": "simple",
+    "appliance": "pot",
+    "quality": "normal",
+    "stamina": 45,
+    "ingredients": [
+      {
+        "accepts": [
+          "tomato"
+        ],
+        "label": "番茄",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "freshwater_fish"
+        ],
+        "label": "淡水鱼",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "荤菜",
+      "炒菜"
+    ],
+    "buffFamily": "none",
+    "buffTier": null,
+    "buffLabel": "",
+    "note": ""
+  },
+  {
+    "id": "炒蟹贝",
+    "name": "炒蟹贝",
+    "category": "simple",
+    "appliance": "pot",
+    "quality": "normal",
+    "stamina": 45,
+    "ingredients": [
+      {
+        "accepts": [
+          "crab"
+        ],
+        "label": "蟹类",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "shellfish"
+        ],
+        "label": "贝类",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "荤菜",
+      "炒菜"
+    ],
+    "buffFamily": "none",
+    "buffTier": null,
+    "buffLabel": "",
+    "note": ""
+  },
+  {
+    "id": "蒸海鲜",
+    "name": "蒸海鲜",
+    "category": "simple",
+    "appliance": "pot",
+    "quality": "normal",
+    "stamina": 45,
+    "ingredients": [
+      {
+        "accepts": [
+          "any_seafood"
+        ],
+        "label": "海鲜",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "any_seafood"
+        ],
+        "label": "海鲜",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "荤菜",
+      "炖菜"
+    ],
+    "buffFamily": "none",
+    "buffTier": null,
+    "buffLabel": "",
+    "note": ""
+  },
+  {
+    "id": "拾贝粥",
+    "name": "拾贝粥",
+    "category": "simple",
+    "appliance": "pot",
+    "quality": "normal",
+    "stamina": 45,
+    "ingredients": [
+      {
+        "accepts": [
+          "shellfish"
+        ],
+        "label": "贝类",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "any_grain"
+        ],
+        "label": "谷物类",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "荤菜",
+      "主食"
+    ],
+    "buffFamily": "none",
+    "buffTier": null,
+    "buffLabel": "",
+    "note": ""
+  },
+  {
+    "id": "海鲜粥",
+    "name": "海鲜粥",
+    "category": "simple",
+    "appliance": "pot",
+    "quality": "normal",
+    "stamina": 45,
+    "ingredients": [
+      {
+        "accepts": [
+          "any_seafood"
+        ],
+        "label": "海鲜",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "any_grain"
+        ],
+        "label": "谷物类",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "荤菜",
+      "主食"
+    ],
+    "buffFamily": "none",
+    "buffTier": null,
+    "buffLabel": "",
+    "note": ""
+  },
+  {
+    "id": "胡萝卜炖肉",
+    "name": "胡萝卜炖肉",
+    "category": "simple",
+    "appliance": "pot",
+    "quality": "purple",
+    "stamina": 50,
+    "ingredients": [
+      {
+        "accepts": [
+          "carrot"
+        ],
+        "label": "胡萝卜",
+        "quality": "purple",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "meat"
+        ],
+        "label": "肉",
+        "quality": "normal",
+        "isCategory": false
+      }
+    ],
+    "tags": [
+      "荤菜",
+      "炖菜"
+    ],
+    "buffFamily": "chop",
+    "buffTier": 1,
+    "buffLabel": "大力敲伐一阶",
+    "note": ""
+  },
+  {
+    "id": "四时蔬果汤",
+    "name": "四时蔬果汤",
+    "category": "simple",
+    "appliance": "pot",
+    "quality": "purple",
+    "stamina": 50,
+    "ingredients": [
+      {
+        "accepts": [
+          "any_veg"
+        ],
+        "label": "蔬菜类",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "any_fruit"
+        ],
+        "label": "水果类",
+        "quality": "purple",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "素菜",
+      "汤羹"
+    ],
+    "buffFamily": "till",
+    "buffTier": 1,
+    "buffLabel": "快速翻土一阶",
+    "note": ""
+  },
+  {
+    "id": "沁凉水果面",
+    "name": "沁凉水果面",
+    "category": "simple",
+    "appliance": "pot",
+    "quality": "purple",
+    "stamina": 60,
+    "ingredients": [
+      {
+        "accepts": [
+          "any_fruit"
+        ],
+        "label": "水果类",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "wheat"
+        ],
+        "label": "小麦",
+        "quality": "purple",
+        "isCategory": false
+      }
+    ],
+    "tags": [
+      "素菜",
+      "主食"
+    ],
+    "buffFamily": "sow",
+    "buffTier": 1,
+    "buffLabel": "大力播洒一阶",
+    "note": ""
+  },
+  {
+    "id": "果香鱼壶",
+    "name": "果香鱼壶",
+    "category": "simple",
+    "appliance": "pot",
+    "quality": "purple",
+    "stamina": 70,
+    "ingredients": [
+      {
+        "accepts": [
+          "any_fruit"
+        ],
+        "label": "水果类",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "any_fish"
+        ],
+        "label": "鱼类",
+        "quality": "purple",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "荤菜",
+      "炖菜"
+    ],
+    "buffFamily": "fishing",
+    "buffTier": 1,
+    "buffLabel": "钓鱼之力一阶",
+    "note": ""
+  },
+  {
+    "id": "海鲜大铺面",
+    "name": "海鲜大铺面",
+    "category": "simple",
+    "appliance": "pot",
+    "quality": "purple",
+    "stamina": 70,
+    "ingredients": [
+      {
+        "accepts": [
+          "wheat"
+        ],
+        "label": "小麦",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "any_seafood"
+        ],
+        "label": "海鲜",
+        "quality": "purple",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "荤菜",
+      "主食"
+    ],
+    "buffFamily": "stealth",
+    "buffTier": 1,
+    "buffLabel": "轻盈潜行一阶",
+    "note": ""
+  },
+  {
+    "id": "绚烂果汁",
+    "name": "绚烂果汁",
+    "category": "simple",
+    "appliance": "juicer",
+    "quality": "normal",
+    "stamina": 30,
+    "ingredients": [
+      {
+        "accepts": [
+          "any_fruit"
+        ],
+        "label": "水果类",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "any_fruit"
+        ],
+        "label": "水果类",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "饮品"
+    ],
+    "buffFamily": "none",
+    "buffTier": null,
+    "buffLabel": "",
+    "note": ""
+  },
+  {
+    "id": "恬恬莓米酿",
+    "name": "恬恬莓米酿",
+    "category": "simple",
+    "appliance": "juicer",
+    "quality": "normal",
+    "stamina": 35,
+    "ingredients": [
+      {
+        "accepts": [
+          "any_fruit"
+        ],
+        "label": "水果类",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "any_grain"
+        ],
+        "label": "谷物类",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "饮品"
+    ],
+    "buffFamily": "none",
+    "buffTier": null,
+    "buffLabel": "",
+    "note": ""
+  },
+  {
+    "id": "青蔬果汁",
+    "name": "青蔬果汁",
+    "category": "simple",
+    "appliance": "juicer",
+    "quality": "normal",
+    "stamina": 35,
+    "ingredients": [
+      {
+        "accepts": [
+          "any_veg"
+        ],
+        "label": "蔬菜类",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "any_fruit"
+        ],
+        "label": "水果类",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "饮品"
+    ],
+    "buffFamily": "none",
+    "buffTier": null,
+    "buffLabel": "",
+    "note": ""
+  },
+  {
+    "id": "甘蔬米酪",
+    "name": "甘蔬米酪",
+    "category": "simple",
+    "appliance": "juicer",
+    "quality": "normal",
+    "stamina": 35,
+    "ingredients": [
+      {
+        "accepts": [
+          "rice"
+        ],
+        "label": "水稻",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "any_veg"
+        ],
+        "label": "蔬菜类",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "饮品"
+    ],
+    "buffFamily": "none",
+    "buffTier": null,
+    "buffLabel": "",
+    "note": ""
+  },
+  {
+    "id": "绵密麦奶",
+    "name": "绵密麦奶",
+    "category": "simple",
+    "appliance": "juicer",
+    "quality": "purple",
+    "stamina": 50,
+    "ingredients": [
+      {
+        "accepts": [
+          "any_grain"
+        ],
+        "label": "谷物类",
+        "quality": "purple",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "milk"
+        ],
+        "label": "奶",
+        "quality": "normal",
+        "isCategory": false
+      }
+    ],
+    "tags": [
+      "饮品"
+    ],
+    "buffFamily": "till",
+    "buffTier": 1,
+    "buffLabel": "快速翻土一阶",
+    "note": ""
+  },
+  {
+    "id": "炽汁多果烤串",
+    "name": "炽汁多果烤串",
+    "category": "simple",
+    "appliance": "oven",
+    "quality": "normal",
+    "stamina": 30,
+    "ingredients": [
+      {
+        "accepts": [
+          "any_fruit"
+        ],
+        "label": "水果类",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "any_fruit"
+        ],
+        "label": "水果类",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "素菜",
+      "烤焙"
+    ],
+    "buffFamily": "none",
+    "buffTier": null,
+    "buffLabel": "",
+    "note": ""
+  },
+  {
+    "id": "烤米布丁",
+    "name": "烤米布丁",
+    "category": "simple",
+    "appliance": "oven",
+    "quality": "normal",
+    "stamina": 35,
+    "ingredients": [
+      {
+        "accepts": [
+          "rice"
+        ],
+        "label": "水稻",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "rice"
+        ],
+        "label": "水稻",
+        "quality": "normal",
+        "isCategory": false
+      }
+    ],
+    "tags": [
+      "甜点"
+    ],
+    "buffFamily": "chop",
+    "buffTier": 1,
+    "buffLabel": "大力敲伐一阶",
+    "note": ""
+  },
+  {
+    "id": "麦烘蛋糕",
+    "name": "麦烘蛋糕",
+    "category": "simple",
+    "appliance": "oven",
+    "quality": "normal",
+    "stamina": 35,
+    "ingredients": [
+      {
+        "accepts": [
+          "any_grain"
+        ],
+        "label": "谷物类",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "egg"
+        ],
+        "label": "蛋",
+        "quality": "normal",
+        "isCategory": false
+      }
+    ],
+    "tags": [
+      "甜点"
+    ],
+    "buffFamily": "none",
+    "buffTier": null,
+    "buffLabel": "",
+    "note": ""
+  },
+  {
+    "id": "蘑菇果蔬烤串",
+    "name": "蘑菇果蔬烤串",
+    "category": "simple",
+    "appliance": "oven",
+    "quality": "normal",
+    "stamina": 40,
+    "ingredients": [
+      {
+        "accepts": [
+          "any_veg"
+        ],
+        "label": "蔬菜类",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "mushroom"
+        ],
+        "label": "蘑菇",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "素菜",
+      "烤焙"
+    ],
+    "buffFamily": "none",
+    "buffTier": null,
+    "buffLabel": "",
+    "note": ""
+  },
+  {
+    "id": "鱼香焗饭",
+    "name": "鱼香焗饭",
+    "category": "simple",
+    "appliance": "oven",
+    "quality": "normal",
+    "stamina": 45,
+    "ingredients": [
+      {
+        "accepts": [
+          "any_fish"
+        ],
+        "label": "鱼类",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "any_grain"
+        ],
+        "label": "谷物类",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "荤菜",
+      "主食"
+    ],
+    "buffFamily": "none",
+    "buffTier": null,
+    "buffLabel": "",
+    "note": ""
+  },
+  {
+    "id": "果酥烤鱼",
+    "name": "果酥烤鱼",
+    "category": "simple",
+    "appliance": "oven",
+    "quality": "normal",
+    "stamina": 45,
+    "ingredients": [
+      {
+        "accepts": [
+          "any_fruit"
+        ],
+        "label": "水果类",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "sea_fish"
+        ],
+        "label": "海鱼",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "荤菜",
+      "烤焙"
+    ],
+    "buffFamily": "none",
+    "buffTier": null,
+    "buffLabel": "",
+    "note": ""
+  },
+  {
+    "id": "菠香烤鱼串",
+    "name": "菠香烤鱼串",
+    "category": "simple",
+    "appliance": "oven",
+    "quality": "normal",
+    "stamina": 45,
+    "ingredients": [
+      {
+        "accepts": [
+          "any_fish"
+        ],
+        "label": "鱼类",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "pineapple"
+        ],
+        "label": "菠萝",
+        "quality": "normal",
+        "isCategory": false
+      }
+    ],
+    "tags": [
+      "荤菜",
+      "烤焙"
+    ],
+    "buffFamily": "none",
+    "buffTier": null,
+    "buffLabel": "",
+    "note": ""
+  },
+  {
+    "id": "蔬风烤鱼",
+    "name": "蔬风烤鱼",
+    "category": "simple",
+    "appliance": "oven",
+    "quality": "normal",
+    "stamina": 45,
+    "ingredients": [
+      {
+        "accepts": [
+          "any_veg"
+        ],
+        "label": "蔬菜类",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "freshwater_fish"
+        ],
+        "label": "淡水鱼",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "素菜",
+      "烤焙"
+    ],
+    "buffFamily": "none",
+    "buffTier": null,
+    "buffLabel": "",
+    "note": ""
+  },
+  {
+    "id": "海烩焗饭",
+    "name": "海烩焗饭",
+    "category": "simple",
+    "appliance": "oven",
+    "quality": "purple",
+    "stamina": 70,
+    "ingredients": [
+      {
+        "accepts": [
+          "any_seafood"
+        ],
+        "label": "海鲜",
+        "quality": "purple",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "any_grain"
+        ],
+        "label": "谷物类",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "荤菜",
+      "主食"
+    ],
+    "buffFamily": "stealth",
+    "buffTier": 1,
+    "buffLabel": "轻盈潜行一阶",
+    "note": ""
+  },
+  {
+    "id": "甜瓜花茶",
+    "name": "甜瓜花茶",
+    "category": "signature",
+    "appliance": "pot",
+    "quality": "normal",
+    "stamina": 40,
+    "ingredients": [
+      {
+        "accepts": [
+          "melon"
+        ],
+        "label": "甜瓜",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "flower"
+        ],
+        "label": "鲜花",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "melon"
+        ],
+        "label": "甜瓜",
+        "quality": "normal",
+        "isCategory": false
+      }
+    ],
+    "tags": [
+      "饮品"
+    ],
+    "buffFamily": "none",
+    "buffTier": null,
+    "buffLabel": "",
+    "note": ""
+  },
+  {
+    "id": "果蔬沙拉",
+    "name": "果蔬沙拉",
+    "category": "signature",
+    "appliance": "pot",
+    "quality": "normal",
+    "stamina": 60,
+    "ingredients": [
+      {
+        "accepts": [
+          "yellow_fruit"
+        ],
+        "label": "黄色水果",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "red_fruit"
+        ],
+        "label": "红色水果",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "green_fruit"
+        ],
+        "label": "绿色水果",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "素菜",
+      "主食"
+    ],
+    "buffFamily": "none",
+    "buffTier": null,
+    "buffLabel": "",
+    "note": ""
+  },
+  {
+    "id": "番笋红宋汤",
+    "name": "番笋红宋汤",
+    "category": "signature",
+    "appliance": "pot",
+    "quality": "purple",
+    "stamina": 70,
+    "ingredients": [
+      {
+        "accepts": [
+          "tomato"
+        ],
+        "label": "番茄",
+        "quality": "purple",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "bamboo_shoot"
+        ],
+        "label": "竹笋",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "potato"
+        ],
+        "label": "土豆",
+        "quality": "normal",
+        "isCategory": false
+      }
+    ],
+    "tags": [
+      "素菜",
+      "炖菜"
+    ],
+    "buffFamily": "till",
+    "buffTier": 1,
+    "buffLabel": "快速翻土一阶",
+    "note": ""
+  },
+  {
+    "id": "茄茄擂辣饭",
+    "name": "茄茄擂辣饭",
+    "category": "signature",
+    "appliance": "pot",
+    "quality": "purple",
+    "stamina": 70,
+    "ingredients": [
+      {
+        "accepts": [
+          "eggplant"
+        ],
+        "label": "茄子",
+        "quality": "purple",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "chili"
+        ],
+        "label": "辣椒",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "rice"
+        ],
+        "label": "水稻",
+        "quality": "normal",
+        "isCategory": false
+      }
+    ],
+    "tags": [
+      "素菜",
+      "主食"
+    ],
+    "buffFamily": "sow",
+    "buffTier": 1,
+    "buffLabel": "大力播洒一阶",
+    "note": ""
+  },
+  {
+    "id": "刺锅海胆蒸蛋",
+    "name": "刺锅海胆蒸蛋",
+    "category": "signature",
+    "appliance": "pot",
+    "quality": "purple",
+    "stamina": 70,
+    "ingredients": [
+      {
+        "accepts": [
+          "sea_urchin"
+        ],
+        "label": "海胆",
+        "quality": "purple",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "crab"
+        ],
+        "label": "蟹类",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "egg"
+        ],
+        "label": "蛋",
+        "quality": "normal",
+        "isCategory": false
+      }
+    ],
+    "tags": [
+      "荤菜",
+      "炒菜"
+    ],
+    "buffFamily": "stealth",
+    "buffTier": 1,
+    "buffLabel": "轻盈潜行一阶",
+    "note": ""
+  },
+  {
+    "id": "满满大烩菜",
+    "name": "满满大烩菜",
+    "category": "signature",
+    "appliance": "pot",
+    "quality": "purple",
+    "stamina": 70,
+    "ingredients": [
+      {
+        "accepts": [
+          "mushroom"
+        ],
+        "label": "蘑菇",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "corn"
+        ],
+        "label": "玉米",
+        "quality": "purple",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "any_veg"
+        ],
+        "label": "蔬菜类",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "素菜",
+      "炒菜"
+    ],
+    "buffFamily": "till",
+    "buffTier": 1,
+    "buffLabel": "快速翻土一阶",
+    "note": ""
+  },
+  {
+    "id": "裹裹虾炸鱼",
+    "name": "裹裹虾炸鱼",
+    "category": "signature",
+    "appliance": "pot",
+    "quality": "purple",
+    "stamina": 80,
+    "ingredients": [
+      {
+        "accepts": [
+          "any_fish"
+        ],
+        "label": "鱼类",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "any_grain"
+        ],
+        "label": "谷物类",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "shrimp"
+        ],
+        "label": "虾类",
+        "quality": "purple",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "荤菜",
+      "炸物"
+    ],
+    "buffFamily": "fishing",
+    "buffTier": 1,
+    "buffLabel": "钓鱼之力一阶",
+    "note": ""
+  },
+  {
+    "id": "鲜笃鱼汤",
+    "name": "鲜笃鱼汤",
+    "category": "signature",
+    "appliance": "pot",
+    "quality": "purple",
+    "stamina": 80,
+    "ingredients": [
+      {
+        "accepts": [
+          "bamboo_shoot"
+        ],
+        "label": "竹笋",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "any_veg"
+        ],
+        "label": "蔬菜类",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "any_fish"
+        ],
+        "label": "鱼类",
+        "quality": "purple",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "素菜",
+      "汤羹"
+    ],
+    "buffFamily": "fishing",
+    "buffTier": 1,
+    "buffLabel": "钓鱼之力一阶",
+    "note": ""
+  },
+  {
+    "id": "珍蟹腌笃鲜",
+    "name": "珍蟹腌笃鲜",
+    "category": "signature",
+    "appliance": "pot",
+    "quality": "purple",
+    "stamina": 80,
+    "ingredients": [
+      {
+        "accepts": [
+          "bamboo_shoot"
+        ],
+        "label": "竹笋",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "bamboo_shoot"
+        ],
+        "label": "竹笋",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "crab"
+        ],
+        "label": "蟹类",
+        "quality": "purple",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "素菜",
+      "汤羹"
+    ],
+    "buffFamily": "chop",
+    "buffTier": 1,
+    "buffLabel": "大力敲伐一阶",
+    "note": ""
+  },
+  {
+    "id": "辣龙虾过海",
+    "name": "辣龙虾过海",
+    "category": "signature",
+    "appliance": "pot",
+    "quality": "purple",
+    "stamina": 90,
+    "ingredients": [
+      {
+        "accepts": [
+          "any_fruit"
+        ],
+        "label": "水果类",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "chili"
+        ],
+        "label": "辣椒",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "lobster"
+        ],
+        "label": "龙虾",
+        "quality": "purple",
+        "isCategory": false
+      }
+    ],
+    "tags": [
+      "荤菜",
+      "炖菜"
+    ],
+    "buffFamily": "stealth",
+    "buffTier": 2,
+    "buffLabel": "轻盈潜行二阶",
+    "note": ""
+  },
+  {
+    "id": "握鱼大手卷",
+    "name": "握鱼大手卷",
+    "category": "signature",
+    "appliance": "pot",
+    "quality": "purple",
+    "stamina": 90,
+    "ingredients": [
+      {
+        "accepts": [
+          "any_seafood"
+        ],
+        "label": "海鲜",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "any_veg"
+        ],
+        "label": "蔬菜类",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "rice"
+        ],
+        "label": "水稻",
+        "quality": "purple",
+        "isCategory": false
+      }
+    ],
+    "tags": [
+      "荤菜",
+      "主食"
+    ],
+    "buffFamily": "till",
+    "buffTier": 2,
+    "buffLabel": "快速翻土二阶",
+    "note": ""
+  },
+  {
+    "id": "鱼蔬大拉面",
+    "name": "鱼蔬大拉面",
+    "category": "signature",
+    "appliance": "pot",
+    "quality": "purple",
+    "stamina": 90,
+    "ingredients": [
+      {
+        "accepts": [
+          "any_fish"
+        ],
+        "label": "鱼类",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "any_veg"
+        ],
+        "label": "蔬菜类",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "wheat"
+        ],
+        "label": "小麦",
+        "quality": "purple",
+        "isCategory": false
+      }
+    ],
+    "tags": [
+      "荤菜",
+      "主食"
+    ],
+    "buffFamily": "till",
+    "buffTier": 2,
+    "buffLabel": "快速翻土二阶",
+    "note": ""
+  },
+  {
+    "id": "晶彩蒸鱼饭",
+    "name": "晶彩蒸鱼饭",
+    "category": "signature",
+    "appliance": "pot",
+    "quality": "purple",
+    "stamina": 90,
+    "ingredients": [
+      {
+        "accepts": [
+          "freshwater_fish"
+        ],
+        "label": "淡水鱼",
+        "quality": "purple",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "rice"
+        ],
+        "label": "水稻",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "any_veg"
+        ],
+        "label": "蔬菜类",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "荤菜",
+      "主食"
+    ],
+    "buffFamily": "fishing",
+    "buffTier": 2,
+    "buffLabel": "钓鱼之力二阶",
+    "note": ""
+  },
+  {
+    "id": "梦幻锦绣香蔬宴",
+    "name": "梦幻锦绣香蔬宴",
+    "category": "signature",
+    "appliance": "pot",
+    "quality": "gold",
+    "stamina": 120,
+    "ingredients": [
+      {
+        "accepts": [
+          "flower"
+        ],
+        "label": "鲜花",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "bamboo_shoot"
+        ],
+        "label": "竹笋",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "any_veg"
+        ],
+        "label": "蔬菜类",
+        "quality": "gold",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "素菜",
+      "炒菜"
+    ],
+    "buffFamily": "till",
+    "buffTier": 2,
+    "buffLabel": "快速翻土二阶",
+    "note": ""
+  },
+  {
+    "id": "梦幻三仙过海鱼",
+    "name": "梦幻三仙过海鱼",
+    "category": "signature",
+    "appliance": "pot",
+    "quality": "gold",
+    "stamina": 130,
+    "ingredients": [
+      {
+        "accepts": [
+          "sea_fish"
+        ],
+        "label": "海鱼",
+        "quality": "gold",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "mushroom"
+        ],
+        "label": "蘑菇",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "tomato"
+        ],
+        "label": "番茄",
+        "quality": "normal",
+        "isCategory": false
+      }
+    ],
+    "tags": [
+      "荤菜",
+      "炸物"
+    ],
+    "buffFamily": "fishing",
+    "buffTier": 3,
+    "buffLabel": "钓鱼之力三阶",
+    "note": ""
+  },
+  {
+    "id": "梦幻双色升鱼宴",
+    "name": "梦幻双色升鱼宴",
+    "category": "signature",
+    "appliance": "pot",
+    "quality": "purple",
+    "stamina": 140,
+    "ingredients": [
+      {
+        "accepts": [
+          "freshwater_fish"
+        ],
+        "label": "淡水鱼",
+        "quality": "gold",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "green_veg"
+        ],
+        "label": "绿色蔬菜",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "red_veg"
+        ],
+        "label": "红色蔬菜",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "荤菜",
+      "炖菜"
+    ],
+    "buffFamily": "fishing",
+    "buffTier": 3,
+    "buffLabel": "钓鱼之力三阶",
+    "note": ""
+  },
+  {
+    "id": "塔法果一杯",
+    "name": "塔法果一杯",
+    "category": "signature",
+    "appliance": "juicer",
+    "quality": "normal",
+    "stamina": 40,
+    "ingredients": [
+      {
+        "accepts": [
+          "mango"
+        ],
+        "label": "芒果",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "avocado"
+        ],
+        "label": "牛油果",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "cactus_fruit"
+        ],
+        "label": "仙人掌果",
+        "quality": "normal",
+        "isCategory": false
+      }
+    ],
+    "tags": [
+      "饮品"
+    ],
+    "buffFamily": "none",
+    "buffTier": null,
+    "buffLabel": "",
+    "note": ""
+  },
+  {
+    "id": "禾夏米麦奶",
+    "name": "禾夏米麦奶",
+    "category": "signature",
+    "appliance": "juicer",
+    "quality": "normal",
+    "stamina": 45,
+    "ingredients": [
+      {
+        "accepts": [
+          "wheat"
+        ],
+        "label": "小麦",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "rice"
+        ],
+        "label": "水稻",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "milk"
+        ],
+        "label": "奶",
+        "quality": "normal",
+        "isCategory": false
+      }
+    ],
+    "tags": [
+      "饮品"
+    ],
+    "buffFamily": "none",
+    "buffTier": null,
+    "buffLabel": "",
+    "note": ""
+  },
+  {
+    "id": "多彩萃蔬汁",
+    "name": "多彩萃蔬汁",
+    "category": "signature",
+    "appliance": "juicer",
+    "quality": "normal",
+    "stamina": 50,
+    "ingredients": [
+      {
+        "accepts": [
+          "green_veg"
+        ],
+        "label": "绿色蔬菜",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "yellow_fruit"
+        ],
+        "label": "黄色水果",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "red_fruit"
+        ],
+        "label": "红色水果",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "饮品"
+    ],
+    "buffFamily": "none",
+    "buffTier": null,
+    "buffLabel": "",
+    "note": ""
+  },
+  {
+    "id": "禾夏果米酿",
+    "name": "禾夏果米酿",
+    "category": "signature",
+    "appliance": "juicer",
+    "quality": "normal",
+    "stamina": 50,
+    "ingredients": [
+      {
+        "accepts": [
+          "rice"
+        ],
+        "label": "水稻",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "apple"
+        ],
+        "label": "苹果",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "plum"
+        ],
+        "label": "李子",
+        "quality": "normal",
+        "isCategory": false
+      }
+    ],
+    "tags": [
+      "饮品"
+    ],
+    "buffFamily": "none",
+    "buffTier": null,
+    "buffLabel": "",
+    "note": ""
+  },
+  {
+    "id": "漫香果麦奶",
+    "name": "漫香果麦奶",
+    "category": "signature",
+    "appliance": "juicer",
+    "quality": "purple",
+    "stamina": 60,
+    "ingredients": [
+      {
+        "accepts": [
+          "wheat"
+        ],
+        "label": "小麦",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "milk"
+        ],
+        "label": "奶",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "any_fruit"
+        ],
+        "label": "水果类",
+        "quality": "purple",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "饮品"
+    ],
+    "buffFamily": "none",
+    "buffTier": null,
+    "buffLabel": "",
+    "note": ""
+  },
+  {
+    "id": "珍蔬麦饮",
+    "name": "珍蔬麦饮",
+    "category": "signature",
+    "appliance": "juicer",
+    "quality": "purple",
+    "stamina": 70,
+    "ingredients": [
+      {
+        "accepts": [
+          "wheat"
+        ],
+        "label": "小麦",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "wheat"
+        ],
+        "label": "小麦",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "any_veg"
+        ],
+        "label": "蔬菜类",
+        "quality": "purple",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "饮品"
+    ],
+    "buffFamily": "sow",
+    "buffTier": 1,
+    "buffLabel": "大力播洒一阶",
+    "note": ""
+  },
+  {
+    "id": "香米糕",
+    "name": "香米糕",
+    "category": "signature",
+    "appliance": "oven",
+    "quality": "normal",
+    "stamina": 50,
+    "ingredients": [
+      {
+        "accepts": [
+          "any_grain"
+        ],
+        "label": "谷物类",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "rice"
+        ],
+        "label": "水稻",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "milk"
+        ],
+        "label": "奶",
+        "quality": "normal",
+        "isCategory": false
+      }
+    ],
+    "tags": [
+      "甜点"
+    ],
+    "buffFamily": "none",
+    "buffTier": null,
+    "buffLabel": "",
+    "note": ""
+  },
+  {
+    "id": "草莓奶蛋糕",
+    "name": "草莓奶蛋糕",
+    "category": "signature",
+    "appliance": "oven",
+    "quality": "normal",
+    "stamina": 50,
+    "ingredients": [
+      {
+        "accepts": [
+          "strawberry"
+        ],
+        "label": "草莓",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "milk"
+        ],
+        "label": "奶",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "wheat"
+        ],
+        "label": "小麦",
+        "quality": "normal",
+        "isCategory": false
+      }
+    ],
+    "tags": [
+      "甜点"
+    ],
+    "buffFamily": "none",
+    "buffTier": null,
+    "buffLabel": "",
+    "note": ""
+  },
+  {
+    "id": "蒜香流心奶面包",
+    "name": "蒜香流心奶面包",
+    "category": "signature",
+    "appliance": "oven",
+    "quality": "purple",
+    "stamina": 50,
+    "ingredients": [
+      {
+        "accepts": [
+          "garlic"
+        ],
+        "label": "大蒜",
+        "quality": "purple",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "milk"
+        ],
+        "label": "奶",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "wheat"
+        ],
+        "label": "小麦",
+        "quality": "normal",
+        "isCategory": false
+      }
+    ],
+    "tags": [
+      "甜点"
+    ],
+    "buffFamily": "till",
+    "buffTier": 2,
+    "buffLabel": "快速翻土二阶",
+    "note": ""
+  },
+  {
+    "id": "田园蔬烩披萨",
+    "name": "田园蔬烩披萨",
+    "category": "signature",
+    "appliance": "oven",
+    "quality": "normal",
+    "stamina": 60,
+    "ingredients": [
+      {
+        "accepts": [
+          "mushroom"
+        ],
+        "label": "蘑菇",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "wheat"
+        ],
+        "label": "小麦",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "cucumber"
+        ],
+        "label": "黄瓜",
+        "quality": "normal",
+        "isCategory": false
+      }
+    ],
+    "tags": [
+      "素菜",
+      "主食"
+    ],
+    "buffFamily": "till",
+    "buffTier": 2,
+    "buffLabel": "快速翻土二阶",
+    "note": ""
+  },
+  {
+    "id": "番茄炸鱼披萨",
+    "name": "番茄炸鱼披萨",
+    "category": "signature",
+    "appliance": "oven",
+    "quality": "normal",
+    "stamina": 60,
+    "ingredients": [
+      {
+        "accepts": [
+          "tomato"
+        ],
+        "label": "番茄",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "any_fish"
+        ],
+        "label": "鱼类",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "wheat"
+        ],
+        "label": "小麦",
+        "quality": "normal",
+        "isCategory": false
+      }
+    ],
+    "tags": [
+      "荤菜",
+      "主食"
+    ],
+    "buffFamily": "fishing",
+    "buffTier": 1,
+    "buffLabel": "钓鱼之力一阶",
+    "note": ""
+  },
+  {
+    "id": "花香蜜瓜派",
+    "name": "花香蜜瓜派",
+    "category": "signature",
+    "appliance": "oven",
+    "quality": "purple",
+    "stamina": 70,
+    "ingredients": [
+      {
+        "accepts": [
+          "flower"
+        ],
+        "label": "鲜花",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "melon"
+        ],
+        "label": "甜瓜",
+        "quality": "purple",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "wheat"
+        ],
+        "label": "小麦",
+        "quality": "normal",
+        "isCategory": false
+      }
+    ],
+    "tags": [
+      "甜点"
+    ],
+    "buffFamily": "sow",
+    "buffTier": 1,
+    "buffLabel": "大力播洒一阶",
+    "note": ""
+  },
+  {
+    "id": "海岸风情烤串",
+    "name": "海岸风情烤串",
+    "category": "signature",
+    "appliance": "oven",
+    "quality": "purple",
+    "stamina": 70,
+    "ingredients": [
+      {
+        "accepts": [
+          "any_seafood"
+        ],
+        "label": "海鲜",
+        "quality": "purple",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "any_fruit"
+        ],
+        "label": "水果类",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "meat"
+        ],
+        "label": "肉",
+        "quality": "normal",
+        "isCategory": false
+      }
+    ],
+    "tags": [
+      "荤菜",
+      "烤焙"
+    ],
+    "buffFamily": "stealth",
+    "buffTier": 1,
+    "buffLabel": "轻盈潜行一阶",
+    "note": ""
+  },
+  {
+    "id": "炙鱼烤虾贝",
+    "name": "炙鱼烤虾贝",
+    "category": "signature",
+    "appliance": "oven",
+    "quality": "purple",
+    "stamina": 80,
+    "ingredients": [
+      {
+        "accepts": [
+          "sea_fish"
+        ],
+        "label": "海鱼",
+        "quality": "purple",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "shrimp"
+        ],
+        "label": "虾类",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "shellfish"
+        ],
+        "label": "贝类",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "荤菜",
+      "烤焙"
+    ],
+    "buffFamily": "fishing",
+    "buffTier": 1,
+    "buffLabel": "钓鱼之力一阶",
+    "note": ""
+  },
+  {
+    "id": "美味海风披萨",
+    "name": "美味海风披萨",
+    "category": "signature",
+    "appliance": "oven",
+    "quality": "purple",
+    "stamina": 110,
+    "ingredients": [
+      {
+        "accepts": [
+          "any_seafood"
+        ],
+        "label": "海鲜",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "any_veg"
+        ],
+        "label": "蔬菜类",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "wheat"
+        ],
+        "label": "小麦",
+        "quality": "purple",
+        "isCategory": false
+      }
+    ],
+    "tags": [
+      "荤菜",
+      "主食"
+    ],
+    "buffFamily": "till",
+    "buffTier": 2,
+    "buffLabel": "快速翻土二阶",
+    "note": ""
+  },
+  {
+    "id": "水果烤虾拼盘",
+    "name": "水果烤虾拼盘",
+    "category": "signature",
+    "appliance": "oven",
+    "quality": "gold",
+    "stamina": 120,
+    "ingredients": [
+      {
+        "accepts": [
+          "shrimp"
+        ],
+        "label": "虾类",
+        "quality": "purple",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "shrimp"
+        ],
+        "label": "虾类",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "any_fruit"
+        ],
+        "label": "水果类",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "荤菜",
+      "烤焙"
+    ],
+    "buffFamily": "stealth",
+    "buffTier": 2,
+    "buffLabel": "轻盈潜行二阶",
+    "note": "主料为特优(紫)虾类即可做出顶级(金)料理"
+  },
+  {
+    "id": "梦幻奇迹蒜龙虾",
+    "name": "梦幻奇迹蒜龙虾",
+    "category": "signature",
+    "appliance": "oven",
+    "quality": "gold",
+    "stamina": 140,
+    "ingredients": [
+      {
+        "accepts": [
+          "lobster"
+        ],
+        "label": "龙虾",
+        "quality": "gold",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "garlic"
+        ],
+        "label": "大蒜",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "any_veg"
+        ],
+        "label": "蔬菜类",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "shellfish"
+        ],
+        "label": "贝类",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "荤菜",
+      "烤焙"
+    ],
+    "buffFamily": "stealth",
+    "buffTier": 3,
+    "buffLabel": "轻盈潜行三阶",
+    "note": ""
+  },
+  {
+    "id": "年糕蔬菇面",
+    "name": "年糕蔬菇面",
+    "category": "banquet",
+    "appliance": "pot",
+    "quality": "normal",
+    "stamina": 80,
+    "ingredients": [
+      {
+        "accepts": [
+          "wheat"
+        ],
+        "label": "小麦",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "rice"
+        ],
+        "label": "水稻",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "mushroom"
+        ],
+        "label": "蘑菇",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "any_veg"
+        ],
+        "label": "蔬菜类",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "素菜",
+      "主食"
+    ],
+    "buffFamily": "chop",
+    "buffTier": 1,
+    "buffLabel": "大力敲伐一阶",
+    "note": ""
+  },
+  {
+    "id": "多果流彩捞饭",
+    "name": "多果流彩捞饭",
+    "category": "banquet",
+    "appliance": "pot",
+    "quality": "purple",
+    "stamina": 110,
+    "ingredients": [
+      {
+        "accepts": [
+          "yellow_fruit"
+        ],
+        "label": "黄色水果",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "green_fruit"
+        ],
+        "label": "绿色水果",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "red_fruit"
+        ],
+        "label": "红色水果",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "any_grain"
+        ],
+        "label": "谷物类",
+        "quality": "purple",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "素菜",
+      "主食"
+    ],
+    "buffFamily": "none",
+    "buffTier": null,
+    "buffLabel": "",
+    "note": ""
+  },
+  {
+    "id": "梦幻仙凤龙虾锅",
+    "name": "梦幻仙凤龙虾锅",
+    "category": "banquet",
+    "appliance": "pot",
+    "quality": "purple",
+    "stamina": 120,
+    "ingredients": [
+      {
+        "accepts": [
+          "lobster"
+        ],
+        "label": "龙虾",
+        "quality": "purple",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "freshwater_fish"
+        ],
+        "label": "淡水鱼",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "shellfish"
+        ],
+        "label": "贝类",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "mushroom"
+        ],
+        "label": "蘑菇",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "荤菜",
+      "炖菜"
+    ],
+    "buffFamily": "fishing",
+    "buffTier": 2,
+    "buffLabel": "钓鱼之力二阶",
+    "note": ""
+  },
+  {
+    "id": "梦幻金玉满堂饭",
+    "name": "梦幻金玉满堂饭",
+    "category": "banquet",
+    "appliance": "pot",
+    "quality": "gold",
+    "stamina": 150,
+    "ingredients": [
+      {
+        "accepts": [
+          "rice"
+        ],
+        "label": "水稻",
+        "quality": "gold",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "meat"
+        ],
+        "label": "肉",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "egg"
+        ],
+        "label": "蛋",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "any_veg"
+        ],
+        "label": "蔬菜类",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "素菜",
+      "主食"
+    ],
+    "buffFamily": "till",
+    "buffTier": 3,
+    "buffLabel": "快速翻土三阶",
+    "note": ""
+  },
+  {
+    "id": "外婆菜饭",
+    "name": "外婆菜饭",
+    "category": "banquet",
+    "appliance": "pot",
+    "quality": "gold",
+    "stamina": 160,
+    "ingredients": [
+      {
+        "accepts": [
+          "rice"
+        ],
+        "label": "水稻",
+        "quality": "gold",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "tomato"
+        ],
+        "label": "番茄",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "cabbage"
+        ],
+        "label": "卷心菜",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "carrot"
+        ],
+        "label": "胡萝卜",
+        "quality": "normal",
+        "isCategory": false
+      }
+    ],
+    "tags": [
+      "素菜",
+      "主食"
+    ],
+    "buffFamily": "till",
+    "buffTier": 3,
+    "buffLabel": "快速翻土三阶",
+    "note": ""
+  },
+  {
+    "id": "梦幻海贝海鲜烩",
+    "name": "梦幻海贝海鲜烩",
+    "category": "banquet",
+    "appliance": "pot",
+    "quality": "gold",
+    "stamina": 170,
+    "ingredients": [
+      {
+        "accepts": [
+          "shellfish"
+        ],
+        "label": "贝类",
+        "quality": "gold",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "mushroom"
+        ],
+        "label": "蘑菇",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "lobster"
+        ],
+        "label": "龙虾",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "crab"
+        ],
+        "label": "蟹类",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "荤菜",
+      "炖菜"
+    ],
+    "buffFamily": "stealth",
+    "buffTier": 3,
+    "buffLabel": "轻盈潜行三阶",
+    "note": ""
+  },
+  {
+    "id": "梦幻海岸虾鱼筵",
+    "name": "梦幻海岸虾鱼筵",
+    "category": "banquet",
+    "appliance": "pot",
+    "quality": "gold",
+    "stamina": 170,
+    "ingredients": [
+      {
+        "accepts": [
+          "shrimp"
+        ],
+        "label": "虾类",
+        "quality": "gold",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "any_veg"
+        ],
+        "label": "蔬菜类",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "mushroom"
+        ],
+        "label": "蘑菇",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "any_fish"
+        ],
+        "label": "鱼类",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "荤菜",
+      "炒菜"
+    ],
+    "buffFamily": "stealth",
+    "buffTier": 3,
+    "buffLabel": "轻盈潜行三阶",
+    "note": ""
+  },
+  {
+    "id": "梦幻鱼鲜寿司",
+    "name": "梦幻鱼鲜寿司",
+    "category": "banquet",
+    "appliance": "pot",
+    "quality": "gold",
+    "stamina": 180,
+    "ingredients": [
+      {
+        "accepts": [
+          "any_fish"
+        ],
+        "label": "鱼类",
+        "quality": "gold",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "rice"
+        ],
+        "label": "水稻",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "rice"
+        ],
+        "label": "水稻",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "any_veg"
+        ],
+        "label": "蔬菜类",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "荤菜",
+      "主食"
+    ],
+    "buffFamily": "fishing",
+    "buffTier": 3,
+    "buffLabel": "钓鱼之力三阶",
+    "note": ""
+  },
+  {
+    "id": "三色果米糕",
+    "name": "三色果米糕",
+    "category": "banquet",
+    "appliance": "oven",
+    "quality": "purple",
+    "stamina": 100,
+    "ingredients": [
+      {
+        "accepts": [
+          "rice"
+        ],
+        "label": "水稻",
+        "quality": "purple",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "green_fruit"
+        ],
+        "label": "绿色水果",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "red_fruit"
+        ],
+        "label": "红色水果",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "yellow_fruit"
+        ],
+        "label": "黄色水果",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "甜点"
+    ],
+    "buffFamily": "sow",
+    "buffTier": 2,
+    "buffLabel": "大力播洒二阶",
+    "note": ""
+  },
+  {
+    "id": "时蔬烧烤派对",
+    "name": "时蔬烧烤派对",
+    "category": "banquet",
+    "appliance": "oven",
+    "quality": "purple",
+    "stamina": 100,
+    "ingredients": [
+      {
+        "accepts": [
+          "tomato"
+        ],
+        "label": "番茄",
+        "quality": "purple",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "carrot"
+        ],
+        "label": "胡萝卜",
+        "quality": "purple",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "potato"
+        ],
+        "label": "土豆",
+        "quality": "purple",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "cucumber"
+        ],
+        "label": "黄瓜",
+        "quality": "purple",
+        "isCategory": false
+      }
+    ],
+    "tags": [
+      "素菜",
+      "烤焙"
+    ],
+    "buffFamily": "till",
+    "buffTier": 2,
+    "buffLabel": "快速翻土二阶",
+    "note": ""
+  },
+  {
+    "id": "三色蔬焗饭",
+    "name": "三色蔬焗饭",
+    "category": "banquet",
+    "appliance": "oven",
+    "quality": "purple",
+    "stamina": 110,
+    "ingredients": [
+      {
+        "accepts": [
+          "any_grain"
+        ],
+        "label": "谷物类",
+        "quality": "purple",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "green_veg"
+        ],
+        "label": "绿色蔬菜",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "red_veg"
+        ],
+        "label": "红色蔬菜",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "yellow_veg"
+        ],
+        "label": "黄色蔬菜",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "素菜",
+      "主食"
+    ],
+    "buffFamily": "sow",
+    "buffTier": 2,
+    "buffLabel": "大力播洒二阶",
+    "note": ""
+  },
+  {
+    "id": "梦幻草莓奶蛋糕",
+    "name": "梦幻草莓奶蛋糕",
+    "category": "banquet",
+    "appliance": "oven",
+    "quality": "gold",
+    "stamina": 130,
+    "ingredients": [
+      {
+        "accepts": [
+          "strawberry"
+        ],
+        "label": "草莓",
+        "quality": "gold",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "milk"
+        ],
+        "label": "奶",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "wheat"
+        ],
+        "label": "小麦",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "milk"
+        ],
+        "label": "奶",
+        "quality": "normal",
+        "isCategory": false
+      }
+    ],
+    "tags": [
+      "甜点"
+    ],
+    "buffFamily": "chop",
+    "buffTier": 3,
+    "buffLabel": "大力敲伐三阶",
+    "note": ""
+  },
+  {
+    "id": "梦幻星莓漫游派",
+    "name": "梦幻星莓漫游派",
+    "category": "banquet",
+    "appliance": "oven",
+    "quality": "gold",
+    "stamina": 170,
+    "ingredients": [
+      {
+        "accepts": [
+          "blueberry"
+        ],
+        "label": "蓝莓",
+        "quality": "gold",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "wheat"
+        ],
+        "label": "小麦",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "any_fish"
+        ],
+        "label": "鱼类",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "shellfish"
+        ],
+        "label": "贝类",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "甜点"
+    ],
+    "buffFamily": "sow",
+    "buffTier": 3,
+    "buffLabel": "大力播洒三阶",
+    "note": ""
+  },
+  {
+    "id": "梦幻番茄汤汁面",
+    "name": "梦幻番茄汤汁面",
+    "category": "banquet",
+    "appliance": "pot",
+    "quality": "gold",
+    "stamina": 150,
+    "ingredients": [
+      {
+        "accepts": [
+          "tomato"
+        ],
+        "label": "番茄",
+        "quality": "gold",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "wheat"
+        ],
+        "label": "小麦",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "garlic"
+        ],
+        "label": "大蒜",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "milk"
+        ],
+        "label": "奶",
+        "quality": "normal",
+        "isCategory": false
+      }
+    ],
+    "tags": [
+      "素菜",
+      "主食"
+    ],
+    "buffFamily": "till",
+    "buffTier": 3,
+    "buffLabel": "快速翻土三阶",
+    "note": ""
+  },
+  {
+    "id": "家常什锦砂锅",
+    "name": "家常什锦砂锅",
+    "category": "free",
+    "appliance": "pot",
+    "quality": "normal",
+    "stamina": 45,
+    "ingredients": [
+      {
+        "accepts": [
+          "veg_dish",
+          "meat_dish"
+        ],
+        "label": "素菜/荤菜",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "veg_dish",
+          "meat_dish"
+        ],
+        "label": "素菜/荤菜",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "荤素菜",
+      "炖菜"
+    ],
+    "buffFamily": "random",
+    "buffTier": null,
+    "buffLabel": "概率附带随机增益",
+    "note": ""
+  },
+  {
+    "id": "珍稀什锦砂锅",
+    "name": "珍稀什锦砂锅",
+    "category": "free",
+    "appliance": "pot",
+    "quality": "purple",
+    "stamina": 70,
+    "ingredients": [
+      {
+        "accepts": [
+          "veg_dish",
+          "meat_dish"
+        ],
+        "label": "素菜/荤菜",
+        "quality": "purple",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "veg_dish",
+          "meat_dish"
+        ],
+        "label": "素菜/荤菜",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "荤素菜",
+      "炖菜"
+    ],
+    "buffFamily": "random",
+    "buffTier": null,
+    "buffLabel": "概率附带随机增益",
+    "note": ""
+  },
+  {
+    "id": "梦幻什锦砂锅",
+    "name": "梦幻什锦砂锅",
+    "category": "free",
+    "appliance": "pot",
+    "quality": "gold",
+    "stamina": 110,
+    "ingredients": [
+      {
+        "accepts": [
+          "veg_dish",
+          "meat_dish"
+        ],
+        "label": "素菜/荤菜",
+        "quality": "gold",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "veg_dish",
+          "meat_dish"
+        ],
+        "label": "素菜/荤菜",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "荤素菜",
+      "炖菜"
+    ],
+    "buffFamily": "random",
+    "buffTier": null,
+    "buffLabel": "概率附带随机增益",
+    "note": ""
+  },
+  {
+    "id": "家常什锦饮",
+    "name": "家常什锦饮",
+    "category": "free",
+    "appliance": "juicer",
+    "quality": "normal",
+    "stamina": 40,
+    "ingredients": [
+      {
+        "accepts": [
+          "veg_dish",
+          "meat_dish"
+        ],
+        "label": "素菜/荤菜",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "veg_dish",
+          "meat_dish"
+        ],
+        "label": "素菜/荤菜",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "饮品"
+    ],
+    "buffFamily": "random",
+    "buffTier": null,
+    "buffLabel": "概率附带随机增益",
+    "note": ""
+  },
+  {
+    "id": "珍稀什锦饮",
+    "name": "珍稀什锦饮",
+    "category": "free",
+    "appliance": "juicer",
+    "quality": "purple",
+    "stamina": 60,
+    "ingredients": [
+      {
+        "accepts": [
+          "veg_dish",
+          "meat_dish"
+        ],
+        "label": "素菜/荤菜",
+        "quality": "purple",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "veg_dish",
+          "meat_dish"
+        ],
+        "label": "素菜/荤菜",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "饮品"
+    ],
+    "buffFamily": "random",
+    "buffTier": null,
+    "buffLabel": "概率附带随机增益",
+    "note": ""
+  },
+  {
+    "id": "梦幻什锦饮",
+    "name": "梦幻什锦饮",
+    "category": "free",
+    "appliance": "juicer",
+    "quality": "gold",
+    "stamina": 100,
+    "ingredients": [
+      {
+        "accepts": [
+          "veg_dish",
+          "meat_dish"
+        ],
+        "label": "素菜/荤菜",
+        "quality": "gold",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "veg_dish",
+          "meat_dish"
+        ],
+        "label": "素菜/荤菜",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "饮品"
+    ],
+    "buffFamily": "random",
+    "buffTier": null,
+    "buffLabel": "概率附带随机增益",
+    "note": ""
+  },
+  {
+    "id": "家常什锦烧烤",
+    "name": "家常什锦烧烤",
+    "category": "free",
+    "appliance": "oven",
+    "quality": "normal",
+    "stamina": 45,
+    "ingredients": [
+      {
+        "accepts": [
+          "veg_dish",
+          "meat_dish"
+        ],
+        "label": "素菜/荤菜",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "veg_dish",
+          "meat_dish"
+        ],
+        "label": "素菜/荤菜",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "荤素菜",
+      "烤焙"
+    ],
+    "buffFamily": "random",
+    "buffTier": null,
+    "buffLabel": "概率附带随机增益",
+    "note": ""
+  },
+  {
+    "id": "珍稀什锦烧烤",
+    "name": "珍稀什锦烧烤",
+    "category": "free",
+    "appliance": "oven",
+    "quality": "purple",
+    "stamina": 70,
+    "ingredients": [
+      {
+        "accepts": [
+          "veg_dish",
+          "meat_dish"
+        ],
+        "label": "素菜/荤菜",
+        "quality": "purple",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "veg_dish",
+          "meat_dish"
+        ],
+        "label": "素菜/荤菜",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "荤素菜",
+      "烤焙"
+    ],
+    "buffFamily": "random",
+    "buffTier": null,
+    "buffLabel": "概率附带随机增益",
+    "note": ""
+  },
+  {
+    "id": "梦幻什锦烧烤",
+    "name": "梦幻什锦烧烤",
+    "category": "free",
+    "appliance": "oven",
+    "quality": "gold",
+    "stamina": 110,
+    "ingredients": [
+      {
+        "accepts": [
+          "veg_dish",
+          "meat_dish"
+        ],
+        "label": "素菜/荤菜",
+        "quality": "gold",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "veg_dish",
+          "meat_dish"
+        ],
+        "label": "素菜/荤菜",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "荤素菜",
+      "烤焙"
+    ],
+    "buffFamily": "random",
+    "buffTier": null,
+    "buffLabel": "概率附带随机增益",
+    "note": ""
+  },
+  {
+    "id": "竹香苹果冰",
+    "name": "竹香苹果冰",
+    "category": "secret",
+    "appliance": "pot",
+    "quality": "purple",
+    "stamina": 60,
+    "ingredients": [
+      {
+        "accepts": [
+          "bamboo_shoot"
+        ],
+        "label": "竹笋",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "any_fruit"
+        ],
+        "label": "水果类",
+        "quality": "purple",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "甜点"
+    ],
+    "buffFamily": "chop",
+    "buffTier": 1,
+    "buffLabel": "大力敲伐一阶",
+    "note": "通过云果获得食谱"
+  },
+  {
+    "id": "冬虫夏草煲",
+    "name": "冬虫夏草煲",
+    "category": "secret",
+    "appliance": "pot",
+    "quality": "purple",
+    "stamina": 90,
+    "ingredients": [
+      {
+        "accepts": [
+          "mushroom"
+        ],
+        "label": "蘑菇",
+        "quality": "normal",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "bamboo_shoot"
+        ],
+        "label": "竹笋",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "any_veg"
+        ],
+        "label": "蔬菜类",
+        "quality": "purple",
+        "isCategory": true
+      }
+    ],
+    "tags": [],
+    "buffFamily": "none",
+    "buffTier": null,
+    "buffLabel": "",
+    "note": "通过多杰朗获得食谱"
+  },
+  {
+    "id": "轰炸大菇肉",
+    "name": "轰炸大菇肉",
+    "category": "secret",
+    "appliance": "pot",
+    "quality": "purple",
+    "stamina": 90,
+    "ingredients": [
+      {
+        "accepts": [
+          "unknown"
+        ],
+        "label": "待补充",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "unknown"
+        ],
+        "label": "待补充",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "unknown"
+        ],
+        "label": "待补充",
+        "quality": "normal",
+        "isCategory": false
+      }
+    ],
+    "tags": [
+      "荤素菜",
+      "炸物"
+    ],
+    "buffFamily": "none",
+    "buffTier": null,
+    "buffLabel": "",
+    "note": "通过热贝尔获得食谱"
+  },
+  {
+    "id": "卡拉红汁炖肉",
+    "name": "卡拉红汁炖肉",
+    "category": "secret",
+    "appliance": "pot",
+    "quality": "purple",
+    "stamina": 90,
+    "ingredients": [
+      {
+        "accepts": [
+          "meat_dish"
+        ],
+        "label": "荤菜",
+        "quality": "purple",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "any_grain"
+        ],
+        "label": "谷物类",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [],
+    "buffFamily": "none",
+    "buffTier": null,
+    "buffLabel": "",
+    "note": "通过哈佩诺获得食谱；荤菜可用特优(紫)虾、蟹或鱼类"
+  },
+  {
+    "id": "独角仙米面包",
+    "name": "独角仙米面包",
+    "category": "secret",
+    "appliance": "oven",
+    "quality": "purple",
+    "stamina": 80,
+    "ingredients": [
+      {
+        "accepts": [
+          "rice"
+        ],
+        "label": "水稻",
+        "quality": "purple",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "any_fruit"
+        ],
+        "label": "水果类",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "甜点"
+    ],
+    "buffFamily": "chop",
+    "buffTier": 1,
+    "buffLabel": "大力敲伐一阶",
+    "note": "通过伊佐奇获得食谱"
+  },
+  {
+    "id": "红穗绛桃包",
+    "name": "红穗绛桃包",
+    "category": "secret",
+    "appliance": "oven",
+    "quality": "purple",
+    "stamina": 80,
+    "ingredients": [
+      {
+        "accepts": [
+          "wheat"
+        ],
+        "label": "小麦",
+        "quality": "purple",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "apple"
+        ],
+        "label": "苹果",
+        "quality": "normal",
+        "isCategory": false
+      }
+    ],
+    "tags": [
+      "甜点"
+    ],
+    "buffFamily": "sow",
+    "buffTier": 1,
+    "buffLabel": "大力播洒一阶",
+    "note": "通过蛮蛮获得食谱"
+  },
+  {
+    "id": "百果甜甜圈",
+    "name": "百果甜甜圈",
+    "category": "secret",
+    "appliance": "oven",
+    "quality": "purple",
+    "stamina": 80,
+    "ingredients": [
+      {
+        "accepts": [
+          "wheat"
+        ],
+        "label": "小麦",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "any_fruit"
+        ],
+        "label": "水果类",
+        "quality": "purple",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "甜点"
+    ],
+    "buffFamily": "none",
+    "buffTier": null,
+    "buffLabel": "",
+    "note": "通过缇卡获得食谱"
+  },
+  {
+    "id": "方便露营烤鱼",
+    "name": "方便露营烤鱼",
+    "category": "secret",
+    "appliance": "oven",
+    "quality": "purple",
+    "stamina": 90,
+    "ingredients": [
+      {
+        "accepts": [
+          "any_fish"
+        ],
+        "label": "鱼类",
+        "quality": "purple",
+        "isCategory": true
+      },
+      {
+        "accepts": [
+          "any_fish"
+        ],
+        "label": "鱼类",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [
+      "烤焙"
+    ],
+    "buffFamily": "none",
+    "buffTier": null,
+    "buffLabel": "",
+    "note": "通过萨飞里获得食谱"
+  },
+  {
+    "id": "云朵小饼干",
+    "name": "云朵小饼干",
+    "category": "secret",
+    "appliance": "oven",
+    "quality": "purple",
+    "stamina": null,
+    "ingredients": [
+      {
+        "accepts": [
+          "unknown"
+        ],
+        "label": "待补充",
+        "quality": "normal",
+        "isCategory": false
+      }
+    ],
+    "tags": [],
+    "buffFamily": "none",
+    "buffTier": null,
+    "buffLabel": "",
+    "note": "通过绵朵莉获得食谱"
+  },
+  {
+    "id": "地三鲜",
+    "name": "地三鲜",
+    "category": "secret",
+    "appliance": "pot",
+    "quality": "purple",
+    "stamina": null,
+    "ingredients": [
+      {
+        "accepts": [
+          "eggplant"
+        ],
+        "label": "茄子",
+        "quality": "purple",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "potato"
+        ],
+        "label": "土豆",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "chili"
+        ],
+        "label": "辣椒",
+        "quality": "normal",
+        "isCategory": false
+      }
+    ],
+    "tags": [
+      "素菜"
+    ],
+    "buffFamily": "none",
+    "buffTier": null,
+    "buffLabel": "",
+    "note": "通过鹤玉获得食谱"
+  },
+  {
+    "id": "甜饼果茶",
+    "name": "甜饼果茶",
+    "category": "secret",
+    "appliance": "juicer",
+    "quality": "normal",
+    "stamina": 35,
+    "ingredients": [
+      {
+        "accepts": [
+          "wheat"
+        ],
+        "label": "小麦",
+        "quality": "normal",
+        "isCategory": false
+      },
+      {
+        "accepts": [
+          "any_fruit"
+        ],
+        "label": "水果类",
+        "quality": "normal",
+        "isCategory": true
+      }
+    ],
+    "tags": [],
+    "buffFamily": "none",
+    "buffTier": null,
+    "buffLabel": "",
+    "note": "任务获得"
+  }
+];
+
+export function getApplianceLabel(appliance: CookingApplianceId): string {
+  return COOKING_APPLIANCES.find((a) => a.id === appliance)?.label ?? appliance;
+}
+
+export function getCategoryLabel(category: DishCategoryId): string {
+  return DISH_CATEGORIES.find((c) => c.id === category)?.label ?? category;
+}
+
+export function getQualityLabel(quality: DishQuality): string {
+  return DISH_QUALITIES.find((q) => q.id === quality)?.short ?? quality;
+}
+
+export function getBuffFamilyLabel(family: BuffFamilyId): string {
+  return BUFF_FAMILIES.find((b) => b.id === family)?.label ?? family;
+}
+
+/** 菜谱是否全部只需普通品质食材（不含紫/金品质材料且非未知食材） */
+export function isZeroRareRecipe(recipe: CuisineRecipe): boolean {
+  if (recipe.ingredients.length === 0) return false;
+  return recipe.ingredients.every(
+    (slot) => slot.quality === 'normal' && !slot.accepts.includes('unknown'),
+  );
+}
+
+/** 菜谱所需的最高食材品质 */
+export function getMaxIngredientQuality(recipe: CuisineRecipe): IngredientQuality {
+  if (recipe.ingredients.some((s) => s.quality === 'gold')) return 'gold';
+  if (recipe.ingredients.some((s) => s.quality === 'purple')) return 'purple';
+  return 'normal';
+}
+
+/** 单份食材平均恢复的力气值（用于性价比排序） */
+export function getStaminaPerIngredient(recipe: CuisineRecipe): number | null {
+  if (recipe.stamina === null || recipe.ingredients.length === 0) return null;
+  return Math.round((recipe.stamina / recipe.ingredients.length) * 10) / 10;
+}
+
+/** 展开用户勾选的手头食材集合，包含所有隐含父类标签（如海鱼 -> 鱼类 + 荤菜） */
+export function expandPantrySelection(selected: Iterable<IngredientId>): Set<IngredientId> {
+  const expanded = new Set<IngredientId>();
+  for (const id of selected) {
+    expanded.add(id);
+    const opt = PANTRY_OPTION_MAP.get(id);
+    if (opt) {
+      for (const parent of opt.implies) {
+        expanded.add(parent);
+      }
+    }
+  }
+  return expanded;
+}
+
+function sortRecipes(list: CuisineRecipe[], sortBy: RecipeSortMode): CuisineRecipe[] {
+  if (sortBy === 'default') return list;
+  return [...list].sort((a, b) => {
+    if (sortBy === 'stamina_desc') {
+      const sa = a.stamina ?? -1;
+      const sb = b.stamina ?? -1;
+      if (sb !== sa) return sb - sa;
+      return a.ingredients.length - b.ingredients.length;
+    }
+    const ea = getStaminaPerIngredient(a) ?? -1;
+    const eb = getStaminaPerIngredient(b) ?? -1;
+    if (eb !== ea) return eb - ea;
+    return (b.stamina ?? -1) - (a.stamina ?? -1);
+  });
+}
+
+/** 按多维条件筛选与排序食谱 */
+export function filterRecipes(options: RecipeFilterOptions): CuisineRecipe[] {
+  const q = (options.query ?? '').trim().toLowerCase();
+  const filtered = CUISINE_RECIPES.filter((recipe) => {
+    if (options.appliance && options.appliance !== 'all' && recipe.appliance !== options.appliance) {
+      return false;
+    }
+    if (options.category && options.category !== 'all' && recipe.category !== options.category) {
+      return false;
+    }
+    if (options.buffFamily && options.buffFamily !== 'all' && recipe.buffFamily !== options.buffFamily) {
+      return false;
+    }
+    if (options.quality && options.quality !== 'all' && recipe.quality !== options.quality) {
+      return false;
+    }
+    if (options.zeroRareOnly && !isZeroRareRecipe(recipe)) {
+      return false;
+    }
+    if (q) {
+      const haystack = [
+        recipe.name,
+        getApplianceLabel(recipe.appliance),
+        getCategoryLabel(recipe.category),
+        recipe.buffLabel,
+        ...recipe.tags,
+        ...recipe.ingredients.map((s) => s.label),
+        recipe.note,
+      ]
+        .join(' ')
+        .toLowerCase();
+      if (!haystack.includes(q)) return false;
+    }
+    return true;
+  });
+
+  return sortRecipes(filtered, options.sortBy ?? 'default');
+}
+
+function matchesQualityMode(recipe: CuisineRecipe, mode: PantryQualityMode): boolean {
+  if (mode === 'ignore') return true;
+  const maxQ = getMaxIngredientQuality(recipe);
+  if (mode === 'normal_only') return maxQ === 'normal';
+  return maxQ === 'normal' || maxQ === 'purple';
+}
+
+/** 根据手头已选食材反查立即可做与只差 1 种食材的菜谱 */
+export function findCraftableRecipes(
+  selected: Iterable<IngredientId>,
+  qualityMode: PantryQualityMode = 'ignore',
+  sortBy: RecipeSortMode = 'stamina_desc',
+  appliance: CookingApplianceId | 'all' = 'all',
+): PantryMatchResult {
+  const expanded = expandPantrySelection(selected);
+  if (expanded.size === 0) {
+    return { craftable: [], almostReady: [] };
+  }
+
+  const craftable: CuisineRecipe[] = [];
+  const almostReady: Array<{ recipe: CuisineRecipe; missingSlots: IngredientSlot[] }> = [];
+
+  for (const recipe of CUISINE_RECIPES) {
+    if (appliance !== 'all' && recipe.appliance !== appliance) continue;
+    if (!matchesQualityMode(recipe, qualityMode)) continue;
+    if (
+      recipe.ingredients.length === 0 ||
+      recipe.ingredients.some((slot) => slot.accepts.includes('unknown'))
+    ) {
+      continue;
+    }
+
+    const missingSlots: IngredientSlot[] = [];
+    for (const slot of recipe.ingredients) {
+      const satisfied = slot.accepts.some((id) => expanded.has(id));
+      if (!satisfied) {
+        missingSlots.push(slot);
+      }
+    }
+
+    if (missingSlots.length === 0) {
+      craftable.push(recipe);
+    } else if (missingSlots.length === 1) {
+      almostReady.push({ recipe, missingSlots });
+    }
+  }
+
+  const sortedCraftable = sortRecipes(craftable, sortBy);
+  const sortedAlmost = [...almostReady].sort((a, b) => {
+    const sa = a.recipe.stamina ?? -1;
+    const sb = b.recipe.stamina ?? -1;
+    if (sb !== sa) return sb - sa;
+    return a.recipe.ingredients.length - b.recipe.ingredients.length;
+  });
+
+  return { craftable: sortedCraftable, almostReady: sortedAlmost };
+}
+
+export function getAllRecipeIds(): string[] {
+  return CUISINE_RECIPES.map((r) => r.id);
+}

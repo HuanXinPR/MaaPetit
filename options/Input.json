@@ -1,0 +1,61 @@
+{
+  "global_option": [
+    "InputMode"
+  ],
+  "setting": [
+    {
+      "name": "input_mode",
+      "label": "输入模式",
+      "option": [
+        "InputMode"
+      ],
+      "default_expand": true
+    }
+  ],
+  "option": {
+    "InputMode": {
+      "type": "select",
+      "label": "输入方式",
+      "description": "决定任务输入通过前台还是纯窗口消息后台通道发送（与「游戏离开前台时」失焦策略相互独立）。纯后台路径仅使用标准 Win32 窗口消息，不启用全局钩子（WH_MOUSE_LL）、不借用系统鼠标、不移动窗口、不暗中切回前台；旧版配置「失焦=后台运行」会自动迁移为「自动模式 + 自动暂停」。",
+      "default_case": "Foreground",
+      "cases": [
+        {
+          "name": "Auto",
+          "label": "自动模式（支持后台的任务失焦走纯窗口消息）",
+          "description": "支持后台的任务在窗口失焦且未最小化时改用纯 Win32 窗口消息；不支持后台的任务按「游戏离开前台时」失焦策略暂停或切回游戏。",
+          "pipeline_override": {
+            "MaaPetit_InputMode": {
+              "custom_action_param": {
+                "mode": "auto"
+              }
+            }
+          }
+        },
+        {
+          "name": "Foreground",
+          "label": "前台模式（默认，Maa Seize / SendInput）",
+          "description": "全部动作走前台驱动（Maa Seize / SendInput），完整支持所有任务与 3D 视角控制。",
+          "pipeline_override": {
+            "MaaPetit_InputMode": {
+              "custom_action_param": {
+                "mode": "foreground"
+              }
+            }
+          }
+        },
+        {
+          "name": "Background",
+          "label": "后台兼容（纯窗口消息，无 Hook、不借鼠标、不切前台）",
+          "description": "仅允许执行后台白名单任务（领奖、兑换码、关游戏、定点/海岸/河流钓鱼、海岸拾取），需保持游戏窗口非最小化；绝不自动切回前台、不短暂抢焦、不借用系统鼠标；不支持的任务会在首次输入前明确报错中止。",
+          "pipeline_override": {
+            "MaaPetit_InputMode": {
+              "custom_action_param": {
+                "mode": "background"
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

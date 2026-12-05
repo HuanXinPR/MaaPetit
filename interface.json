@@ -2,26 +2,24 @@
   "interface_version": 2,
   "name": "MaaPetit",
   "label": "MaaPetit",
-  "version": "0.1.6",
+  "version": "0.1.8",
   "welcome": "欢迎使用 MaaPetit！本工具用于《星布谷地》（Petit Planet）自动化，基于 MaaFramework 构建。",
   "description": "《星布谷地》（Petit Planet）自动化小助手",
   "contact": "QQ群：1131051992 · https://github.com/architect9331/MaaPetit/issues",
   "license": "AGPL-3.0-only AND LGPL-3.0-only AND Apache-2.0 AND MIT",
   "github": "https://github.com/architect9331/MaaPetit",
-  "mirrorchyan_rid": "MaaPetit",
-  "mirrorchyan_multiplatform": true,
   "telemetry": {
     "sentry": {
-      "dsn": "https://8d5a1a5b83cf3a015f89b2625dc8579d@o4512306542936064.ingest.us.sentry.io/4512542352146432",
+      "dsn": "",
       "environment": "production",
-      "tracing": true,
-      "traces_sample_rate": 1.0,
-      "node_trace_sample_rate": 0.1,
-      "failure_attachments_sample_rate": 1.0
+      "tracing": false,
+      "traces_sample_rate": 0.0,
+      "node_trace_sample_rate": 0.0,
+      "failure_attachments_sample_rate": 0.0
     }
   },
-  "auto_update_ui": true,
-  "auto_update_maafw": true,
+  "auto_update_ui": false,
+  "auto_update_maafw": false,
   "icon": "resource/icon.png",
   "agent_OS": [
     "win"
@@ -36,11 +34,12 @@
       "permission_required": true,
       "win32": {
         "class_regex": "^(UnityWndClass|UnrealWindow)$",
-        "window_regex": "^\\s*(Petit Planet|星布谷地)\\s*$",
+        "window_regex": "^\\s*(Petit\\s*Planet|星布谷地)\\s*$",
         "screencap": "FramePool",
         "screencap_fallbacks": [
           "DXGI_DesktopDup_Window",
-          "ScreenDC"
+          "ScreenDC",
+          "PrintWindow"
         ],
         "mouse": "Seize",
         "keyboard": "Seize"
@@ -82,8 +81,8 @@
     },
     {
       "name": "periodic",
-      "label": "自动钓鱼",
-      "description": "定点自动钓鱼等周期辅助任务",
+      "label": "钓鱼与赶海",
+      "description": "自动钓鱼、定时海岸拾取等周期辅助任务",
       "icon": "Compass"
     },
     {
@@ -100,8 +99,9 @@
     }
   ],
   "import": [
-    "options/GameKeys.json",
+    "options/Input.json",
     "options/Runtime.json",
+    "options/GameKeys.json",
     "tasks/StartGame.json",
     "tasks/Routine.json",
     "tasks/Fishing.json",

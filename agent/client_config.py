@@ -5,6 +5,22 @@ import os
 from pathlib import Path
 
 
+VALID_INPUT_MODES = frozenset({"foreground", "auto", "background"})
+VALID_FOCUS_LOST_MODES = frozenset({"pause", "return"})
+
+
+def validate_input_mode(raw, *, default: str = "foreground") -> str:
+    """严格校验 `InputMode` 配置值；未知值显式抛 `ValueError`，绝不静默回退到 `background`。"""
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return default
+    if not isinstance(raw, str):
+        raise ValueError(f"不支持的输入模式 {raw!r}，仅支持 foreground / auto / background。")
+    mode = raw.strip().lower()
+    if mode not in VALID_INPUT_MODES:
+        raise ValueError(f"不支持的输入模式 {raw!r}，仅支持 foreground / auto / background。")
+    return mode
+
+
 def read_json(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8-sig"))
 

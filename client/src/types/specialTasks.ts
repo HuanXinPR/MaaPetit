@@ -33,7 +33,8 @@ export interface MxuSpecialTaskDefinition {
     | 'Play'
     | 'MessageSquare'
     | 'XCircle'
-    | 'Power';
+    | 'Power'
+    | 'CornerUpLeft';
   /** 图标颜色 CSS 类 */
   iconColorClass: string;
 }
@@ -72,6 +73,11 @@ export const MXU_KILLPROC_ACTION = 'MXU_KILLPROC_ACTION';
 export const MXU_POWER_TASK_NAME = '__MXU_POWER__';
 export const MXU_POWER_ENTRY = 'MXU_POWER';
 export const MXU_POWER_ACTION = 'MXU_POWER_ACTION';
+
+// MXU_GOTO 虚拟流程跳转任务常量（由 Rust pc 调度器拦截执行，不进入 C++ Tasker）
+export const MXU_GOTO_TASK_NAME = '__MXU_GOTO__';
+export const MXU_GOTO_ENTRY = '__MXU_FLOW_GOTO__';
+export const MXU_GOTO_OPTION_KEY = '__MXU_GOTO_OPTION__';
 
 // 这类特殊任务不依赖游戏画面，固定 target 可避免在窗口消失后被空识别框拦截。
 const MXU_NON_VISUAL_CUSTOM_TARGET: [number, number, number, number] = [0, 0, 1, 1];
@@ -627,6 +633,51 @@ export const MXU_SPECIAL_TASKS: Record<string, MxuSpecialTaskDefinition> = {
     },
     iconName: 'Bell',
     iconColorClass: 'text-accent/80',
+  },
+  [MXU_GOTO_TASK_NAME]: {
+    taskName: MXU_GOTO_TASK_NAME,
+    entry: MXU_GOTO_ENTRY,
+    taskDef: {
+      name: MXU_GOTO_TASK_NAME,
+      label: 'specialTask.goto.label',
+      entry: MXU_GOTO_ENTRY,
+      option: [MXU_GOTO_OPTION_KEY],
+    },
+    optionDefs: {
+      [MXU_GOTO_OPTION_KEY]: {
+        type: 'input',
+        label: 'specialTask.goto.optionLabel',
+        description: 'specialTask.goto.optionDescription',
+        inputs: [
+          {
+            name: 'target_step',
+            label: 'specialTask.goto.targetStepLabel',
+            default: '1',
+            pipeline_type: 'int',
+          },
+          {
+            name: 'target_task_id',
+            label: 'specialTask.goto.targetTaskLabel',
+            default: '',
+            pipeline_type: 'string',
+          },
+          {
+            name: 'max_jumps',
+            label: 'specialTask.goto.maxJumpsLabel',
+            default: '0',
+            pipeline_type: 'int',
+          },
+          {
+            name: 'wait_seconds',
+            label: 'specialTask.goto.waitSecondsLabel',
+            default: '2',
+            pipeline_type: 'string',
+          },
+        ],
+      },
+    },
+    iconName: 'CornerUpLeft',
+    iconColorClass: 'text-accent',
   },
 };
 

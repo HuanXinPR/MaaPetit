@@ -31,6 +31,7 @@ import {
   MXU_LAUNCH_TASK_NAME,
   MXU_KILLPROC_TASK_NAME,
   MXU_WEBHOOK_TASK_NAME,
+  MXU_GOTO_TASK_NAME,
 } from '@/types/specialTasks';
 import { getPretaskItems, pretaskName, pretaskItemId, buildPretaskDef } from '@/types/pretasks';
 import {
@@ -270,8 +271,8 @@ export function AddTaskPanel() {
         reasons.push(t('taskItem.incompatibleResource'));
       }
       if (isBackgroundIncompatible) {
-        reasons.push('仅支持前台模式');
-        hints.push('后台运行模式仅支持纯界面领奖类任务，切回「自动暂停」或「回到游戏」后可用');
+        reasons.push('不支持后台兼容');
+        hints.push('「后台兼容」模式仅允许白名单任务，请在设置中将「输入方式」切回「前台模式」或「自动模式」后可用');
       }
       reason = reasons.join(', ');
     }
@@ -285,6 +286,9 @@ export function AddTaskPanel() {
    */
   const handleAddSpecialTask = async (specialTask: MxuSpecialTaskDefinition) => {
     if (!instance) return;
+    const isGotoTask = specialTask.taskName === MXU_GOTO_TASK_NAME;
+    // 虚拟流程跳转节点由 Rust pc 调度器解析，禁止在运行中通过 PostTask 即时追加
+    if (isGotoTask && instance.isRunning) return;
 
     // 收起添加任务面板
     setShowAddTaskPanel(false);
@@ -303,8 +307,8 @@ export function AddTaskPanel() {
     // 添加特殊任务到列表
     const taskId = addMxuSpecialTask(instance.id, specialTask.taskName, initialValues);
 
-    // 如果实例正在运行，立即调用 PostTask 追加到执行队列
-    if (instance.isRunning) {
+    // 如果实例正在运行，立即调用 PostTask 追加到执行队列（__MXU_GOTO__ 已在上方拦截）
+    if (instance.isRunning && !isGotoTask) {
       try {
         const latestState = useAppStore.getState();
         const updatedInstance = latestState.instances.find((i) => i.id === instance.id);
@@ -924,13 +928,22 @@ export function AddTaskPanel() {
                     </button>
                     {/* 动态渲染所有注册的特殊任务按钮 */}
                     {specialTasks.map((specialTask) => {
+                      const disabledWhileRunning =
+                        specialTask.taskName === MXU_GOTO_TASK_NAME && instance.isRunning;
                       return (
                         <button
                           key={specialTask.taskName}
+                          disabled={disabledWhileRunning}
                           onClick={() => handleAddSpecialTask(specialTask)}
+                          title={
+                            disabledWhileRunning
+                              ? t('specialTask.goto.disabledWhileRunning')
+                              : undefined
+                          }
                           className={clsx(
                             'flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs transition-colors',
                             'bg-bg-secondary/70 hover:bg-bg-hover text-text-secondary border border-border/70 hover:border-accent',
+                            disabledWhileRunning && 'opacity-50 cursor-not-allowed',
                           )}
                         >
                           <span>{t(specialTask.taskDef.label || specialTask.taskName)}</span>

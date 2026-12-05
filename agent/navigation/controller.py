@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
+import math
 import os
 import re
 import time as wall_time
@@ -13,6 +14,9 @@ from game_keys import Binding, GameKeys, MACRO_KEYS
 
 
 MAX_CAMERA_PIXELS = 8192
+CAMERA_MAX_STEP_PX = 48
+CAMERA_MAX_SUBSTEPS = 10
+CAMERA_STEP_INTERVAL_S = 0.008
 _WM_ACTIVATE = 0x0006
 _WM_SETFOCUS = 0x0007
 _WA_ACTIVE = 1
@@ -20,9 +24,25 @@ _WM_CHAR = 0x0102
 _WM_MOUSEMOVE = 0x0200
 _WM_LBUTTONDOWN = 0x0201
 _WM_LBUTTONUP = 0x0202
+_WM_RBUTTONDOWN = 0x0204
+_WM_RBUTTONUP = 0x0205
+_WM_MBUTTONDOWN = 0x0207
+_WM_MBUTTONUP = 0x0208
 _WM_MOUSEWHEEL = 0x020A
 _WM_MOUSEHWHEEL = 0x020E
 _MK_LBUTTON = 0x0001
+_MK_RBUTTON = 0x0002
+_MK_MBUTTON = 0x0010
+_BG_KEY_REPEAT_INTERVAL_S = 0.12
+# Win32 / Unity 6+ 规范：WM_KEYDOWN/UP 的 wParam 使用通用修饰键码，左右区分保留在 lParam 扫描码与扩展位。
+_WM_KEY_WPARAM_MAP = {
+    0xA0: 0x10,  # VK_LSHIFT -> VK_SHIFT
+    0xA1: 0x10,  # VK_RSHIFT -> VK_SHIFT
+    0xA2: 0x11,  # VK_LCONTROL -> VK_CONTROL
+    0xA3: 0x11,  # VK_RCONTROL -> VK_CONTROL
+    0xA4: 0x12,  # VK_LMENU -> VK_MENU
+    0xA5: 0x12,  # VK_RMENU -> VK_MENU
+}
 _SMTO_NORMAL = 0x0000
 _ERROR_TIMEOUT = 1460
 _WINDOW_SEND_TIMEOUT_MS = 2000
@@ -70,6 +90,10 @@ class ForegroundInput:
         self.buttons = set()
         self._bg_left_held = False
         self._bg_left_lparam = 0
+        self._bg_held_keys: set[int] = set()
+        self._bg_held_buttons: set[int] = set()
+        self._bg_cursor_xy: tuple[int, int] | None = None
+        self._bg_cam_warned: bool = False
         self.bindings = bindings or GameKeys()
         if os.name != "nt":
             raise NavigationError("前台导航仅支持 Windows 游戏窗口。")
@@ -159,7 +183,7 @@ class ForegroundInput:
             raise NavigationError("无法确认连接窗口的标题，导航已停止。")
         title = ctypes.create_unicode_buffer(length+1)
         if (not self.user32.GetWindowTextW(self.hwnd, title, len(title))
-                or not re.fullmatch(r"\s*(Petit Planet|星布谷地)\s*", title.value)):
+                or not re.fullmatch(r"\s*(Petit\s*Planet|星布谷地)\s*", title.value)):
             raise NavigationError("当前连接的窗口不是星布谷地，导航已停止，请检查连接对象。")
         from task_control import active_session
         session = active_session()
@@ -175,12 +199,41 @@ class ForegroundInput:
     def foreground(self):
         return bool(self.user32.IsWindow(self.hwnd) and self.user32.GetForegroundWindow() == self.hwnd)
 
+    def allow_background_input(self) -> bool:
+        """是否允许对非前台且未最小化的游戏窗口投递标准 Win32 `PostMessageW` 后台输入。"""
+        from task_control import active_session
+        session = active_session()
+        return bool(
+            session is not None
+            and getattr(session, "_allow_background", False)
+            and session.background_mode()
+            and (not self.foreground())
+            and self.capturable()
+        )
+
     def check(self):
         if self.stopped():
             raise NavigationError("已停止导航。")
         from task_control import active_session
         session = active_session()
         if session is not None:
+            if (
+                getattr(session, "_allow_background", False)
+                and session.background_mode()
+                and not self.capture_requires_foreground
+            ):
+                # 后台模式：未最小化直接放行不抢焦点；最小化则安全暂停等恢复。
+                session.wait(self, allow_background=True)
+                if self.foreground():
+                    if self._bg_held_keys or self._bg_held_buttons or self._bg_left_held:
+                        self._release_bg_inputs()
+                elif self.held or self.buttons:
+                    # 前台按住期间用户切窗失焦：立即释放 OS 级 held/buttons，防止 W 粘滞输入到新焦点窗口。
+                    for key in list(self.held):
+                        self.release_key(key)
+                    for button in list(self.buttons):
+                        self.release_mouse(button)
+                return
             session.wait(self, require_foreground=True)
         elif not self.foreground():
             self.release()
@@ -378,6 +431,7 @@ class ForegroundInput:
         *,
         ref_size: tuple[int, int] = (1280, 720),
         check_work_area: bool = True,
+        require_on_screen: bool = True,
     ):
         if (type(x) not in (int, float) or type(y) not in (int, float)
                 or not (x == x and y == y) or not self.user32.IsWindow(self.hwnd)):
@@ -396,7 +450,9 @@ class ForegroundInput:
             if not self.user32.ClientToScreen(self.hwnd, ctypes.byref(pt)):
                 return None
             sx, sy = int(pt.x), int(pt.y)
-            if not self._screen_point_clickable(sx, sy, margin_px=2, check_work_area=check_work_area):
+            if require_on_screen and not self._screen_point_clickable(
+                sx, sy, margin_px=2, check_work_area=check_work_area
+            ):
                 return None
             lparam = ((cy & 0xFFFF) << 16) | (cx & 0xFFFF)
             return lparam, sx, sy, cx, cy
@@ -493,11 +549,9 @@ class ForegroundInput:
         if not self.foreground():
             self.user32.PostMessageW(self.hwnd, _WM_ACTIVATE, _WA_ACTIVE, 0)
             self.user32.PostMessageW(self.hwnd, _WM_SETFOCUS, 0, 0)
-        scan = self.user32.MapVirtualKeyW(key, 4)  # MAPVK_VK_TO_VSC_EX
-        extended = (scan >> 8) in (0xE0, 0xE1)
-        flags = 1 | ((scan & 0xFF) << 16) | (int(extended) << 24)
-        down, up = (0x0104, 0x0105) if key in (18, 164, 165) else (0x0100, 0x0101)
-        if not self.user32.PostMessageW(self.hwnd, down, key, flags):
+        down, wparam, flags = self._build_key_message(key)
+        up, _, up_flags = self._build_key_message(key, is_up=True)
+        if not self.user32.PostMessageW(self.hwnd, down, wparam, flags):
             raise NavigationError(f"无法向游戏窗口发送后台按键（错误 {ctypes.get_last_error()}）。")
         try:
             if pause is not None:
@@ -506,7 +560,13 @@ class ForegroundInput:
             return not self.stopped()
         finally:
             if self.user32.IsWindow(self.hwnd):
-                self.user32.PostMessageW(self.hwnd, up, key, flags | 0xC0000000)
+                self.user32.PostMessageW(self.hwnd, up, wparam, up_flags)
+
+    def _pure_background_messages(self) -> bool:
+        """在 `auto` / `background` 模式下禁止 `_borrowed_cursor`（`WH_MOUSE_LL` / `SetCursorPos`）。"""
+        from task_control import active_session
+        session = active_session()
+        return bool(session is not None and session.background_mode())
 
     def click_window_pos(
         self,
@@ -519,20 +579,48 @@ class ForegroundInput:
         hold_alt: bool = False,
         ref_size: tuple[int, int] = (1280, 720),
     ):
-        """Send a synchronous background left click without stealing focus; briefly borrows OS cursor."""
+        """Send a background left click without stealing focus; pure `PostMessageW` (zero Hook/cursor borrow) under `auto`/`background`."""
         if not .01 <= seconds <= 1:
             raise NavigationError("后台点击时长参数无效。")
         if self.stopped() or not self.capturable():
             return False
-        coords = self._window_point_coords(x, y, ref_size=ref_size, check_work_area=bool(with_cursor_pos))
+        pure_bg = (not with_cursor_pos) or self._pure_background_messages()
+        coords = self._window_point_coords(
+            x, y, ref_size=ref_size, check_work_area=not pure_bg, require_on_screen=not pure_bg
+        )
         if coords is None:
             return False
-        lparam, screen_x, screen_y, _, _ = coords
-        if not self._wake_background_window(pause):
-            return False
+        lparam, screen_x, screen_y, cx, cy = coords
         alt_scan = self.user32.MapVirtualKeyW(18, 4) if hold_alt else 0
         alt_down_lp = (1 | ((alt_scan & 0xFF) << 16) | (1 << 29)) if hold_alt else 0
         alt_up_lp = (alt_down_lp | 0xC0000000) if hold_alt else 0
+        if pure_bg:
+            alt_sent = False
+            self._bg_post_focus_burst()
+            try:
+                if hold_alt:
+                    self.user32.PostMessageW(self.hwnd, 0x0104, 18, alt_down_lp)
+                    alt_sent = True
+                    wall_time.sleep(0.03)
+                if not self.user32.PostMessageW(self.hwnd, _WM_MOUSEMOVE, self._bg_wparam_buttons(), lparam):
+                    return False
+                self._bg_cursor_xy = (cx, cy)
+                wall_time.sleep(0.01)
+                # 跨帧 sleep 后 Unity 失焦边界可能清掉内部 isFocused，紧贴按下前再补发一次同泵 burst。
+                self._bg_post_focus_burst()
+                if not self.user32.PostMessageW(self.hwnd, _WM_LBUTTONDOWN, self._bg_wparam_buttons() | _MK_LBUTTON, lparam):
+                    return False
+                try:
+                    pressed = bool(pause(seconds)) if pause is not None else (wall_time.sleep(seconds), not self.stopped())[1]
+                finally:
+                    if self.user32.IsWindow(self.hwnd):
+                        self.user32.PostMessageW(self.hwnd, _WM_LBUTTONUP, self._bg_wparam_buttons(), lparam)
+                return pressed and not self.stopped()
+            finally:
+                if alt_sent and self.user32.IsWindow(self.hwnd):
+                    self.user32.PostMessageW(self.hwnd, 0x0105, 18, alt_up_lp)
+        if not self._wake_background_window(pause):
+            return False
         alt_sent = False
         with self._borrowed_cursor(screen_x, screen_y, enabled=with_cursor_pos, lease_ms=450) as cursor_ok:
             if not cursor_ok:
@@ -578,20 +666,54 @@ class ForegroundInput:
         *,
         ref_size: tuple[int, int] = (1280, 720),
     ) -> bool:
-        """Send a synchronous bounded drag between two points in background by briefly borrowing the cursor."""
+        """Send a bounded background drag; pure `PostMessageW` (zero Hook/cursor borrow) under `auto`/`background`."""
         if self.stopped() or not self.capturable():
             return False
-        c0 = self._window_point_coords(begin[0], begin[1], ref_size=ref_size, check_work_area=True)
-        c1 = self._window_point_coords(end[0], end[1], ref_size=ref_size, check_work_area=True)
+        pure_bg = self._pure_background_messages()
+        c0 = self._window_point_coords(
+            begin[0], begin[1], ref_size=ref_size, check_work_area=not pure_bg, require_on_screen=not pure_bg
+        )
+        c1 = self._window_point_coords(
+            end[0], end[1], ref_size=ref_size, check_work_area=not pure_bg, require_on_screen=not pure_bg
+        )
         if c0 is None or c1 is None:
             return False
         lp0, sx0, sy0, cx0, cy0 = c0
         _, sx1, sy1, cx1, cy1 = c1
-        if not self._wake_background_window():
-            return False
         duration_s = max(0.12, min(1.5, float(duration_ms or 350) / 1000.0))
         steps = max(8, min(30, round(duration_s / 0.02)))
         last_lp = lp0
+        if pure_bg:
+            pressed = False
+            self._bg_post_focus_burst()
+            if not self.user32.PostMessageW(self.hwnd, _WM_MOUSEMOVE, self._bg_wparam_buttons(), lp0):
+                return False
+            self._bg_cursor_xy = (cx0, cy0)
+            wall_time.sleep(0.02)
+            # 紧贴 WM_LBUTTONDOWN 前补发焦点 burst，避免跨帧悬停等待后丢失内部焦点。
+            self._bg_post_focus_burst()
+            if not self.user32.PostMessageW(self.hwnd, _WM_LBUTTONDOWN, self._bg_wparam_buttons() | _MK_LBUTTON, lp0):
+                return False
+            pressed = True
+            try:
+                for step in range(1, steps + 1):
+                    if self.stopped() or not self.capturable():
+                        return False
+                    ratio = step / steps
+                    cx = round(cx0 + (cx1 - cx0) * ratio)
+                    cy = round(cy0 + (cy1 - cy0) * ratio)
+                    last_lp = ((cy & 0xFFFF) << 16) | (cx & 0xFFFF)
+                    if not self.user32.PostMessageW(self.hwnd, _WM_MOUSEMOVE, self._bg_wparam_buttons() | _MK_LBUTTON, last_lp):
+                        return False
+                    self._bg_cursor_xy = (cx, cy)
+                    wall_time.sleep(duration_s / steps)
+                wall_time.sleep(0.02)
+                return not self.stopped()
+            finally:
+                if pressed and self.user32.IsWindow(self.hwnd):
+                    self.user32.PostMessageW(self.hwnd, _WM_LBUTTONUP, self._bg_wparam_buttons(), last_lp)
+        if not self._wake_background_window():
+            return False
         pressed = False
         with self._borrowed_cursor(sx0, sy0, enabled=True, lease_ms=450) as cursor_lease:
             if not cursor_lease:
@@ -640,16 +762,38 @@ class ForegroundInput:
         *,
         ref_size: tuple[int, int] = (1280, 720),
     ) -> bool:
-        """Send synchronous WM_MOUSEWHEEL in background by briefly borrowing the cursor."""
+        """Send WM_MOUSEWHEEL in background; pure `PostMessageW` (zero Hook/cursor borrow) under `auto`/`background`."""
         if self.stopped() or not self.capturable():
             return False
-        coords = self._window_point_coords(x, y, ref_size=ref_size, check_work_area=True)
+        pure_bg = self._pure_background_messages()
+        coords = self._window_point_coords(
+            x, y, ref_size=ref_size, check_work_area=not pure_bg, require_on_screen=not pure_bg
+        )
         if coords is None:
             return False
-        lparam, screen_x, screen_y, _, _ = coords
+        lparam, screen_x, screen_y, cx, cy = coords
+        screen_lparam = ((screen_y & 0xFFFF) << 16) | (screen_x & 0xFFFF)
+        if pure_bg:
+            self._bg_post_focus_burst()
+            if not self.user32.PostMessageW(self.hwnd, _WM_MOUSEMOVE, self._bg_wparam_buttons(), lparam):
+                return False
+            self._bg_cursor_xy = (cx, cy)
+            wall_time.sleep(0.02)
+            if dy or dx:
+                # 紧贴滚轮消息前补发焦点 burst，避免跨帧悬停等待后丢失内部焦点。
+                self._bg_post_focus_burst()
+            if dy:
+                delta_y = max(-32768, min(32767, round(dy)))
+                if not self.user32.PostMessageW(self.hwnd, _WM_MOUSEWHEEL, (delta_y & 0xFFFF) << 16, screen_lparam):
+                    return False
+            if dx:
+                delta_x = max(-32768, min(32767, round(dx)))
+                if not self.user32.PostMessageW(self.hwnd, _WM_MOUSEHWHEEL, (delta_x & 0xFFFF) << 16, screen_lparam):
+                    return False
+            wall_time.sleep(0.02)
+            return not self.stopped()
         if not self._wake_background_window():
             return False
-        screen_lparam = ((screen_y & 0xFFFF) << 16) | (screen_x & 0xFFFF)
         with self._borrowed_cursor(screen_x, screen_y, enabled=True) as cursor_ok:
             if not cursor_ok:
                 return False
@@ -674,6 +818,80 @@ class ForegroundInput:
         session = active_session()
         return session.generation if session else 0
 
+    def _build_key_message(self, key: int, *, repeat: bool = False, is_up: bool = False) -> tuple[int, int, int]:
+        scan = self.user32.MapVirtualKeyW(key, 4)  # MAPVK_VK_TO_VSC_EX
+        extended = (scan >> 8) in (0xE0, 0xE1)
+        flags = 1 | ((scan & 0xFF) << 16) | (int(extended) << 24)
+        wparam = _WM_KEY_WPARAM_MAP.get(key, key)
+        down_msg, up_msg = (0x0104, 0x0105) if key in (18, 164, 165) else (0x0100, 0x0101)
+        if is_up:
+            return (up_msg, wparam, flags | 0xC0000000)
+        if repeat:
+            return (down_msg, wparam, flags | 0x40000000)
+        return (down_msg, wparam, flags)
+
+    def _bg_post_focus_burst(self) -> None:
+        if not self.foreground():
+            self.user32.PostMessageW(self.hwnd, _WM_ACTIVATE, _WA_ACTIVE, 0)
+            self.user32.PostMessageW(self.hwnd, _WM_SETFOCUS, 0, 0)
+
+    def _client_size(self) -> tuple[int, int] | None:
+        rect = wintypes.RECT()
+        if not self.user32.GetClientRect(self.hwnd, ctypes.byref(rect)):
+            return None
+        width = int(rect.right - rect.left)
+        height = int(rect.bottom - rect.top)
+        if width <= 0 or height <= 0:
+            return None
+        return (width, height)
+
+    def _ensure_bg_cursor_xy(self) -> tuple[int, int, int, int] | None:
+        size = self._client_size()
+        if size is None:
+            return None
+        w, h = size
+        if self._bg_cursor_xy is None:
+            cx, cy = w // 2, h // 2
+        else:
+            cx = max(0, min(w - 1, int(self._bg_cursor_xy[0])))
+            cy = max(0, min(h - 1, int(self._bg_cursor_xy[1])))
+        self._bg_cursor_xy = (cx, cy)
+        return (cx, cy, w, h)
+
+    def _bg_wparam_buttons(self) -> int:
+        mask = 0
+        if self._bg_left_held or 0 in self._bg_held_buttons:
+            mask |= _MK_LBUTTON
+        if 1 in self._bg_held_buttons:
+            mask |= _MK_RBUTTON
+        if 2 in self._bg_held_buttons:
+            mask |= _MK_MBUTTON
+        return mask
+
+    def bg_key_down(self, key: int, *, repeat: bool = False) -> bool:
+        """通过标准 Win32 `PostMessageW` burst 投递后台按键按下（不抢焦点、不移动光标）。"""
+        if type(key) is not int or not 0 < key < 256:
+            raise NavigationError("后台按键参数无效。")
+        if self.stopped() or not self.capturable():
+            return False
+        if not repeat and key in self._bg_held_keys:
+            return True
+        self._bg_post_focus_burst()
+        msg, wparam, lparam = self._build_key_message(key, repeat=repeat)
+        if not self.user32.PostMessageW(self.hwnd, msg, wparam, lparam):
+            return False
+        self._bg_held_keys.add(key)
+        return True
+
+    def bg_key_up(self, key: int) -> None:
+        """释放由 `bg_key_down` 投递的后台按键。"""
+        if key not in self._bg_held_keys:
+            return
+        self._bg_held_keys.discard(key)
+        if self.user32.IsWindow(self.hwnd):
+            msg, wparam, lparam = self._build_key_message(key, is_up=True)
+            self.user32.PostMessageW(self.hwnd, msg, wparam, lparam)
+
     def bg_left_down(self) -> bool:
         """Hold Left Mouse via window message without stealing focus or moving the cursor.
 
@@ -684,33 +902,130 @@ class ForegroundInput:
             return False
         if self._bg_left_held:
             return True
-        rect = wintypes.RECT()
-        if not self.user32.GetClientRect(self.hwnd, ctypes.byref(rect)):
+        pos = self._ensure_bg_cursor_xy()
+        if pos is None:
             return False
-        width = rect.right - rect.left
-        height = rect.bottom - rect.top
-        if width <= 0 or height <= 0:
-            return False
-        cx = width // 2
-        cy = height // 2
+        cx, cy, _, _ = pos
         lparam = ((cy & 0xFFFF) << 16) | (cx & 0xFFFF)
-        if not self.user32.PostMessageW(self.hwnd, _WM_MOUSEMOVE, 0, lparam):
+        self._bg_post_focus_burst()
+        if not self.user32.PostMessageW(self.hwnd, _WM_MOUSEMOVE, self._bg_wparam_buttons(), lparam):
             return False
-        if not self.user32.PostMessageW(self.hwnd, _WM_LBUTTONDOWN, _MK_LBUTTON, lparam):
+        if not self.user32.PostMessageW(self.hwnd, _WM_LBUTTONDOWN, self._bg_wparam_buttons() | _MK_LBUTTON, lparam):
             return False
         self._bg_left_held = True
         self._bg_left_lparam = lparam
+        self._bg_held_buttons.add(0)
         return True
 
     def bg_left_up(self) -> None:
         """Release any background Left Mouse hold posted by `bg_left_down`."""
+        self._bg_held_buttons.discard(0)
         if not self._bg_left_held:
             return
         lparam = self._bg_left_lparam
         self._bg_left_held = False
         self._bg_left_lparam = 0
         if self.user32.IsWindow(self.hwnd):
-            self.user32.PostMessageW(self.hwnd, _WM_LBUTTONUP, 0, lparam)
+            self.user32.PostMessageW(self.hwnd, _WM_LBUTTONUP, self._bg_wparam_buttons(), lparam)
+
+    def bg_mouse_down(self, button: int = 0) -> bool:
+        """通过标准 Win32 `PostMessageW` 投递后台鼠标按下（左键 0 复用 `bg_left_down`，支持右键 1 / 中键 2）。"""
+        if button not in (0, 1, 2, 3, 4):
+            raise NavigationError("鼠标按键未登记。")
+        if button == 0:
+            return self.bg_left_down()
+        if button not in (1, 2):
+            return False
+        if self.stopped() or not self.capturable():
+            return False
+        if button in self._bg_held_buttons:
+            return True
+        pos = self._ensure_bg_cursor_xy()
+        if pos is None:
+            return False
+        cx, cy, _, _ = pos
+        lparam = ((cy & 0xFFFF) << 16) | (cx & 0xFFFF)
+        down_msg, mk = (_WM_RBUTTONDOWN, _MK_RBUTTON) if button == 1 else (_WM_MBUTTONDOWN, _MK_MBUTTON)
+        self._bg_post_focus_burst()
+        if not self.user32.PostMessageW(self.hwnd, _WM_MOUSEMOVE, self._bg_wparam_buttons(), lparam):
+            return False
+        if not self.user32.PostMessageW(self.hwnd, down_msg, self._bg_wparam_buttons() | mk, lparam):
+            return False
+        self._bg_held_buttons.add(button)
+        return True
+
+    def bg_mouse_up(self, button: int = 0) -> None:
+        """释放由 `bg_mouse_down` 投递的后台鼠标按键。"""
+        if button == 0:
+            self.bg_left_up()
+            return
+        if button not in self._bg_held_buttons:
+            return
+        self._bg_held_buttons.discard(button)
+        if button not in (1, 2) or not self.user32.IsWindow(self.hwnd):
+            return
+        pos = self._ensure_bg_cursor_xy()
+        cx, cy = (pos[0], pos[1]) if pos is not None else (0, 0)
+        lparam = ((cy & 0xFFFF) << 16) | (cx & 0xFFFF)
+        up_msg = _WM_RBUTTONUP if button == 1 else _WM_MBUTTONUP
+        self.user32.PostMessageW(self.hwnd, up_msg, self._bg_wparam_buttons(), lparam)
+
+    def bg_click_mouse(self, button: int = 0, seconds: float = 0.05) -> bool:
+        """通过标准 Win32 `PostMessageW` 投递后台鼠标单击脉冲（不抢焦点、不移动 OS 光标）。"""
+        if button not in (0, 1, 2, 3, 4) or not 0.01 <= seconds <= 1:
+            raise NavigationError("鼠标点击参数无效。")
+        if not self.bg_mouse_down(button):
+            return False
+        try:
+            wall_time.sleep(seconds)
+            return not self.stopped()
+        finally:
+            self.bg_mouse_up(button)
+
+    def bg_mouse_delta(self, dx: int, dy: int) -> bool:
+        """在客户区虚拟坐标 `_bg_cursor_xy` 上分步投递 `WM_MOUSEMOVE`（绝不移动真实 OS 光标）。"""
+        if self.stopped() or not self.capturable():
+            return False
+        if dx == 0 and dy == 0:
+            return True
+        pos = self._ensure_bg_cursor_xy()
+        if pos is None:
+            return False
+        cx, cy, w, h = pos
+        margin_x = min(16, max(1, w // 10))
+        margin_y = min(16, max(1, h // 10))
+        steps = plan_camera_steps(dx, dy)
+        wparam = self._bg_wparam_buttons()
+        for idx, (sdx, sdy) in enumerate(steps):
+            if sdx == 0 and sdy == 0:
+                continue
+            if self.stopped() or not self.capturable():
+                return False
+            nx, ny = cx + sdx, cy + sdy
+            if nx < margin_x or nx >= w - margin_x or ny < margin_y or ny >= h - margin_y:
+                cx, cy = w // 2, h // 2
+                anchor_lp = ((cy & 0xFFFF) << 16) | (cx & 0xFFFF)
+                self._bg_post_focus_burst()
+                if not self.user32.PostMessageW(self.hwnd, _WM_MOUSEMOVE, wparam, anchor_lp):
+                    return False
+                nx = max(0, min(w - 1, cx + sdx))
+                ny = max(0, min(h - 1, cy + sdy))
+            self._bg_post_focus_burst()
+            lparam = ((ny & 0xFFFF) << 16) | (nx & 0xFFFF)
+            if not self.user32.PostMessageW(self.hwnd, _WM_MOUSEMOVE, wparam, lparam):
+                return False
+            cx, cy = nx, ny
+            self._bg_cursor_xy = (cx, cy)
+            if idx + 1 < len(steps):
+                wall_time.sleep(CAMERA_STEP_INTERVAL_S)
+        return True
+
+    def _release_bg_inputs(self) -> None:
+        for key in list(self._bg_held_keys):
+            self.bg_key_up(key)
+        for button in list(self._bg_held_buttons):
+            self.bg_mouse_up(button)
+        self.bg_left_up()
 
     def release(self):
         # Maa Seize's key_up can refocus the game. Direct ups on focus loss avoid
@@ -719,7 +1034,7 @@ class ForegroundInput:
             self.release_key(key)
         for button in list(self.buttons):
             self.release_mouse(button)
-        self.bg_left_up()
+        self._release_bg_inputs()
 
     def face_camera(self):
         """Align the character to the camera with a brief Ctrl+forward pulse."""
@@ -757,6 +1072,8 @@ class ForegroundInput:
                 "forward_input_seconds": released_at-started}
 
     def release_key(self, key):
+        if key in self._bg_held_keys:
+            self.bg_key_up(key)
         if key not in self.held:
             return
         try:
@@ -773,6 +1090,8 @@ class ForegroundInput:
             self.held.discard(key)
 
     def release_mouse(self, button):
+        if button in self._bg_held_buttons or (button == 0 and self._bg_left_held):
+            self.bg_mouse_up(button)
         if button not in self.buttons:
             return
         try:
@@ -793,6 +1112,8 @@ class ForegroundInput:
         if button not in (0, 1, 2, 3, 4) or not .01 <= seconds <= 1:
             raise NavigationError("鼠标点击参数无效。")
         self.check()
+        if self.allow_background_input():
+            return self.bg_click_mouse(button, seconds=seconds)
         if button in self.buttons:
             raise NavigationError("该鼠标按键正在按住，不能重复点击。")
         try:
@@ -829,6 +1150,14 @@ class ForegroundInput:
 
     def _down(self, binding):
         self.check()
+        if self.allow_background_input():
+            if binding.kind == "mouse":
+                if not self.bg_mouse_down(binding.code) and not self.stopped() and not self.minimized():
+                    raise NavigationError("后台鼠标动作输入失败。")
+                return
+            if not self.bg_key_down(binding.code) and not self.stopped() and not self.minimized():
+                raise NavigationError("后台按键输入失败。")
+            return
         if binding.kind == "key" and binding.code in self.held:
             return
         if binding.kind == "mouse":
@@ -843,32 +1172,79 @@ class ForegroundInput:
     def key_up(self, key):
         if key not in MACRO_KEYS:
             raise NavigationError("宏按键未登记。")
-        self.check()
         binding = self.bindings.get(key)
+        if binding.kind == "mouse" and (binding.code in self._bg_held_buttons or (binding.code == 0 and self._bg_left_held)):
+            self.bg_mouse_up(binding.code)
+            return
+        if binding.kind == "key" and binding.code in self._bg_held_keys:
+            self.bg_key_up(binding.code)
+            return
+        # 若前台按住期间在后台模式下切窗失焦，先释放 OS 级 held/buttons 再返回，避免残留卡键。
+        if binding.kind == "mouse" and binding.code in self.buttons and self.allow_background_input():
+            self.release_mouse(binding.code)
+            return
+        if binding.kind == "key" and binding.code in self.held and self.allow_background_input():
+            self.release_key(binding.code)
+            return
+        self.check()
         if binding.kind == "mouse":
             if binding.code in self.buttons:
-                self.mouse_up(binding.code)
+                if not self.foreground():
+                    self.release_mouse(binding.code)
+                else:
+                    self.mouse_up(binding.code)
             return
-        if binding.code not in self.held:
+        if binding.code in self.held:
+            if not self.foreground():
+                self.release_key(binding.code)
+                return
+            if not self.controller.post_key_up(binding.code).wait().succeeded:
+                raise NavigationError("宏按键释放失败。")
+            self.held.discard(binding.code)
             return
-        if not self.controller.post_key_up(binding.code).wait().succeeded:
-            raise NavigationError("宏按键释放失败。")
-        self.held.discard(binding.code)
+        if self.allow_background_input():
+            return
 
     def _up(self, binding):
+        if binding.kind == "mouse" and (binding.code in self._bg_held_buttons or (binding.code == 0 and self._bg_left_held)):
+            self.bg_mouse_up(binding.code)
+            return
+        if binding.kind == "key" and binding.code in self._bg_held_keys:
+            self.bg_key_up(binding.code)
+            return
+        if binding.kind == "mouse" and binding.code in self.buttons and self.allow_background_input():
+            self.release_mouse(binding.code)
+            return
+        if binding.kind == "key" and binding.code in self.held and self.allow_background_input():
+            self.release_key(binding.code)
+            return
         self.check()
         if binding.kind == "mouse":
             if binding.code in self.buttons:
-                self.mouse_up(binding.code)
-        elif binding.code in self.held:
+                if not self.foreground():
+                    self.release_mouse(binding.code)
+                else:
+                    self.mouse_up(binding.code)
+            return
+        if binding.code in self.held:
+            if not self.foreground():
+                self.release_key(binding.code)
+                return
             if not self.controller.post_key_up(binding.code).wait().succeeded:
                 raise NavigationError("按键释放失败。")
             self.held.discard(binding.code)
+            return
+        if self.allow_background_input():
+            return
 
     def mouse_down(self, button=0):
         if button not in (0, 1, 2, 3, 4):
             raise NavigationError("鼠标按键未登记。")
         self.check()
+        if self.allow_background_input():
+            if not self.bg_mouse_down(button) and not self.stopped() and not self.minimized():
+                raise NavigationError("后台鼠标动作输入失败。")
+            return
         self.buttons.add(button)
         # Maa Seize touch_down relocates the cursor before pressing. Scene
         # buttons must only press, otherwise that warp can turn the camera.
@@ -877,9 +1253,20 @@ class ForegroundInput:
             raise NavigationError("鼠标动作输入失败。")
 
     def mouse_up(self, button=0):
+        if button in self._bg_held_buttons or (button == 0 and self._bg_left_held):
+            self.bg_mouse_up(button)
+            return
         if button not in self.buttons:
             raise NavigationError("鼠标按键尚未按下。")
+        if self.allow_background_input():
+            self.release_mouse(button)
+            return
         self.check()
+        if button not in self.buttons:
+            return
+        if not self.foreground():
+            self.release_mouse(button)
+            return
         if not self.controller.post_touch_up(button).wait().succeeded:
             raise NavigationError("鼠标动作释放失败。")
         self.buttons.discard(button)
@@ -890,9 +1277,16 @@ class ForegroundInput:
         keys, buttons = set(self.held), set(self.buttons)
         generation = self.generation
         deadline = time.monotonic()+seconds
+        last_bg_repeat = wall_time.monotonic()
         while time.monotonic() < deadline:
             self.check()
-            if restore and self.generation != generation:
+            if self.allow_background_input() and self._bg_held_keys:
+                now_wall = wall_time.monotonic()
+                if (now_wall - last_bg_repeat) >= _BG_KEY_REPEAT_INTERVAL_S:
+                    for key in list(self._bg_held_keys):
+                        self.bg_key_down(key, repeat=True)
+                    last_bg_repeat = now_wall
+            elif restore and self.generation != generation:
                 generation = self.generation
                 # A bounded macro/ability hold resumes only its remaining
                 # active duration. Navigation movement replans separately.
@@ -904,26 +1298,87 @@ class ForegroundInput:
             time.sleep(min(.05, max(0, deadline-time.monotonic())))
 
 
+def plan_camera_steps(
+    dx: int,
+    dy: int,
+    *,
+    max_step: int = CAMERA_MAX_STEP_PX,
+    max_steps: int = CAMERA_MAX_SUBSTEPS,
+) -> list[tuple[int, int]]:
+    """把单帧大角度相对位移拆分为确定性等步长整数增量，减少画面跳变与运动模糊。
+
+    严格保持 sum(sdx) == dx、sum(sdy) == dy，不含任何随机抖动；小幅微调（<= max_step）
+    保持单步直发，避免给抛竿落点微调增加额外延时。
+    """
+    if dx == 0 and dy == 0:
+        return []
+    peak = max(abs(dx), abs(dy))
+    if max_step <= 0 or max_steps <= 1 or peak <= max_step:
+        return [(dx, dy)]
+    count = min(max_steps, int(math.ceil(peak / float(max_step))))
+    steps: list[tuple[int, int]] = []
+    prev_x = 0
+    prev_y = 0
+    for idx in range(1, count + 1):
+        cur_x = int(round(dx * idx / count))
+        cur_y = int(round(dy * idx / count))
+        steps.append((cur_x - prev_x, cur_y - prev_y))
+        prev_x = cur_x
+        prev_y = cur_y
+    return steps
+
+
 def relative_camera(controller, dx: int, dy: int) -> bool:
     """Prefer native Maa relative motion; bounded fallback for older Seize builds.
 
-    This is part of the application, not a computer-use testing workaround.
-    No background or arbitrary-window injection is supported.
+    大位移自动按 `plan_camera_steps` 做确定性等步长分段发送，每步复核前台状态。
+    仅当当前任务显式开启 `Background` 后台模式且窗口非最小化失焦时，回退至标准 Win32
+    `PostMessageW(WM_MOUSEMOVE)` 虚拟客户区增量投递（绝不抢焦点/移动 OS 光标）。
     """
     if (type(dx) is not int or type(dy) is not int
             or abs(dx) > MAX_CAMERA_PIXELS or abs(dy) > 300):
         return False
-    adapter = ForegroundInput(controller, lambda: False)
-    from task_control import active_session
-    if active_session() is not None:
-        adapter.check()
-    if not adapter.foreground():
-        return False
-    if controller.post_relative_move(dx, dy).wait().succeeded:
+    if dx == 0 and dy == 0:
         return True
-    if active_session() is not None:
-        adapter.check()
-    if not adapter.foreground():
-        return False
-    return send_mouse(adapter.user32, 0x0001, dx=dx, dy=dy)
+    from task_control import active_session
+    session = active_session()
+    session_adapter = getattr(session, "adapter", None) if session is not None else None
+    if (
+        session is not None
+        and session_adapter is not None
+        and getattr(session, "_allow_background", False)
+        and session.background_mode()
+        and getattr(session_adapter, "controller", None) is controller
+    ):
+        adapter = session_adapter
+    else:
+        adapter = ForegroundInput(controller, lambda: False)
+    allow_bg = getattr(adapter, "allow_background_input", None)
+    if callable(allow_bg) and allow_bg():
+        if not getattr(adapter, "_bg_cam_warned", False):
+            adapter._bg_cam_warned = True
+            if session is not None and callable(getattr(session, "notify", None)):
+                session.notify(
+                    "后台运行模式：已改用标准 Win32 WM_MOUSEMOVE 投递视角微调（不抢焦点）；"
+                    "若游戏后台忽略鼠标移动，请切回前台或改选「自动暂停 / 回到游戏」。"
+                )
+        return bool(adapter.bg_mouse_delta(dx, dy))
+    steps = plan_camera_steps(dx, dy)
+    for idx, (sdx, sdy) in enumerate(steps):
+        if sdx == 0 and sdy == 0:
+            continue
+        if session is not None:
+            adapter.check()
+        if not adapter.foreground():
+            return False
+        if not controller.post_relative_move(sdx, sdy).wait().succeeded:
+            if session is not None:
+                adapter.check()
+            if not adapter.foreground():
+                return False
+            if not send_mouse(adapter.user32, 0x0001, dx=sdx, dy=sdy):
+                return False
+        if idx + 1 < len(steps):
+            wall_time.sleep(CAMERA_STEP_INTERVAL_S)
+    return True
 

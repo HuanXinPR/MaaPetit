@@ -124,9 +124,6 @@ export default {
     helpImproveRouteTelemetry: '경로 및 좌표 최적화',
     helpImproveRouteTelemetryHint:
       '경로 웨이포인트 도달 오차, 끼임 탈출 및 채집 상호작용 통계를 전송하여 막히기 쉬운 지점을 분석하고 좌표를 미세 조정합니다.',
-    helpImproveBlessingStats: '축복의 반짝임 통계',
-    helpImproveBlessingStatsHint:
-      '최대 레벨 색상 횟수와 블링 획득량을 익명으로 전송하여 무지개 확률 확인 및 추천 전략 최적화에 활용합니다(UID나 기기 정보 미포함).',
     helpImproveSoftwareDisabledHint: '디버그 / 개발 버전에서는 익명 데이터 전송이 비활성화됩니다',
     maxLogsPerInstance: '인스턴스당 로그 최대 개수',
     maxLogsPerInstanceHint: '한도를 초과하면 가장 오래된 로그가 자동으로 삭제됩니다(권장 500~2000)',
@@ -138,6 +135,23 @@ export default {
 
   // 특수 작업
   specialTask: {
+    goto: {
+      label: '↩️ 지정 작업으로 이동',
+      optionLabel: '이동 설정',
+      optionDescription: '도달 시 지정된 작업으로 이동합니다(순서 변경 시에도 ID로 추적)',
+      targetTaskLabel: '대상 작업',
+      targetStepLabel: '대상 번호 (#1~#50)',
+      byStepOnly: '번호로 직접 지정',
+      disabledTag: '비활성',
+      maxJumpsLabel: '최대 이동 횟수(0=무한)',
+      maxJumpsHint: '0은 무한 반복, 1~999는 횟수 도달 후 다음 작업으로 진행',
+      infinite: '무한',
+      waitSecondsLabel: '이동 전 대기(초)',
+      disabledWhileRunning: '실행 중에는 이동 노드를 추가할 수 없습니다',
+      previewTarget: '대상',
+      previewJumps: '횟수',
+      previewWait: '대기',
+    },
     sleep: {
       label: '⏳ 카운트다운',
       optionLabel: '카운트다운 설정',
@@ -266,6 +280,8 @@ export default {
 
   // 작업 항목
   taskItem: {
+    stepIndexHint: '실행 대기열 #{{index}}번',
+    stepDisabledHint: '비활성(활성화 시 실행 번호가 부여됩니다)',
     options: '옵션 설정',
     noOptions: '설정 가능한 옵션이 없습니다',
     enabled: '활성화됨',
@@ -436,6 +452,8 @@ export default {
     selectWindow: '윈도우를 선택하세요',
     noDevices: '기기를 찾을 수 없습니다',
     noWindows: '윈도우를 찾을 수 없습니다',
+    noWindowsHint:
+      '게임 창을 찾을 수 없습니다. 런처가 아닌 게임 본체가 현재 가상 데스크톱에 열려 있는지 확인하고, 듀얼 모니터 환경에서는 테두리 없는 창/창 모드 및 관리자 권한 실행을 권장합니다',
     playcoverHint: 'PlayCover 앱 리슨 주소를 입력하세요',
     lastSelected: '이전 선택 · 클릭하여 검색',
     savedDeviceNotFound: '이전 기기를 찾을 수 없습니다. 연결을 확인하거나 다른 기기를 선택하세요',
@@ -753,6 +771,20 @@ export default {
   },
 
   // 예약
+  loop: {
+    button: '반복',
+    title: '반복 실행 설정',
+    enableLabel: '목록 반복 실행 사용',
+    countLabel: '반복 횟수',
+    infinite: '무한 반복',
+    fixedCount: '횟수 지정',
+    intervalLabel: '회차 간격(초)',
+    stopOnErrorLabel: '작업 실패 시 반복 중지',
+    runningReadonlyHint: '실행 중에는 수정할 수 없습니다',
+    runningBadge: '{{current}}/{{total}}회차',
+    timesShort: '{{count}}회',
+  },
+
   schedule: {
     title: '예약 실행',
     button: '예약',

@@ -1,4 +1,3 @@
-import { useAccountStateStore, periodCompleted, periodTaskLabel, crownTargetStars, crownProgress } from '@/stores/accountStateStore';
 import { useState, useCallback, useMemo, useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useSortable } from '@dnd-kit/sortable';
@@ -21,12 +20,14 @@ import {
   isControllerAllowed,
   isResourceAllowed,
   isTaskBackgroundAllowed,
+  isTaskCompatible,
 } from '@/stores/helpers';
 import { useShallow } from 'zustand/react/shallow';
 import { maaService } from '@/services/maaService';
 import { useResolvedContent } from '@/services/contentResolver';
 import { generateTaskPipelineOverride } from '@/utils';
 import { OptionEditor, SwitchGrid, switchHasNestedOptions } from './OptionEditor';
+import { GotoOptionEditor, readGotoOptionValues } from './GotoOptionEditor';
 import { ContextMenu, useContextMenu } from './ContextMenu';
 import { Tooltip } from './ui/Tooltip';
 import { ConfirmDialog } from './ConfirmDialog';
@@ -35,8 +36,20 @@ import { TriStateCheckbox, getTaskCheckboxState } from './ui/TriStateCheckbox';
 import { taskStartService } from '@/services/taskStartService';
 import type { MenuItem } from './ContextMenu';
 import type { SelectedTask, CaseItem } from '@/types/interface';
-import { isMxuSpecialTask, getMxuSpecialTask, findMxuOptionByKey } from '@/types/specialTasks';
-import { isPretaskName, getPretaskItem, buildPretaskDef } from '@/types/pretasks';
+import {
+  isMxuSpecialTask,
+  getMxuSpecialTask,
+  findMxuOptionByKey,
+  MXU_GOTO_TASK_NAME,
+} from '@/types/specialTasks';
+import {
+  isPretaskName,
+  getPretaskItem,
+  buildPretaskDef,
+  resolveCompatTaskDef,
+} from '@/types/pretasks';
+import { isTaskAvailable } from '@/utils/developerTasks';
+import { isTaskSelectedForRun } from '@/utils/taskRunFilter';
 import { getInterfaceLangKey } from '@/i18n';
 import { stripInlineRichText } from '@/utils/richText';
 import clsx from 'clsx';
@@ -89,6 +102,8 @@ function OptionPreviewTag({
 interface TaskItemProps {
   instanceId: string;
   task: SelectedTask;
+  /** 1-based 可运行队列序号（仅已启用的普通任务传入，未启用为 undefined） */
+  stepIndex?: number;
 }
 
 /** 描述内容组件：显示从文件/URL/直接文本解析的内容 */
@@ -321,18 +336,7 @@ function OptionListRenderer({
   );
 }
 
-export function TaskItem({ instanceId, task }: TaskItemProps) {
-  const account = useAccountStateStore((s) => s.data);
-  const accountError = useAccountStateStore((s) => s.error);
-  const crownTarget = crownTargetStars(task.optionValues);
-  const completedPeriod = periodCompleted(account, task.taskName, crownTarget);
-  const progress = task.taskName === 'crown' ? crownProgress(account) : null;
-  const crownStatus = completedPeriod ? '已完成'
-    : task.enabled || task.runOnce ? (progress && progress.stars >= crownTarget ? '待领奖' : '将挑战')
-    : '未勾选';
-  const periodLabel = progress
-    ? `本期 ${progress.stars}/${progress.total} 星 · ${crownStatus}`
-    : periodTaskLabel(task.taskName, completedPeriod, Boolean(task.enabled || task.runOnce));
+export function TaskItem({ instanceId, task, stepIndex }: TaskItemProps) {
   const { t } = useTranslation();
   const [isEditing, setIsEditing] = useState(false);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
@@ -363,6 +367,9 @@ export function TaskItem({ instanceId, task }: TaskItemProps) {
     animatingTaskIds,
     removeAnimatingTaskId,
     globalOptionValues,
+    devMode,
+    selectedController,
+    selectedResource,
   } = useAppStore(
     useShallow((state) => ({
       projectInterface: state.projectInterface,
@@ -389,6 +396,9 @@ export function TaskItem({ instanceId, task }: TaskItemProps) {
       animatingTaskIds: state.animatingTaskIds,
       removeAnimatingTaskId: state.removeAnimatingTaskId,
       globalOptionValues: state.globalOptionValues,
+      devMode: state.devMode,
+      selectedController: state.selectedController,
+      selectedResource: state.selectedResource,
     })),
   );
 
@@ -470,7 +480,7 @@ export function TaskItem({ instanceId, task }: TaskItemProps) {
     }
     if (isBackgroundIncompatible) {
       hints.push(
-        '当前处于「后台运行」模式，该任务需要前台键鼠/视角控制；请在设置中将「游戏离开前台时」切回「自动暂停」或「回到游戏」后使用。',
+        '当前处于「后台兼容」输入模式，该任务不支持纯窗口消息后台输入；请在设置中将「输入方式」切回「前台模式」或「自动模式」后使用。',
       );
     }
     return hints.join('；');
@@ -625,6 +635,66 @@ export function TaskItem({ instanceId, task }: TaskItemProps) {
     if (!hasOptions) return [];
     if (!projectInterface?.option && !isMxuTask) return [];
 
+    // 虚拟跳转节点专用折叠预览（按稳定 target_task_id 实时反查当前序号与任务名，
+    // 过滤规则与 TaskList / GotoOptionEditor / Toolbar 保持一致）
+    if (task.taskName === MXU_GOTO_TASK_NAME) {
+      const gotoVal = readGotoOptionValues(task);
+      const effectiveController = selectedController[instanceId] || currentControllerName;
+      const effectiveResource = selectedResource[instanceId] || currentResourceName;
+      const normalList = (instance?.selectedTasks ?? []).filter(
+        (item) =>
+          !isPretaskName(item.taskName) &&
+          isTaskAvailable(
+            projectInterface?.task.find((def) => def.name === item.taskName),
+            devMode,
+          ),
+      );
+      let seq = 0;
+      let targetText = `#${gotoVal.targetStep}`;
+      if (gotoVal.targetTaskId) {
+        for (const item of normalList) {
+          const isRunnable =
+            isTaskSelectedForRun(item) &&
+            isTaskCompatible(
+              resolveCompatTaskDef(projectInterface, item.taskName),
+              effectiveController,
+              effectiveResource,
+            ) &&
+            isTaskBackgroundAllowed(item.taskName, isBackgroundMode);
+          const itemStep = isRunnable ? ++seq : null;
+          if (item.id === gotoVal.targetTaskId) {
+            const sp = isMxuSpecialTask(item.taskName) ? getMxuSpecialTask(item.taskName) : null;
+            const def = sp?.taskDef ?? projectInterface?.task.find((d) => d.name === item.taskName);
+            const label =
+              item.customName ||
+              (sp ? t(def?.label || item.taskName) : resolveI18nText(def?.label, langKey) || item.taskName);
+            targetText = itemStep ? `#${itemStep} ${label}` : label;
+            break;
+          }
+        }
+      }
+      return [
+        {
+          key: '__goto_target',
+          label: t('specialTask.goto.previewTarget'),
+          value: targetText,
+          type: 'input' as const,
+        },
+        {
+          key: '__goto_jumps',
+          label: t('specialTask.goto.previewJumps'),
+          value: gotoVal.maxJumps === 0 ? '∞' : String(gotoVal.maxJumps),
+          type: 'input' as const,
+        },
+        {
+          key: '__goto_wait',
+          label: t('specialTask.goto.previewWait'),
+          value: `${gotoVal.waitSeconds}s`,
+          type: 'input' as const,
+        },
+      ];
+    }
+
     const previews: {
       key: string;
       label: string;
@@ -706,15 +776,21 @@ export function TaskItem({ instanceId, task }: TaskItemProps) {
 
     return previews;
   }, [
-    account?.rotation,
-    task.taskName,
+    task,
     hasOptions,
-    projectInterface?.option,
+    instanceId,
+    instance?.selectedTasks,
+    projectInterface,
     taskDef?.option,
-    task.optionValues,
     langKey,
     resolveI18nText,
     isMxuTask,
+    devMode,
+    isBackgroundMode,
+    selectedController,
+    selectedResource,
+    currentControllerName,
+    currentResourceName,
     t,
   ]);
 
@@ -912,7 +988,6 @@ export function TaskItem({ instanceId, task }: TaskItemProps) {
           'group bg-bg-secondary/50 rounded-xl border border-border/50 overflow-hidden',
           'transition-all duration-200',
           isDragging && 'shadow-lg opacity-50',
-          completedPeriod && 'opacity-60',
           isAnimating && 'animate-task-slide-in',
         )}
       >
@@ -929,7 +1004,6 @@ export function TaskItem({ instanceId, task }: TaskItemProps) {
 
           {/* 任务名称 - 紧凑显示 */}
           <span className="text-xs text-text-muted/70 truncate">{displayName}</span>
-          {periodLabel && <span className="ml-auto text-[11px] text-text-muted">{periodLabel}</span>}
         </div>
 
         {/* 右键菜单 */}
@@ -948,7 +1022,7 @@ export function TaskItem({ instanceId, task }: TaskItemProps) {
       className={clsx(
         'group bg-bg-secondary rounded-xl border border-border transition-shadow relative overflow-hidden',
         isDragging && 'shadow-lg opacity-50',
-        (completedPeriod || isIncompatible) && 'opacity-55',
+        isIncompatible && 'opacity-55',
         taskRunStatus === 'running' && 'task-item-running',
         isAnimating && 'animate-task-slide-in',
       )}
@@ -1030,22 +1104,33 @@ export function TaskItem({ instanceId, task }: TaskItemProps) {
               >
                 <span
                   className={clsx(
-                    'min-w-0 text-sm font-medium truncate',
-                    completedPeriod || isIncompatible ? 'text-text-muted' : task.enabled
+                    'min-w-0 text-sm font-medium truncate flex items-center gap-1.5',
+                    isIncompatible ? 'text-text-muted' : task.enabled
                       ? 'text-text-primary'
                       : task.runOnce
                         ? 'text-accent'
                         : 'text-text-muted',
                   )}
                 >
-                  {displayName}
+                  {!isPretask && (
+                    <span
+                      className={clsx(
+                        'inline-flex items-center justify-center shrink-0 px-1.5 py-0.5 rounded text-[11px] font-mono tabular-nums leading-none',
+                        stepIndex !== undefined
+                          ? 'bg-accent/12 text-accent font-semibold'
+                          : 'bg-bg-hover text-text-muted/60',
+                      )}
+                      title={
+                        stepIndex !== undefined
+                          ? t('taskItem.stepIndexHint', { index: stepIndex })
+                          : t('taskItem.stepDisabledHint')
+                      }
+                    >
+                      {stepIndex !== undefined ? `#${stepIndex}` : '#-'}
+                    </span>
+                  )}
+                  <span className="truncate">{displayName}</span>
                 </span>
-                {periodLabel && (
-                  <span className="shrink-0 text-[11px] text-text-muted rounded-lg bg-bg-tertiary px-1.5 py-0.5"
-                    title={accountError ? `账号状态读取失败：${accountError}` : completedPeriod ? "保留勾选，当前周期自动跳过；下个周期自动恢复。" : "执行前会再次读取账号状态。"}>
-                    {accountError ? "状态读取失败" : periodLabel}
-                  </span>
-                )}
                 {task.customName && (
                   <span className="min-w-0 truncate text-xs text-text-muted">
                     ({originalLabel})
@@ -1179,18 +1264,25 @@ export function TaskItem({ instanceId, task }: TaskItemProps) {
                   </div>
                 </Tooltip>
               )}
-              {/* 选项列表 - 仅在有选项时显示 */}
-              {hasOptions && (
-                <OptionListRenderer
-                  instanceId={instanceId}
-                  taskId={task.id}
-                  optionKeys={taskDef.option || []}
-                  optionValues={task.optionValues}
-                  disabled={!canEditOptions || isIncompatible}
-                  currentControllerName={currentControllerName}
-                  currentResourceName={currentResourceName}
-                />
-              )}
+              {/* 选项列表 - 仅在有选项时显示（__MXU_GOTO__ 使用动态目标选择器） */}
+              {hasOptions &&
+                (task.taskName === MXU_GOTO_TASK_NAME ? (
+                  <GotoOptionEditor
+                    instanceId={instanceId}
+                    task={task}
+                    disabled={!canEditOptions || isIncompatible}
+                  />
+                ) : (
+                  <OptionListRenderer
+                    instanceId={instanceId}
+                    taskId={task.id}
+                    optionKeys={taskDef.option || []}
+                    optionValues={task.optionValues}
+                    disabled={!canEditOptions || isIncompatible}
+                    currentControllerName={currentControllerName}
+                    currentResourceName={currentResourceName}
+                  />
+                ))}
             </div>
           </div>
         </div>

@@ -24,8 +24,18 @@ from collections import Counter
 
 from maa.custom_action import CustomAction
 
+from bazaar_fishing_vision import (
+    detect_bazaar_canal_fish,
+    is_bazaar_canal_water,
+    segment_bazaar_canal,
+)
 from client_config import parse_custom_param
-from coastal_vision import CoastalVision, aim_and_cast_reticle
+from coastal_vision import (
+    CoastalVision,
+    aim_and_cast_reticle,
+    detect_fish_shadows,
+    normalize_fish_target_quality,
+)
 from daily.exploration import DialogueDetector
 from daily.runtime import Runtime
 from fishing_vision import (
@@ -38,6 +48,7 @@ from fishing_vision import (
     MAX_EAT_ATTEMPTS,
     NO_STAMINA_KEYWORDS,
     REJECT_CAST_KEYWORDS,
+    ensure_fishing_rod_equipped,
     extract_catch_name,
     format_harvest_summary,
     run_reel_loop,
@@ -109,7 +120,7 @@ class FishingAction(CustomAction):
         return (True, ate_ok, next_recoveries)
 
     def run(self, context, argv):
-        runtime = Runtime(context)
+        runtime = Runtime(context, allow_background=True)
         vision = FishingVision()
         coastal_vision = CoastalVision()
         detector = DialogueDetector()
@@ -124,13 +135,17 @@ class FishingAction(CustomAction):
         auto_eat = bool(params.get("auto_eat", True))
         auto_aim = bool(params.get("auto_aim", True))
         record_harvest = bool(params.get("record_harvest", True))
+        raw_quality = normalize_fish_target_quality(params.get("target_quality", "all"))
+        # Stationary fishing supports gold prioritization without stalling at freshwater ponds.
+        target_quality = "gold_priority" if raw_quality in ("gold_priority", "gold_only") else "all"
 
         if not vision.bite_ready:
             runtime.log("缺少咬钩图标模板 resource/image/fishing/bite_icon.png，无法启动自动钓鱼。")
             return False
 
         aim_enabled = auto_aim and coastal_vision.reticle_ready
-        aim_note = " + 抛竿落点自动瞄准鱼影" if aim_enabled else ""
+        aim_suffix = "（优先金边）" if (aim_enabled and target_quality == "gold_priority") else ""
+        aim_note = f" + 抛竿落点自动瞄准鱼影{aim_suffix}" if aim_enabled else ""
         eat_note = " + 零饥饿自动吃食物" if (auto_eat and food_vision.ready) else ""
         runtime.log(
             f"开始定点自动钓鱼（计划 {max_casts} 竿，抛竿蓄力 {cast_hold:.2f}s{aim_note}，咬钩图标 + 红线防断线{eat_note}）……"
@@ -162,6 +177,12 @@ class FishingAction(CustomAction):
                 # Dismiss any lingering catch/dialogue bubble before casting.
                 if detector.detect(pre_frame) is not None:
                     runtime.press_key("skip", post_delay=0.5)
+                    pre_frame = runtime.capture()
+
+                # On first idle cast, auto-switch to fishing rod if another tool is equipped.
+                if casts == 0 and vision.tool_tab_ready and vision.is_tool_visible(pre_frame):
+                    if not ensure_fishing_rod_equipped(runtime, adapter, vision, frame=pre_frame):
+                        return False
                     pre_frame = runtime.capture()
 
                 # Pre-cast zero-hunger check via FoodVision: auto-eat if configured, else stop safely.
@@ -214,6 +235,12 @@ class FishingAction(CustomAction):
                     casts += 1
                 else:
                     if aim_enabled:
+                        def _detect_stationary_fish(frame):
+                            bazaar_water = segment_bazaar_canal(frame)
+                            if is_bazaar_canal_water(frame, water_mask=bazaar_water):
+                                return detect_bazaar_canal_fish(frame, water_mask=bazaar_water)
+                            return detect_fish_shadows(frame)
+
                         aim_res = aim_and_cast_reticle(
                             runtime,
                             adapter,
@@ -221,6 +248,8 @@ class FishingAction(CustomAction):
                             vision,
                             mode="stationary",
                             fallback_hold_s=cast_hold,
+                            target_quality=target_quality,
+                            fish_detector=_detect_stationary_fish,
                         )
                         if aim_res.status == "stopped" or runtime.stopped:
                             return False
@@ -241,11 +270,11 @@ class FishingAction(CustomAction):
                             continue
                     else:
                         adapter.check()
-                        _set_left_hold(adapter, True)
+                        _set_left_hold(adapter, True, allow_background=runtime.allow_background)
                         try:
                             adapter.wait(cast_hold, restore=False)
                         finally:
-                            _set_left_hold(adapter, False)
+                            _set_left_hold(adapter, False, allow_background=runtime.allow_background)
 
                     # Wait briefly for cast animation to hide the Tab tool badge.
                     cast_confirm_deadline = task_time.monotonic() + 2.2
@@ -389,7 +418,7 @@ class FishingAction(CustomAction):
                         now_fn=task_time.monotonic,
                         detect_dialogue=detector.detect,
                         reel_timeout=reel_timeout,
-                        allow_background=not adapter.capture_requires_foreground,
+                        allow_background=runtime.allow_background and not adapter.capture_requires_foreground,
                     )
                     reel_outcome = reel_result.outcome
                     red_pauses = reel_result.red_events
@@ -421,7 +450,8 @@ class FishingAction(CustomAction):
                             break
                         if detector.detect(after) is None:
                             runtime.sleep(0.35)
-                            break
+                            if detector.detect(runtime.capture()) is None:
+                                break
                     if record_harvest and caught_name is None:
                         self._record_catch_ocr(runtime, harvest_counts)
                 elif reel_outcome == "caught":

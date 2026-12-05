@@ -16,7 +16,7 @@
     "FocusLostBehavior": {
       "type": "select",
       "label": "游戏离开前台时",
-      "description": "任务运行中切出游戏时的处理方式。自动暂停（默认）：等你切回游戏后继续。回到游戏：每隔几秒把游戏切回前台继续运行。后台运行：仅支持纯界面领奖类任务，点击时暂时借用鼠标并自动归还，自动寻路/钓鱼等前台任务会自动置灰跳过。",
+      "description": "前台输入不可用且游戏离开前台时的处理方式（与上方「输入方式」相互独立；当输入方式为「后台兼容」时绝不自动切回前台）。旧版选择「后台运行」会自动迁移为「输入方式=自动 + 失焦=自动暂停」。",
       "default_case": "Pause",
       "cases": [
         {
@@ -37,17 +37,6 @@
             "MaaPetit_FocusLost": {
               "custom_action_param": {
                 "mode": "return"
-              }
-            }
-          }
-        },
-        {
-          "name": "Background",
-          "label": "后台运行（点击时暂时借用鼠标）",
-          "pipeline_override": {
-            "MaaPetit_FocusLost": {
-              "custom_action_param": {
-                "mode": "background"
               }
             }
           }

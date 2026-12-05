@@ -11,8 +11,10 @@ from __future__ import annotations
 import ctypes
 from ctypes import wintypes
 import json
+import os
 from pathlib import Path
 import re
+import time as wall_time
 
 import cv2
 import numpy as np
@@ -61,7 +63,14 @@ BAZAAR_CAP_ROI = (750, 15, 340, 65)
 BAZAAR_CARDS_ROI = (160, 320, 960, 330)
 BAZAAR_TAB_DAILY = (145, 215)
 
-FOOTPRINTS_HEADER_ROI = (30, 15, 220, 75)
+FOOTPRINTS_HEADER_ROI = (30, 15, 260, 75)
+FOOTPRINTS_HEADER_KEYWORDS = ("足迹手册", "络米足迹", "常驻")
+FOOTPRINTS_TOP_TABS_ROI = (25, 10, 425, 68)
+FOOTPRINTS_DAILY_TAB_BADGE_ROI = (260, 0, 220, 68)
+FOOTPRINTS_DAILY_HINT_ROI = (20, 175, 920, 115)
+FOOTPRINTS_DAILY_ANIM_ROI = (40, 180, 1180, 460)
+FOOTPRINTS_DAILY_REWARD_ROI = (860, 400, 400, 240)
+FOOTPRINTS_HUD_ENTRY_ROI = (900, 0, 380, 100)
 FOOTPRINTS_SIDEBAR_ROI = (40, 68, 105, 632)
 FOOTPRINTS_CARDS_ROI = (140, 100, 1030, 610)
 FOOTPRINTS_JUMP_UP_ROI = (1135, 145, 115, 105)
@@ -110,7 +119,10 @@ REDEEM_MODAL_CLOSE_PT = (859, 212)
 HUD_PHONE_BTN_PT = (52, 40)
 PHONE_APP_KEYWORDS = ("奇物商城", "星海唤舟", "络米足迹", "万象收藏", "星订单", "小栖地")
 MAIN_HUD_KEYWORDS = ("星湾", "络米足迹", "背包", "街市导览")
-REWARD_POPUP_KEYWORDS = ("点击屏幕继续", "点击空白处继续", "点击任意位置继续", "点击继续", "获得物品", "恭喜获得")
+REWARD_POPUP_PROMPT_KEYWORDS = ("点击屏幕继续", "点击空白处继续", "点击任意位置继续", "点击继续")
+REWARD_POPUP_TITLE_KEYWORDS = ("获得物品", "恭喜获得")
+REWARD_POPUP_PROMPT_ROI = (420, 560, 440, 150)
+REWARD_POPUP_TITLE_ROI = (480, 110, 320, 95)
 SAFE_CLAIM_KEYWORDS = ("一键领取", "全部领取", "领取全部", "领取奖励", "领奖", "签到", "领取")
 FORBIDDEN_BUTTON_KEYWORDS = ("购买", "充值", "前往", "去完成", "解锁", "兑换", "抽取", "祈愿")
 
@@ -160,6 +172,15 @@ def _is_phone_open(runtime: Runtime, frame: np.ndarray) -> bool:
     return runtime.find_text(PHONE_APP_KEYWORDS, roi=PHONE_APPS_ROI, frame=frame, exact=True) is not None
 
 
+def _has_reward_popup(runtime: Runtime, frame: np.ndarray, *, include_title: bool = True) -> bool:
+    """Detect modal reward overlays strictly in their centered prompt/title zones (avoiding card descriptions)."""
+    if runtime.find_text(REWARD_POPUP_PROMPT_KEYWORDS, roi=REWARD_POPUP_PROMPT_ROI, frame=frame) is not None:
+        return True
+    if include_title and runtime.find_text(REWARD_POPUP_TITLE_KEYWORDS, roi=REWARD_POPUP_TITLE_ROI, frame=frame) is not None:
+        return True
+    return False
+
+
 def _dismiss_reward_popup(runtime: Runtime, screen_anchor: tuple[str, ...], anchor_roi: tuple[int, int, int, int]) -> bool:
     """Safely dismiss reward overlays until the underlying UI screen anchor is visible again."""
     dismissed = False
@@ -167,13 +188,13 @@ def _dismiss_reward_popup(runtime: Runtime, screen_anchor: tuple[str, ...], anch
         if runtime.stopped:
             return dismissed
         frame = runtime.capture()
-        if runtime.find_text(REWARD_POPUP_KEYWORDS, frame=frame) is not None:
+        if _has_reward_popup(runtime, frame, include_title=False):
             runtime.click(640, 675, post_delay=0.55)
             dismissed = True
             continue
         if runtime.find_text(screen_anchor, roi=anchor_roi, frame=frame) is not None:
             return dismissed
-        # Underlying header vanished -> likely a reward popup without standard text; tap neutral bottom edge.
+        # Underlying header vanished -> likely a reward popup without standard bottom prompt; tap neutral bottom edge.
         runtime.click(640, 675, post_delay=0.55)
         dismissed = True
     return dismissed
@@ -559,7 +580,82 @@ def _frame_changed(prev: np.ndarray | None, curr: np.ndarray, roi: tuple[int, in
 
 @agent_action("maapetit.claim_footprints")
 class ClaimFootprintsAction(CustomAction):
-    """Open 足迹手册 (hotkey L) and claim all completed milestone rewards."""
+    """Open 足迹手册 (hotkey L) and claim permanent milestones + daily planet-orbit rewards."""
+
+    @staticmethod
+    def _wait_daily_orbit_badge(
+        runtime: Runtime,
+        badge_tpl: np.ndarray | None,
+        *,
+        max_wait: float = 4.5,
+    ) -> tuple[np.ndarray, list[tuple[int, int]]]:
+        """Wait for unread-distance (+N) and orbit fill animations on 「每日」 to settle and yield the reward badge."""
+        deadline = task_time.monotonic() + max_wait
+        prev_frame: np.ndarray | None = None
+        quiet_polls = 0
+        frame = runtime.capture()
+        while not runtime.stopped:
+            badges = _find_gift_badges(frame, badge_tpl, FOOTPRINTS_DAILY_REWARD_ROI)
+            if badges:
+                return (frame, badges)
+            tab_has_badge = bool(_find_gift_badges(frame, badge_tpl, FOOTPRINTS_DAILY_TAB_BADGE_ROI))
+            animating = prev_frame is None or _frame_changed(prev_frame, frame, FOOTPRINTS_DAILY_ANIM_ROI)
+            if tab_has_badge or animating:
+                quiet_polls = 0
+            else:
+                quiet_polls += 1
+                if quiet_polls >= 2:
+                    return (frame, [])
+            if task_time.monotonic() >= deadline:
+                if tab_has_badge:
+                    runtime.log("「每日」页签显示待领角标，但未在等待时间内检测到右侧奖励气泡角标。", detail=True)
+                return (frame, [])
+            prev_frame = frame
+            task_time.sleep(0.35)
+            frame = runtime.capture()
+        return (frame, [])
+
+    @classmethod
+    def _claim_daily_orbit_rewards(cls, runtime: Runtime, badge_tpl: np.ndarray | None) -> int:
+        """Switch to the 「每日」 tab (when unlocked) and claim all ready orbit reward bubbles."""
+        frame = runtime.capture()
+        daily_tab = runtime.find_text("每日", roi=FOOTPRINTS_TOP_TABS_ROI, frame=frame, exact=True)
+        if daily_tab is None:
+            return 0
+
+        on_daily = (
+            runtime.find_text(("每日足迹行为", "今日已走过星球"), roi=FOOTPRINTS_DAILY_HINT_ROI, frame=frame)
+            is not None
+        )
+        if not on_daily:
+            runtime.click_box(daily_tab.box, post_delay=0.75)
+
+        claimed_daily = 0
+        stall_count = 0
+        for round_idx in range(15):
+            if runtime.stopped:
+                break
+            wait_sec = 4.8 if round_idx == 0 else 2.4
+            frame, badges = cls._wait_daily_orbit_badge(runtime, badge_tpl, max_wait=wait_sec)
+            if not badges:
+                break
+            bx, by = badges[0]
+            # Reward bubble sits centered to the lower-left of its top-right gift badge
+            # (calibrated on 1280x720: badge=(1145, 484), bubble center~(1101, 520)).
+            click_x = max(860, bx - 44)
+            click_y = min(680, by + 36)
+            runtime.click(click_x, click_y, post_delay=0.8)
+            dismissed = _dismiss_reward_popup(runtime, FOOTPRINTS_HEADER_KEYWORDS, FOOTPRINTS_HEADER_ROI)
+            after_frame = runtime.capture()
+            after_badges = _find_gift_badges(after_frame, badge_tpl, FOOTPRINTS_DAILY_REWARD_ROI)
+            if dismissed or not after_badges or _frame_changed(frame, after_frame, FOOTPRINTS_DAILY_REWARD_ROI):
+                claimed_daily += 1
+                stall_count = 0
+            else:
+                stall_count += 1
+                if stall_count >= 2:
+                    break
+        return claimed_daily
 
     def run(self, context, argv):
         runtime = Runtime(context, allow_background=True)
@@ -567,19 +663,39 @@ class ClaimFootprintsAction(CustomAction):
         runtime.log("开始执行【领取足迹手册】……")
 
         frame = runtime.capture()
-        in_fp = runtime.find_text("足迹手册", roi=FOOTPRINTS_HEADER_ROI, frame=frame) is not None
+        in_fp = runtime.find_text(FOOTPRINTS_HEADER_KEYWORDS, roi=FOOTPRINTS_HEADER_ROI, frame=frame) is not None
         if not in_fp:
             opened_via_shortcut = False
-            if not runtime._use_background_input() and _is_main_hud(runtime, frame):
-                runtime.press_key(ord("L"), post_delay=0.9)
-                opened_via_shortcut = runtime.wait_for_text("足迹手册", roi=FOOTPRINTS_HEADER_ROI, timeout=2.0) is not None
+            if _is_main_hud(runtime, frame):
+                if not runtime._use_background_input():
+                    runtime.press_key(ord("L"), post_delay=0.9)
+                    opened_via_shortcut = (
+                        runtime.wait_for_text(FOOTPRINTS_HEADER_KEYWORDS, roi=FOOTPRINTS_HEADER_ROI, timeout=2.0)
+                        is not None
+                    )
+                if not opened_via_shortcut:
+                    if runtime.click_text("络米足迹", roi=FOOTPRINTS_HUD_ENTRY_ROI, post_delay=1.0) is not None:
+                        opened_via_shortcut = (
+                            runtime.wait_for_text(FOOTPRINTS_HEADER_KEYWORDS, roi=FOOTPRINTS_HEADER_ROI, timeout=2.5)
+                            is not None
+                        )
             if not opened_via_shortcut:
                 if _ensure_phone_open(runtime):
                     runtime.click_text("络米足迹", roi=PHONE_APPS_ROI, post_delay=1.0)
-            if runtime.wait_for_text("足迹手册", roi=FOOTPRINTS_HEADER_ROI, timeout=4.0) is None:
+            if runtime.wait_for_text(FOOTPRINTS_HEADER_KEYWORDS, roi=FOOTPRINTS_HEADER_ROI, timeout=4.0) is None:
                 runtime.log("未能打开「足迹手册」，已安全返回。")
                 _finish_phone_subpage(runtime)
                 return False
+
+        # If we landed on the 「每日」 tab already, switch back to 「常驻」 first so permanent milestones are checked.
+        frame = runtime.capture()
+        if (
+            runtime.find_text(("每日足迹行为", "今日已走过星球"), roi=FOOTPRINTS_DAILY_HINT_ROI, frame=frame)
+            is not None
+        ):
+            perm_tab = runtime.find_text("常驻", roi=FOOTPRINTS_TOP_TABS_ROI, frame=frame, exact=True)
+            if perm_tab is not None:
+                runtime.click_box(perm_tab.box, post_delay=0.7)
 
         claimed = 0
         consecutive_jumps = 0
@@ -598,7 +714,7 @@ class ClaimFootprintsAction(CustomAction):
             hit = runtime.find_text("领取", roi=FOOTPRINTS_CARDS_ROI, frame=frame, exact=True)
             if hit is not None:
                 runtime.click_box(hit.box, post_delay=0.75)
-                _dismiss_reward_popup(runtime, ("足迹手册",), FOOTPRINTS_HEADER_ROI)
+                _dismiss_reward_popup(runtime, FOOTPRINTS_HEADER_KEYWORDS, FOOTPRINTS_HEADER_ROI)
                 claimed += 1
                 consecutive_jumps = 0
                 scroll_steps = 0
@@ -666,13 +782,77 @@ class ClaimFootprintsAction(CustomAction):
             target_y = min(690, by + 20)
             runtime.click(target_x, target_y, post_delay=0.75)
 
+        claimed_daily = 0
+        if not runtime.stopped:
+            claimed_daily = self._claim_daily_orbit_rewards(runtime, badge_tpl)
+
         _finish_phone_subpage(runtime)
-        runtime.log(f"【领取足迹手册】完成：共领取 {claimed} 项足迹奖励。")
+        if claimed_daily > 0:
+            runtime.log(
+                f"【领取足迹手册】完成：共领取 {claimed + claimed_daily} 项奖励（常驻 {claimed} 项，每日绕圈 {claimed_daily} 次）。"
+            )
+        else:
+            runtime.log(f"【领取足迹手册】完成：共领取 {claimed} 项足迹奖励。")
         return True
+
+
+def _get_clipboard_text() -> str | None:
+    """Read current UTF-16LE text from the Windows clipboard if available."""
+    if os.name != "nt":
+        return None
+    CF_UNICODETEXT = 13
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    user32.IsClipboardFormatAvailable.argtypes = [wintypes.UINT]
+    user32.IsClipboardFormatAvailable.restype = wintypes.BOOL
+    user32.OpenClipboard.argtypes = [wintypes.HWND]
+    user32.OpenClipboard.restype = wintypes.BOOL
+    user32.GetClipboardData.argtypes = [wintypes.UINT]
+    user32.GetClipboardData.restype = wintypes.HANDLE
+    user32.CloseClipboard.argtypes = []
+    user32.CloseClipboard.restype = wintypes.BOOL
+
+    kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalSize.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalSize.restype = ctypes.c_size_t
+    kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalUnlock.restype = wintypes.BOOL
+
+    if not user32.IsClipboardFormatAvailable(CF_UNICODETEXT):
+        return None
+    for _ in range(5):
+        if user32.OpenClipboard(None):
+            break
+        wall_time.sleep(0.05)
+    else:
+        return None
+
+    try:
+        hmem = user32.GetClipboardData(CF_UNICODETEXT)
+        if not hmem:
+            return None
+        byte_len = int(kernel32.GlobalSize(hmem))
+        if byte_len <= 0:
+            return None
+        ptr = kernel32.GlobalLock(hmem)
+        if not ptr:
+            return None
+        try:
+            raw = ctypes.wstring_at(ptr, byte_len // 2)
+            nul = raw.find("\0")
+            return raw[:nul] if nul >= 0 else raw
+        finally:
+            kernel32.GlobalUnlock(hmem)
+    finally:
+        user32.CloseClipboard()
 
 
 def _set_clipboard_text(text: str) -> bool:
     """Write UTF-16LE text to the Windows clipboard for IME-safe one-click pasting."""
+    if os.name != "nt":
+        return False
     CF_UNICODETEXT = 13
     GMEM_MOVEABLE = 0x0002
     user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -700,7 +880,7 @@ def _set_clipboard_text(text: str) -> bool:
     for _ in range(5):
         if user32.OpenClipboard(None):
             break
-        task_time.sleep(0.05)
+        wall_time.sleep(0.05)
     else:
         return False
 
@@ -782,7 +962,62 @@ def _mark_redeem_code_done(code: str) -> None:
     save_account_state(state)
 
 
-REDEEM_TERMINAL_KEYWORDS = ("成功", "已被使用", "已使用", "已兑换", "已领取", "重复", "过期", "失效", "无效", "不存在", "上限", "错误")
+REDEEM_NON_TERMINAL_HINTS = (
+    "频繁",
+    "冷却",
+    "网络",
+    "服务器",
+    "连接",
+    "超时",
+    "繁忙",
+    "重试",
+    "稍后再试",
+    "稍候再试",
+    "系统错误",
+    "系统繁忙",
+    "系统异常",
+    "系统维护",
+    "未开启",
+    "尚未",
+    "暂未",
+    "未成功",
+    "不成功",
+)
+REDEEM_DEFINITE_TERMINAL_KEYWORDS = (
+    "兑换成功",
+    "已被使用",
+    "已使用",
+    "已兑换",
+    "已领取",
+    "已被领完",
+    "已领完",
+    "已用完",
+    "重复兑换",
+    "过期",
+    "失效",
+    "不存在",
+    "上限",
+    "兑换码错误",
+    "格式错误",
+    "输入错误",
+    "有误",
+    "不匹配",
+)
+REDEEM_FALLBACK_TERMINAL_KEYWORDS = ("成功", "重复", "无效")
+
+
+def _is_terminal_redeem_message(msg_text: str) -> bool:
+    text = str(msg_text or "").strip()
+    if not text:
+        return False
+    # Explicit transient / maintenance / pre-open notices must never blacklist a code.
+    if any(kw in text for kw in ("未开启", "尚未开启", "暂未开启")):
+        return False
+    if any(kw in text for kw in REDEEM_DEFINITE_TERMINAL_KEYWORDS):
+        return True
+    if any(kw in text for kw in REDEEM_NON_TERMINAL_HINTS):
+        return False
+    return any(kw in text for kw in REDEEM_FALLBACK_TERMINAL_KEYWORDS)
 
 
 def _has_redeem_inline_error(frame: np.ndarray) -> bool:
@@ -820,21 +1055,25 @@ class RedeemCodesAction(CustomAction):
         done_codes = _load_done_redeem_codes()
 
         codes: list[str] = []
-        skipped_builtin = 0
+        skipped_codes: set[str] = set()
         if use_builtin:
             for c in _load_builtin_redeem_codes():
                 if c in done_codes:
-                    skipped_builtin += 1
+                    skipped_codes.add(c)
                     continue
                 if c not in codes:
                     codes.append(c)
         for c in custom_codes:
+            if c in done_codes:
+                skipped_codes.add(c)
+                continue
             if c not in codes:
                 codes.append(c)
 
+        skipped_total = len(skipped_codes)
         if not codes:
-            if skipped_builtin > 0:
-                runtime.log(f"【兑换码兑换】内置 {skipped_builtin} 个兑换码均已记录兑换过，无需重复兑换。")
+            if skipped_total > 0:
+                runtime.log(f"【兑换码兑换】共 {skipped_total} 个兑换码均已记录兑换过，无需重复兑换。")
             else:
                 runtime.log("未填写兑换码且未启用内置兑换码，已跳过。")
             return True
@@ -842,7 +1081,7 @@ class RedeemCodesAction(CustomAction):
         gear_tpl = _load_bgr("ui/phone_settings.png")
         acct_tpl = _load_bgr("ui/settings_account.png")
 
-        skip_note = f"（已跳过 {skipped_builtin} 个已兑换内置码）" if skipped_builtin else ""
+        skip_note = f"（已跳过 {skipped_total} 个已记录兑换码）" if skipped_total else ""
         runtime.log(f"开始执行【兑换码兑换】（待提交 {len(codes)} 个{skip_note}）……")
 
         # 1. Navigate to 设置 -> 账号 (skip if redeem modal or account page is already open).
@@ -876,72 +1115,97 @@ class RedeemCodesAction(CustomAction):
         # 2. Redeem each code sequentially using the built-in paste button (IME-safe!).
         succeeded = 0
         modal_open = in_modal
-        for idx, code in enumerate(codes, 1):
-            if runtime.stopped:
-                return False
+        borrowed_clip_prior: str | None = None
+        borrowed_clip_code: str | None = None
 
-            if not modal_open:
-                frame = runtime.capture()
-                if runtime.find_text(("请输入兑换码", "输入兑换码"), roi=REDEEM_MODAL_TITLE_ROI, frame=frame) is not None:
-                    modal_open = True
+        def _restore_borrowed_clipboard() -> None:
+            nonlocal borrowed_clip_prior, borrowed_clip_code
+            if borrowed_clip_prior is None or borrowed_clip_code is None:
+                borrowed_clip_prior = None
+                borrowed_clip_code = None
+                return
+            try:
+                if borrowed_clip_prior != borrowed_clip_code and _get_clipboard_text() == borrowed_clip_code:
+                    _set_clipboard_text(borrowed_clip_prior)
+            except Exception:
+                pass
+            finally:
+                borrowed_clip_prior = None
+                borrowed_clip_code = None
+
+        try:
+            for idx, code in enumerate(codes, 1):
+                if runtime.stopped:
+                    return False
+
+                if not modal_open:
+                    frame = runtime.capture()
+                    if runtime.find_text(("请输入兑换码", "输入兑换码"), roi=REDEEM_MODAL_TITLE_ROI, frame=frame) is not None:
+                        modal_open = True
+                    else:
+                        if runtime.click_text("前往兑换", roi=REDEEM_GO_ROI, post_delay=0.65) is None:
+                            runtime.click(REDEEM_GO_FALLBACK[0], REDEEM_GO_FALLBACK[1], post_delay=0.65)
+                        if runtime.wait_for_text(("请输入兑换码", "输入兑换码"), roi=REDEEM_MODAL_TITLE_ROI, timeout=3.5) is None:
+                            runtime.log(f"第 {idx} 个兑换码（{code}）未弹出输入框，跳过。")
+                            continue
+                        modal_open = True
                 else:
-                    if runtime.click_text("前往兑换", roi=REDEEM_GO_ROI, post_delay=0.65) is None:
-                        runtime.click(REDEEM_GO_FALLBACK[0], REDEEM_GO_FALLBACK[1], post_delay=0.65)
-                    if runtime.wait_for_text(("请输入兑换码", "输入兑换码"), roi=REDEEM_MODAL_TITLE_ROI, timeout=3.5) is None:
-                        runtime.log(f"第 {idx} 个兑换码（{code}）未弹出输入框，跳过。")
-                        continue
-                    modal_open = True
-            else:
-                # Modal stayed open after an inline error: click input-box × clear button first.
-                runtime.click(REDEEM_CLEAR_PT[0], REDEEM_CLEAR_PT[1], post_delay=0.25)
+                    # Modal stayed open after an inline error: click input-box × clear button first.
+                    runtime.click(REDEEM_CLEAR_PT[0], REDEEM_CLEAR_PT[1], post_delay=0.25)
 
-            pasted = _set_clipboard_text(code)
-            if pasted:
-                runtime.click(REDEEM_PASTE_PT[0], REDEEM_PASTE_PT[1], post_delay=0.4)
-            else:
-                runtime.click(REDEEM_INPUT_PT[0], REDEEM_INPUT_PT[1], post_delay=0.25)
-                runtime.controller.post_input_text(code).wait()
-                runtime.sleep(0.35)
+                prior_clip = _get_clipboard_text()
+                pasted = _set_clipboard_text(code)
+                if pasted:
+                    borrowed_clip_prior = prior_clip
+                    borrowed_clip_code = code
+                    runtime.click(REDEEM_PASTE_PT[0], REDEEM_PASTE_PT[1], post_delay=0.4)
+                    _restore_borrowed_clipboard()
+                else:
+                    runtime.click(REDEEM_INPUT_PT[0], REDEEM_INPUT_PT[1], post_delay=0.25)
+                    runtime.controller.post_input_text(code).wait()
+                    runtime.sleep(0.35)
 
-            # Wait out the 5-second server cooldown `兑换(Ns)` if active before submitting.
-            _wait_redeem_submit_ready(runtime, timeout=7.5)
+                # Wait out the 5-second server cooldown `兑换(Ns)` if active before submitting.
+                _wait_redeem_submit_ready(runtime, timeout=7.5)
 
-            # Click 兑换
-            if runtime.click_text("兑换", roi=REDEEM_SUBMIT_ROI, post_delay=0.6, exact=True) is None:
-                runtime.click(REDEEM_SUBMIT_FALLBACK[0], REDEEM_SUBMIT_FALLBACK[1], post_delay=0.6)
+                # Click 兑换
+                if runtime.click_text("兑换", roi=REDEEM_SUBMIT_ROI, post_delay=0.6, exact=True) is None:
+                    runtime.click(REDEEM_SUBMIT_FALLBACK[0], REDEEM_SUBMIT_FALLBACK[1], post_delay=0.6)
 
-            # Poll for either the 兑换提示 confirmation dialog (success) OR the inline red toast (already used / invalid).
-            outcome_deadline = task_time.monotonic() + 4.5
-            resolved = False
-            while not runtime.stopped and task_time.monotonic() < outcome_deadline:
-                res_frame = runtime.capture()
-                if runtime.find_text(("兑换提示", "确认"), roi=(420, 180, 440, 340), frame=res_frame) is not None:
-                    body_hits = runtime.ocr(roi=REDEEM_RESULT_TEXT_ROI, frame=res_frame)
-                    msg_text = " ".join(h.text.strip() for h in body_hits if h.text.strip())
-                    if "成功" in msg_text:
-                        succeeded += 1
-                    if any(kw in msg_text for kw in REDEEM_TERMINAL_KEYWORDS):
-                        _mark_redeem_code_done(code)
-                    runtime.log(f"兑换码 {code}：{msg_text or '已提交'}", detail=True)
-                    if runtime.click_text("确认", roi=REDEEM_CONFIRM_ROI, post_delay=0.65, exact=True) is None:
-                        runtime.click(REDEEM_CONFIRM_FALLBACK[0], REDEEM_CONFIRM_FALLBACK[1], post_delay=0.65)
-                    modal_open = False
-                    resolved = True
-                    break
+                # Poll for either the 兑换提示 confirmation dialog (success) OR the inline red toast (already used / invalid).
+                outcome_deadline = task_time.monotonic() + 4.5
+                resolved = False
+                while not runtime.stopped and task_time.monotonic() < outcome_deadline:
+                    res_frame = runtime.capture()
+                    if runtime.find_text(("兑换提示", "确认"), roi=(420, 180, 440, 340), frame=res_frame) is not None:
+                        body_hits = runtime.ocr(roi=REDEEM_RESULT_TEXT_ROI, frame=res_frame)
+                        msg_text = " ".join(h.text.strip() for h in body_hits if h.text.strip())
+                        if "成功" in msg_text:
+                            succeeded += 1
+                        if _is_terminal_redeem_message(msg_text):
+                            _mark_redeem_code_done(code)
+                        runtime.log(f"兑换码 {code}：{msg_text or '已提交'}", detail=True)
+                        if runtime.click_text("确认", roi=REDEEM_CONFIRM_ROI, post_delay=0.65, exact=True) is None:
+                            runtime.click(REDEEM_CONFIRM_FALLBACK[0], REDEEM_CONFIRM_FALLBACK[1], post_delay=0.65)
+                        modal_open = False
+                        resolved = True
+                        break
 
-                if _has_redeem_inline_error(res_frame):
-                    err_hits = runtime.ocr(roi=REDEEM_INLINE_ERR_ROI, frame=res_frame)
-                    msg_text = " ".join(h.text.strip() for h in err_hits if h.text.strip())
-                    if any(kw in msg_text for kw in REDEEM_TERMINAL_KEYWORDS):
-                        _mark_redeem_code_done(code)
-                    runtime.log(f"兑换码 {code}：{msg_text or '内联提示失败'}", detail=True)
-                    resolved = True
-                    break
+                    if _has_redeem_inline_error(res_frame):
+                        err_hits = runtime.ocr(roi=REDEEM_INLINE_ERR_ROI, frame=res_frame)
+                        msg_text = " ".join(h.text.strip() for h in err_hits if h.text.strip())
+                        if _is_terminal_redeem_message(msg_text):
+                            _mark_redeem_code_done(code)
+                        runtime.log(f"兑换码 {code}：{msg_text or '内联提示失败'}", detail=True)
+                        resolved = True
+                        break
 
-                runtime.sleep(0.35)
+                    runtime.sleep(0.35)
 
-            if not resolved:
-                runtime.log(f"兑换码 {code} 未检测到结果提示，继续下一个。", detail=True)
+                if not resolved:
+                    runtime.log(f"兑换码 {code} 未检测到结果提示，继续下一个。", detail=True)
+        finally:
+            _restore_borrowed_clipboard()
 
         # Close redeem modal if it remained open after the last inline error.
         if modal_open:
@@ -1019,7 +1283,7 @@ def _dismiss_encyclopedia_reward(runtime: Runtime) -> bool:
         if runtime.stopped:
             return dismissed
         frame = runtime.capture()
-        if runtime.find_text(REWARD_POPUP_KEYWORDS, frame=frame) is not None:
+        if _has_reward_popup(runtime, frame):
             runtime.click(640, 675, post_delay=0.65)
             dismissed = True
             continue
@@ -1077,7 +1341,7 @@ class ClaimEncyclopediaAction(CustomAction):
             frame = runtime.capture()
             if runtime.find_text("万象收藏", roi=ENCYCLOPEDIA_HEADER_ROI, frame=frame) is not None:
                 break
-            if runtime.find_text(REWARD_POPUP_KEYWORDS, frame=frame) is not None:
+            if _has_reward_popup(runtime, frame):
                 _dismiss_encyclopedia_reward(runtime)
                 continue
 

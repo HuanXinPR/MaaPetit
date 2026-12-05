@@ -471,35 +471,6 @@ fn collect_debug_subdir_files(
     Ok(files)
 }
 
-/// Include recent collection evidence stored outside debug/, including card icons.
-fn collect_recent_collection_files(data_dir: &Path) -> Result<Vec<ExportEntry>, String> {
-    let mut files = Vec::new();
-    for kind in ["blessing-lock", "blessing-pursuit", "wardrobe"] {
-        let directory = data_dir.join("logs").join(kind);
-        if !directory.is_dir() {
-            continue;
-        }
-        let mut runs: Vec<_> = std::fs::read_dir(&directory)
-            .map_err(|e| format!("读取收集日志目录失败 [{}]: {}", directory.display(), e))?
-            .flatten()
-            .filter(|entry| entry.path().is_dir())
-            .collect();
-        // Run names start with YYYYMMDD_HHMMSS; retain the latest two attempts.
-        runs.sort_by_key(|entry| std::cmp::Reverse(entry.file_name()));
-        for run in runs.into_iter().take(2) {
-            let prefix = format!("logs/{}/{}", kind, run.file_name().to_string_lossy());
-            files.extend(
-                collect_files_recursively(&run.path(), &prefix)?
-                    .into_iter()
-                    .filter(|entry| {
-                        has_extension(&entry.source_path, &["log", "json", "png", "jpg", "jpeg"])
-                    }),
-            );
-        }
-    }
-    Ok(files)
-}
-
 pub fn resolve_local_file_path(filename: &str) -> Result<PathBuf, String> {
     let exe_dir = get_exe_directory()?;
     let file_path = normalize_path(&exe_dir.join(filename).to_string_lossy());
@@ -978,21 +949,7 @@ fn export_logs_blocking(
         &debug_dir,
         &["log", "json", "dmp"],
     )?);
-    let collection_entries = collect_recent_collection_files(&data_dir)?;
-    other_logs.extend(
-        collection_entries
-            .iter()
-            .filter(|entry| has_extension(&entry.source_path, &["log", "json"]))
-            .cloned(),
-    );
-    let mut images: Vec<_> = collection_entries
-        .into_iter()
-        .filter(|entry| is_image_file(&entry.source_path))
-        .collect();
-    images.extend(collect_debug_images(
-        &debug_dir.join("on_error"),
-        "on_error",
-    ));
+    let mut images = collect_debug_images(&debug_dir.join("on_error"), "on_error");
     images.extend(collect_debug_images(&debug_dir.join("vision"), "vision"));
 
     sort_newest_first(&mut maafw_logs);

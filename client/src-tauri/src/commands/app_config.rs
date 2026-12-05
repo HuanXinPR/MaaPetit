@@ -60,6 +60,8 @@ pub struct AppConfigState {
     pub recovery_notice: Mutex<Option<ConfigRecoveryNotice>>,
     /// 下一次允许尝试滚动备份的时刻，仅作为廉价的提前返回缓存
     pub next_backup_allowed_at: Mutex<Option<NaiveDateTime>>,
+    /// 串行化配置写盘与内存缓存替换，防止并发保存造成 lost update 或备份竞态
+    save_lock: Mutex<()>,
 }
 
 impl AppConfigState {
@@ -111,6 +113,39 @@ impl AppConfigState {
         *self.translations.lock().unwrap() = translations;
         *self.project_name.lock().unwrap() = project_name;
         *self.base_path.lock().unwrap() = exe_dir.to_string_lossy().to_string();
+    }
+
+    /// 严格重载 `interface.json`（含全部 `import` 文件与翻译）；任一文件读取或解析失败时返回错误且保留旧内存。
+    pub fn reload_interface(&self, exe_dir: &Path) -> Result<String, String> {
+        let interface_path = exe_dir.join("interface.json");
+        if !interface_path.exists() {
+            return Err(format!("interface.json 不存在: {}", interface_path.display()));
+        }
+
+        let content = std::fs::read_to_string(&interface_path)
+            .map_err(|e| format!("读取 interface.json 失败: {}", e))?;
+        let mut interface: serde_json::Value =
+            parse_jsonc(&content).map_err(|e| format!("解析 interface.json 失败: {}", e))?;
+
+        let project_name = interface
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let version = interface
+            .get("version")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        process_imports_strict(&mut interface, exe_dir)?;
+        let translations = load_translations(&interface, exe_dir);
+
+        *self.project_interface.lock().map_err(|e| e.to_string())? = Some(interface);
+        *self.translations.lock().map_err(|e| e.to_string())? = translations;
+        *self.project_name.lock().map_err(|e| e.to_string())? = project_name;
+        *self.base_path.lock().map_err(|e| e.to_string())? = exe_dir.to_string_lossy().to_string();
+
+        Ok(version)
     }
 
     /// 从数据目录加载配置文件，写入内存
@@ -309,8 +344,13 @@ impl AppConfigState {
         }
     }
 
-    /// 保存配置到磁盘并更新内存
+    /// 保存配置到磁盘并更新内存（全程持有 `save_lock` 串行化）
     pub fn save_config(&self, config: serde_json::Value) -> Result<(), String> {
+        let _write_guard = self
+            .save_lock
+            .lock()
+            .map_err(|e| format!("获取配置写锁失败: {}", e))?;
+
         let data_path = self.data_path.lock().unwrap().clone();
         if data_path.is_empty() {
             return Err("数据路径未初始化".to_string());
@@ -381,7 +421,10 @@ pub fn notify_config_changed(
     state: State<Arc<AppConfigState>>,
     config: serde_json::Value,
 ) -> Result<(), String> {
-    *state.config.lock().map_err(|e| e.to_string())? = config;
+    {
+        let _write_guard = state.save_lock.lock().map_err(|e| e.to_string())?;
+        *state.config.lock().map_err(|e| e.to_string())? = config;
+    }
 
     super::utils::emit_config_changed(&app);
 
@@ -610,6 +653,27 @@ fn process_imports(interface: &mut serde_json::Value, base_dir: &Path) {
             }
         }
     }
+}
+
+/// 严格模式处理 `import` 字段：任一导入文件缺失或 JSON 损坏时立即返回错误，避免半加载状态写入内存。
+fn process_imports_strict(interface: &mut serde_json::Value, base_dir: &Path) -> Result<(), String> {
+    let imports: Vec<String> = match interface.get("import").and_then(|v| v.as_array()) {
+        Some(arr) => arr
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+            .collect(),
+        None => return Ok(()),
+    };
+
+    for rel_path in &imports {
+        let full_path = base_dir.join(rel_path);
+        let content = std::fs::read_to_string(&full_path)
+            .map_err(|e| format!("读取 import 文件 [{}] 失败: {}", rel_path, e))?;
+        let imported = parse_jsonc(&content)
+            .map_err(|e| format!("解析 import 文件 [{}] 失败: {}", rel_path, e))?;
+        merge_imported(interface, &imported);
+    }
+    Ok(())
 }
 
 /// 将导入的内容合并到主 interface（与 interfaceLoader.ts 的 mergeImported 行为一致）

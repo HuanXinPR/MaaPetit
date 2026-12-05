@@ -11,8 +11,8 @@ use tauri::State;
 use super::types::{AllInstanceStates, InstanceRuntime, InstanceState, MaaState};
 
 fn snapshot_instance_state(instance: &mut InstanceRuntime) -> InstanceState {
-    // 通过 Maa API 查询真实状态
-    let is_running = instance.tasker.as_ref().is_some_and(|t| t.running());
+    // 合并后台 `pc` 调度器与 C++ Tasker 实时运行状态（覆盖 Goto 等待与轮间休息间隙）
+    let is_running = instance.is_busy();
 
     if !is_running && instance.stop_in_progress {
         instance.stop_in_progress = false;

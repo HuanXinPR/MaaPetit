@@ -8,7 +8,7 @@ import time as wall_time
 import traceback
 from weakref import WeakSet
 
-from client_config import node_action_params
+from client_config import node_action_params, validate_input_mode
 from navigation.models import GameWindowClosed, NavigationError
 from game_view import GameFrameSizeError, require_game_frame
 from message_log import write_message
@@ -28,6 +28,42 @@ _ACTIVE = ContextVar("foreground_task", default=None)
 REFOCUS_INTERVAL = 3
 _SESSIONS = OrderedDict()
 _RUNNING = {}
+
+
+def _safe_node_params(context, name: str) -> dict:
+    """读取节点动作参数；当测试桩缺少 `get_node_data` 或返回非 dict 时返回空字典。"""
+    getter = getattr(context, "get_node_data", None)
+    if not callable(getter):
+        return {}
+    raw_node = getter(name)
+    if not isinstance(raw_node, dict):
+        return {}
+    return node_action_params(context, name)
+
+
+def resolve_input_settings(context) -> tuple[str, str]:
+    """解析 `(input_mode, focus_lost_mode)` 并执行旧版配置迁移。
+
+    规则：
+    - `input_mode` 仅允许 `foreground | auto | background`，未知值显式抛 `ValueError`，绝不静默回退 `background`。
+    - `focus_lost_mode` 归一化为 `pause | return`。
+    - 旧版 `MaaPetit_FocusLost.mode == "background"` 且 `MaaPetit_InputMode` 未显式设为 `auto`/`background`
+      （缺失、空值或默认 `foreground`）时，自动迁移为 `("auto", "pause")`。
+    """
+    input_params = _safe_node_params(context, "MaaPetit_InputMode")
+    raw_input = input_params.get("mode") if "mode" in input_params else None
+    has_explicit_input = raw_input is not None and not (isinstance(raw_input, str) and not raw_input.strip())
+    input_mode = validate_input_mode(raw_input, default="foreground")
+
+    focus_params = _safe_node_params(context, "MaaPetit_FocusLost")
+    raw_focus_val = focus_params.get("mode")
+    raw_focus = str(raw_focus_val or "pause").strip().lower() if isinstance(raw_focus_val, str) or raw_focus_val is None else "pause"
+    if raw_focus == "background":
+        if (not has_explicit_input) or input_mode == "foreground":
+            return ("auto", "pause")
+        return (input_mode, "pause")
+    focus_lost = raw_focus if raw_focus in {"pause", "return"} else "pause"
+    return (input_mode, focus_lost)
 
 
 def active_session():
@@ -50,6 +86,7 @@ class ForegroundSession:
         self._background_observation = False
         self._allow_background = False
         self._observed_foreground = None
+        self._input_mode_logged = False
         self.frame_validated = False
         self.account_uid = None
         self.account_generation = None
@@ -101,19 +138,41 @@ class ForegroundSession:
             raise TaskStopped(message) from error
         self.frame_validated = True
 
-    def _focus_lost_mode(self):
-        try:
-            mode = str(node_action_params(self.context, "MaaPetit_FocusLost").get("mode") or "pause").strip().lower()
-            return mode if mode in {"pause", "return", "background"} else "pause"
-        except Exception:
-            traceback.print_exc()
-            return "pause"
+    def input_mode(self) -> str:
+        """返回生效输入模式：`'foreground' | 'auto' | 'background'`（未知值抛 `ValueError`）。"""
+        mode, _ = resolve_input_settings(self.context)
+        return mode
 
-    def _returns_to_game(self):
-        return self._focus_lost_mode() == "return"
+    def focus_lost_mode(self) -> str:
+        """返回生效失焦策略：`'pause' | 'return'`（已自动迁移旧版 `'background'` → `'pause'`）。"""
+        _, focus_lost = resolve_input_settings(self.context)
+        return focus_lost
 
-    def background_mode(self):
-        return self._focus_lost_mode() == "background"
+    def _focus_lost_mode(self) -> str:
+        return self.focus_lost_mode()
+
+    def strict_background_mode(self) -> bool:
+        """仅当用户显式选择「后台兼容」（`input_mode == 'background'`）时为 `True`。"""
+        return self.input_mode() == "background"
+
+    def _returns_to_game(self) -> bool:
+        # 显式后台兼容模式铁律：绝不执行 mode == "return" 的自动切回前台。
+        mode, focus_lost = resolve_input_settings(self.context)
+        return mode != "background" and focus_lost == "return"
+
+    def background_mode(self) -> bool:
+        return self.input_mode() in {"auto", "background"}
+
+    def log_input_mode_once(self) -> tuple[str, str]:
+        """校验并在每个会话首次绑定时写入一行确定性详细日志（`detail=True` 等价，不弹 UI Toast）。"""
+        mode, focus_lost = resolve_input_settings(self.context)
+        if not self._input_mode_logged:
+            self._input_mode_logged = True
+            try:
+                write_message(f"输入模式：{mode}（失焦策略：{focus_lost}）", None)
+            except Exception:
+                traceback.print_exc()
+        return (mode, focus_lost)
 
     def window_closed(self):
         """Stop the queue: every task after a closed game could only fail too.
@@ -187,17 +246,34 @@ class ForegroundSession:
             adapter = self.adapter
         if not adapter.user32.IsWindow(adapter.hwnd):
             self.window_closed()
+        mode, _ = self.log_input_mode_once()
+        strict_bg = mode == "background"
         bg_capable = bool(
             (allow_background or self._allow_background)
             and not require_foreground
             and not adapter.capture_requires_foreground
         )
+        # 显式「后台兼容」铁律：不支持后台的任务 / 强制前台动作 / 前台截图方式必须明确中止，绝不暗中切前台。
+        if strict_bg and not bg_capable and not (self._background_observation and not require_foreground):
+            for inputs in list(self.inputs):
+                inputs.release()
+            if adapter.capture_requires_foreground:
+                reason = "当前为「后台兼容」输入模式，但当前截图方式要求游戏位于前台；已中止执行（绝不暗中切回前台）。"
+            elif require_foreground and (allow_background or self._allow_background):
+                reason = "当前为「后台兼容」输入模式，但该动作需要强制前台输入；已中止执行（绝不暗中切回前台）。"
+            else:
+                reason = "当前为「后台兼容」输入模式，该任务不支持纯后台窗口消息输入；已中止执行（请改选「前台模式」或「自动模式」）。"
+            try:
+                self.notify(reason)
+            except Exception:
+                traceback.print_exc()
+            raise NavigationError(reason)
         if not self.started:
             if self.stopped():
                 raise TaskStopped("任务已停止。")
             self.started = True
             # Keep automatic startup focus for foreground tasks, never steal focus in background UI mode.
-            if not self._background_observation and not bg_capable and not adapter.foreground():
+            if not self._background_observation and not bg_capable and not strict_bg and not adapter.foreground():
                 if not adapter.controller.post_key_up(18).wait().succeeded:
                     raise NavigationError("未能自动聚焦游戏，请检查窗口连接。")
         if bg_capable:
@@ -208,6 +284,8 @@ class ForegroundSession:
             begin = wall_time.monotonic()
             self.waiting = True
             try:
+                for inputs in list(self.inputs):
+                    inputs.release()
                 self.notify("游戏窗口已最小化，任务暂停；恢复窗口后自动继续（无需置于前台）。")
                 while adapter.minimized():
                     if self.stopped() or adapter.stopped():
@@ -305,6 +383,7 @@ def task_session(context, task_id):
     token = _ACTIVE.set(session)
     _RUNNING[tasker_key] = session
     try:
+        session.log_input_mode_once()
         yield session
     finally:
         try:

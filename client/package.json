@@ -1,7 +1,7 @@
 {
   "name": "maapetit-client",
   "private": true,
-  "version": "2.7.1-maapetit.6",
+  "version": "2.7.1-maapetit.8",
   "type": "module",
   "scripts": {
     "dev": "vite",

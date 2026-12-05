@@ -126,9 +126,6 @@ export default {
     helpImproveRouteTelemetry: 'Route & Coordinate Tuning',
     helpImproveRouteTelemetryHint:
       'Report waypoint arrival offsets, unstuck events, and pickup interaction stats to analyze stuck spots and fine-tune route coordinates.',
-    helpImproveBlessingStats: 'Eureka Statistics',
-    helpImproveBlessingStatsHint:
-      'Anonymously report max-level color counts and Bling farming yields to verify iridescent rates and optimize recommendations, without UID or device info.',
     helpImproveSoftwareDisabledHint:
       'Anonymous data reporting is disabled in debug / development builds.',
     maxLogsPerInstance: 'Max logs per instance',
@@ -142,6 +139,23 @@ export default {
 
   // Special tasks
   specialTask: {
+    goto: {
+      label: '↩️ Jump to Task',
+      optionLabel: 'Jump Settings',
+      optionDescription: 'Jump to the specified task when reached (tracks reordered tasks by ID)',
+      targetTaskLabel: 'Target Task',
+      targetStepLabel: 'Target Step (#1~#50)',
+      byStepOnly: 'Use step number only',
+      disabledTag: 'disabled',
+      maxJumpsLabel: 'Max Jumps (0=infinite)',
+      maxJumpsHint: '0 for infinite jumps; 1-999 to continue to next task after reaching limit',
+      infinite: 'Infinite',
+      waitSecondsLabel: 'Wait Before Jump (sec)',
+      disabledWhileRunning: 'Cannot append a jump node while running; stop tasks first',
+      previewTarget: 'Target',
+      previewJumps: 'Jumps',
+      previewWait: 'Wait',
+    },
     sleep: {
       label: '⏳ Countdown',
       optionLabel: 'Countdown Settings',
@@ -275,6 +289,8 @@ export default {
 
   // Task item
   taskItem: {
+    stepIndexHint: 'Queue step #{{index}}',
+    stepDisabledHint: 'Disabled (assigned a step number when enabled)',
     options: 'Options',
     noOptions: 'No configurable options',
     enabled: 'Enabled',
@@ -445,6 +461,8 @@ export default {
     selectWindow: 'Select a window',
     noDevices: 'No devices found',
     noWindows: 'No windows found',
+    noWindowsHint:
+      'No game window found: make sure the game client is open (not just the launcher) and on the current virtual desktop; on dual monitors, prefer Borderless/Windowed mode and run as Administrator',
     playcoverHint: 'Enter PlayCover app listen address',
     lastSelected: 'Last selected · Click to search',
     savedDeviceNotFound: 'Previous device not found, please check connection or select another',
@@ -765,6 +783,20 @@ export default {
   },
 
   // Schedule
+  loop: {
+    button: 'Loop',
+    title: 'Queue Loop Settings',
+    enableLabel: 'Enable Queue Looping',
+    countLabel: 'Loop Count',
+    infinite: 'Infinite',
+    fixedCount: 'Fixed Count',
+    intervalLabel: 'Interval Between Loops (sec)',
+    stopOnErrorLabel: 'Stop looping on task failure',
+    runningReadonlyHint: 'Stop tasks before editing loop settings',
+    runningBadge: 'Loop {{current}}/{{total}}',
+    timesShort: '{{count}}x',
+  },
+
   schedule: {
     title: 'Scheduled Tasks',
     button: 'Schedule',

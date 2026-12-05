@@ -30,7 +30,7 @@ use crate::commands::{
         get_cached_image_impl, load_resource_impl, override_pipeline_impl, post_click_impl,
         post_screencap_impl, run_task_impl, stop_task_impl,
     },
-    types::{AgentConfig, ControllerConfig, ControllerInfo, MaaState, TaskConfig},
+    types::{AgentConfig, ControllerConfig, ControllerInfo, LoopConfig, MaaState, TaskConfig},
     utils::{emit_callback_event, emit_config_changed, emit_state_changed},
 };
 use crate::ws_broadcast::WsBroadcast;
@@ -40,8 +40,8 @@ pub const DEFAULT_PORT: u16 = 12701;
 /// 端口搜索范围上限
 const MAX_PORT_ATTEMPTS: u16 = 10;
 
-/// 全局存储 Web 服务器是否已启用（由配置控制）
-static WEB_SERVER_ENABLED: AtomicBool = AtomicBool::new(true);
+/// 全局存储 Web 服务器是否已启用（由配置控制，默认关闭）
+static WEB_SERVER_ENABLED: AtomicBool = AtomicBool::new(false);
 
 /// 全局存储 Web 服务器实际监听端口（供前端查询）
 static ACTUAL_PORT: AtomicU16 = AtomicU16::new(0);
@@ -208,10 +208,6 @@ pub async fn start_web_server(
         // 配置 & 接口
         .route("/interface", get(handle_get_interface))
         .route("/account-state", get(handle_get_account_state))
-        .route(
-            "/wardrobe-scoring",
-            get(handle_get_wardrobe_scoring).put(handle_save_wardrobe_scoring),
-        )
         .route(
             "/config",
             get(handle_get_config)
@@ -883,6 +879,12 @@ struct StartTasksRequest {
     /// 当前 controller 描述，仅用于遥测埋点
     #[serde(default)]
     controller_info: Option<ControllerInfo>,
+    /// 队列外层循环配置
+    #[serde(default, alias = "loopConfig")]
+    loop_config: Option<LoopConfig>,
+    /// 起始任务下标（0-based）
+    #[serde(default, alias = "startFromIndex")]
+    start_from_index: Option<usize>,
 }
 
 /// POST /api/maa/instances/:id/tasks/start
@@ -919,6 +921,8 @@ async fn handle_start_tasks(
         body.pi_envs,
         body.reset_state.unwrap_or(true),
         body.controller_info,
+        body.loop_config,
+        body.start_from_index,
     )
     .await
     {
@@ -1272,21 +1276,4 @@ async fn handle_get_account_state() -> Result<Json<serde_json::Value>, (StatusCo
         .await
         .map(Json)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
-}
-
-async fn handle_get_wardrobe_scoring() -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    crate::commands::wardrobe_scoring::get_wardrobe_scoring()
-        .await
-        .map(Json)
-        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error))
-}
-
-async fn handle_save_wardrobe_scoring(
-    Json(body): Json<serde_json::Value>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let key = body["account_key"].as_str().unwrap_or("").to_owned();
-    crate::commands::wardrobe_scoring::save_wardrobe_scoring(key, body["settings"].clone())
-        .await
-        .map(|()| Json(serde_json::json!({"ok": true})))
-        .map_err(|error| (StatusCode::BAD_REQUEST, error))
 }

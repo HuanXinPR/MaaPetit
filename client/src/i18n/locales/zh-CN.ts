@@ -120,13 +120,10 @@ export default {
       '向 Sentry 发送崩溃、任务统计及失败任务的相关日志与错误截图，帮助排查问题。日志和截图可能包含游戏账号信息，可随时关闭。',
     helpImproveDiagnostics: '错误与运行诊断',
     helpImproveDiagnosticsHint:
-      '向 Sentry 发送崩溃、任务统计及失败任务的相关日志与错误截图（自动遮罩左下角 UID），帮助排查问题。',
+      '向 Sentry 发送崩溃、任务统计及失败任务的相关日志与错误截图（自动遮罩右下角 UID），帮助排查问题。',
     helpImproveRouteTelemetry: '路线与坐标调优',
     helpImproveRouteTelemetryHint:
       '上报跑图路线各航点的到达偏移、脱困与采集交互统计，用于分析易卡点位并持续微调坐标。',
-    helpImproveBlessingStats: '祝福闪光统计',
-    helpImproveBlessingStatsHint:
-      '匿名上报满级颜色次数和刷噗灵产出，帮助确认彩色概率与优化推荐策略，不含 UID 或设备信息。',
     helpImproveSoftwareDisabledHint: '当前为调试 / 开发版本，已禁用匿名数据上报',
     maxLogsPerInstance: '每个实例保留的日志上限',
     maxLogsPerInstanceHint: '超过上限会自动丢弃最旧的日志（建议 500～2000）',
@@ -138,6 +135,23 @@ export default {
 
   // 特殊任务
   specialTask: {
+    goto: {
+      label: '↩️ 跳转到指定任务',
+      optionLabel: '跳转设置',
+      optionDescription: '执行到此处时跳转到指定任务继续运行（支持拖拽自动跟踪目标任务）',
+      targetTaskLabel: '目标任务',
+      targetStepLabel: '目标序号 (#1~#50)',
+      byStepOnly: '按序号手动指定',
+      disabledTag: '未启用',
+      maxJumpsLabel: '最大跳转次数（0=无限）',
+      maxJumpsHint: '0 表示无限循环跳转，1~999 表示达到次数后继续执行下一项',
+      infinite: '无限',
+      waitSecondsLabel: '跳转前等待（秒）',
+      disabledWhileRunning: '运行中不支持即时追加跳转节点，请先停止任务',
+      previewTarget: '目标',
+      previewJumps: '次数',
+      previewWait: '等待',
+    },
     sleep: {
       label: '⏳ 倒计时',
       optionLabel: '倒计时设置',
@@ -266,6 +280,8 @@ export default {
 
   // 任务项
   taskItem: {
+    stepIndexHint: '运行队列第 #{{index}} 项',
+    stepDisabledHint: '未启用（启用后自动分配运行序号）',
     options: '配置选项',
     noOptions: '无可配置选项',
     enabled: '已启用',
@@ -432,6 +448,8 @@ export default {
     selectWindow: '请选择窗口',
     noDevices: '未找到设备',
     noWindows: '未找到窗口',
+    noWindowsHint:
+      '未找到游戏窗口：请确认游戏已进入画面（非仅停留在启动器）、未位于其他虚拟桌面；双屏建议设为无边框/窗口模式并以管理员身份运行本程序',
     playcoverHint: '输入 PlayCover 应用监听地址',
     lastSelected: '上次选择 · 点击搜索',
     savedDeviceNotFound: '未找到上次的设备，请检查连接或重新选择',
@@ -754,6 +772,20 @@ export default {
   },
 
   // 定时执行
+  loop: {
+    button: '循环',
+    title: '循环执行设置',
+    enableLabel: '启用列表循环执行',
+    countLabel: '循环次数',
+    infinite: '无限循环',
+    fixedCount: '指定次数',
+    intervalLabel: '轮间间隔（秒）',
+    stopOnErrorLabel: '遇到任务失败时停止循环',
+    runningReadonlyHint: '任务运行中，停止后可修改循环配置',
+    runningBadge: '第 {{current}}/{{total}} 轮',
+    timesShort: '{{count}}次',
+  },
+
   schedule: {
     title: '定时执行',
     button: '定时',

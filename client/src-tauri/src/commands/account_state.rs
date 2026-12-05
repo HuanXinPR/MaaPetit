@@ -1,5 +1,5 @@
 //! UID-scoped journals shared with Python AccountState.
-use super::utils::{get_app_data_dir, get_exe_directory, write_atomic};
+use super::utils::{get_app_data_dir, get_exe_directory};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -50,55 +50,6 @@ pub(super) fn read_role(key: &str) -> Result<Value, String> {
         return Err("UID 账号存档格式无效。".into());
     }
     Ok(value)
-}
-
-pub(super) fn update_role(
-    key: &str,
-    change: impl FnOnce(&mut Value) -> Result<(), String>,
-) -> Result<(), String> {
-    let directory = get_app_data_dir()?.join("config/accounts");
-    std::fs::create_dir_all(&directory).map_err(|_| "无法创建账号数据目录。")?;
-    // Same OS lock file as Python; it covers Python's first-byte lock too.
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(directory.join("store.lock"))
-        .map_err(|_| "无法打开账号数据锁。")?;
-    lock.lock().map_err(|_| "无法锁定账号数据。")?;
-    let mut journal = read_role(key)?;
-    change(&mut journal)?;
-    journal["updated_at"] = json!(chrono::Utc::now().to_rfc3339());
-    let raw = serde_json::to_vec_pretty(&journal).map_err(|_| "账号数据编码失败。")?;
-    if raw.len() > 64 * 1024 * 1024 {
-        return Err("账号状态 JSON 超过 64 MiB。".into());
-    }
-    let path = account_path(key)?;
-    write_atomic(&path, &raw).map_err(|_| "无法保存账号数据。")?;
-    Ok(())
-}
-
-pub(super) fn account_keys() -> Result<Vec<String>, String> {
-    let directory = get_app_data_dir()?.join("config/accounts/CN");
-    let mut keys = Vec::new();
-    if !directory.exists() {
-        return Ok(keys);
-    }
-    for entry in std::fs::read_dir(directory).map_err(|_| "无法读取账号目录。")? {
-        let path = entry.map_err(|_| "无法读取账号文件。")?.path();
-        if path.extension().and_then(|v| v.to_str()) != Some("json") {
-            continue;
-        }
-        if let Some(uid) = path.file_stem().and_then(|v| v.to_str()) {
-            let key = format!("CN:{uid}");
-            if valid_account_key(&key) {
-                keys.push(key);
-            }
-        }
-    }
-    keys.sort();
-    Ok(keys)
 }
 
 fn read_account_state() -> Result<Value, String> {

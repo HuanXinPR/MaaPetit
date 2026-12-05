@@ -23,6 +23,7 @@ from file_io import write_json
 
 PROGRAMS = ("PetitPlanet.exe",)
 GAME_CLASSES = ("UnityWndClass", "UnrealWindow")
+GAME_TITLE_PATTERN = re.compile(r"\s*(Petit\s*Planet|星布谷地)\s*")
 LAUNCHER_EXECUTABLES = {"hyp.exe", "launcher.exe"}
 HYP_GAME_BIZ = "hyg_cn"
 
@@ -131,6 +132,13 @@ def game_window():
     user32.GetClassNameW.restype = ctypes.c_int
     user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
     user32.GetClientRect.restype = wintypes.BOOL
+    prev_dpi = None
+    try:
+        user32.SetThreadDpiAwarenessContext.argtypes = [wintypes.HANDLE]
+        user32.SetThreadDpiAwarenessContext.restype = wintypes.HANDLE
+        prev_dpi = user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
+    except Exception:
+        prev_dpi = None
     found = []
 
     @callback_type
@@ -141,7 +149,7 @@ def game_window():
                 and user32.GetClassNameW(hwnd, class_name, len(class_name))
                 and class_name.value in GAME_CLASSES
                 and user32.GetWindowTextW(hwnd, title, len(title))
-                and re.fullmatch(r"\s*(Petit Planet|星布谷地)\s*", title.value)):
+                and GAME_TITLE_PATTERN.fullmatch(title.value)):
             rect = wintypes.RECT()
             if user32.IsIconic(hwnd):
                 # Minimized game windows may report an empty client area.
@@ -152,8 +160,15 @@ def game_window():
                     found.append((int(hwnd), class_name.value))
         return True
 
-    if not user32.EnumWindows(visit, 0):
-        raise OSError("无法枚举游戏窗口。")
+    try:
+        if not user32.EnumWindows(visit, 0):
+            raise OSError("无法枚举游戏窗口。")
+    finally:
+        if prev_dpi:
+            try:
+                user32.SetThreadDpiAwarenessContext(prev_dpi)
+            except Exception:
+                pass
     return found[0] if found else None
 
 
@@ -442,13 +457,23 @@ def prepare_game(timeout, record):
                 from recognition import ui_template as _ui_template
         record.update(game_hwnd=hwnd, game_class=game_class, screencap="ScreenDC")
         with startup_step(record, "connect_game"):
-            # Startup pauses outside the foreground. ScreenDC avoids the
-            # FramePool initialization crash observed in the helper process.
-            controller = Win32Controller(
-                hwnd, MaaWin32ScreencapMethodEnum.ScreenDC,
-                MaaWin32InputMethodEnum.Seize, MaaWin32InputMethodEnum.Seize)
-            controller.set_screenshot_target_short_side(720)
-            if not controller.post_connection().wait().succeeded:
+            # Startup pauses outside the foreground. Prefer ScreenDC (avoids the
+            # FramePool crash observed in the helper process), and fall back to
+            # PrintWindow on dual-monitor / cross-GPU environments where ScreenDC fails.
+            controller = None
+            for cap_name, cap_method in (
+                ("ScreenDC", MaaWin32ScreencapMethodEnum.ScreenDC),
+                ("PrintWindow", MaaWin32ScreencapMethodEnum.PrintWindow),
+            ):
+                candidate = Win32Controller(
+                    hwnd, cap_method,
+                    MaaWin32InputMethodEnum.Seize, MaaWin32InputMethodEnum.Seize)
+                candidate.set_screenshot_target_short_side(720)
+                if candidate.post_connection().wait().succeeded:
+                    controller = candidate
+                    record["screencap"] = cap_name
+                    break
+            if controller is None:
                 raise RuntimeError("无法连接进入游戏所需的窗口。")
             tasker = Tasker()
             if not tasker.bind(resource, controller):
