@@ -137,8 +137,18 @@ pub fn diagnose(path: Option<&Path>, error: &str) -> LoadFailure {
         let main_missing = metadata
             .as_ref()
             .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        let app_dir = directory.parent().unwrap_or(directory);
+        let has_patch_manifest =
+            app_dir.join("changes.json").is_file() || directory.join("changes.json").is_file();
         details["integrity"] = manifest;
-        if missing || main_missing {
+        if has_patch_manifest {
+            details["changes_json_detected"] = json!(true);
+        }
+        if has_patch_manifest && (missing || main_missing) {
+            category = "incremental_patch_extracted";
+            message = "检测到增量包文件（changes.json），增量包无法直接解压运行，请重新解压完整包后重试。";
+            recovery = "download_full_package";
+        } else if missing || main_missing {
             category = "files_missing";
             message = "框架文件不完整，请下载完整包并解压到同一目录后重试。";
             recovery = "download_full_package";

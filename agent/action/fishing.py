@@ -51,6 +51,7 @@ from fishing_vision import (
     ensure_fishing_rod_equipped,
     extract_catch_name,
     format_harvest_summary,
+    retract_cast_and_wait,
     run_reel_loop,
     set_left_hold as _set_left_hold,
 )
@@ -170,7 +171,7 @@ class FishingAction(CustomAction):
                     return False
 
                 pre_frame = runtime.capture()
-                if runtime.find_text(BAG_FULL_KEYWORDS, frame=pre_frame) is not None:
+                if runtime.find_text(BAG_FULL_KEYWORDS, roi=CENTER_TOAST_ROI, frame=pre_frame) is not None:
                     runtime.log("检测到背包已满或钓具状态提示，自动钓鱼安全停止。")
                     break
 
@@ -394,8 +395,7 @@ class FishingAction(CustomAction):
                     exhausted_recoveries = 0
                     runtime.log(f"第 {idx} 竿等待 {bite_timeout:.0f}s 未检测到咬钩图标，收竿重抛。", detail=True)
                     runtime.diagnostic("fishing_bite_timeout", f"第 {idx} 竿等待咬钩超时")
-                    adapter.click_mouse(0, seconds=0.08)
-                    runtime.sleep(1.0)
+                    retract_cast_and_wait(runtime, adapter, vision)
                     continue
 
                 exhausted_recoveries = 0

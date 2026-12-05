@@ -712,8 +712,55 @@ pub fn get_cwd() -> Result<String, String> {
         .map_err(|e| format!("Failed to get current directory: {}", e))
 }
 
-/// 检查 exe 路径是否存在问题
-/// 返回: None 表示正常, Some("root") 表示在磁盘根目录, Some("temp") 表示在临时目录
+/// 检查目录中是否存在增量补丁包标记文件 `changes.json`
+#[allow(dead_code)]
+fn has_incremental_patch_manifest(exe_dir: &Path) -> bool {
+    let changes_path = exe_dir.join("changes.json");
+    if !changes_path.is_file() {
+        return false;
+    }
+    let Ok(content) = std::fs::read_to_string(&changes_path) else {
+        return true;
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&content) else {
+        return true;
+    };
+    value.is_object()
+        && (value.get("maapetit_patch").is_some()
+            || value.get("from_version").is_some()
+            || value.get("added").is_some()
+            || value.get("modified").is_some())
+}
+
+/// 检查便携运行目录是否误解压增量包或缺失核心运行环境
+/// 返回:
+/// - `Some("patch")`: 存在 `changes.json` 且缺少框架或 Python 运行时（直接解压了 `.patch.zip`）
+/// - `Some("incomplete")`: 缺少框架或 Python 运行时（解压不完整或被安全软件删除）
+/// - `Some("patch_overlay")`: 运行时齐全但残留 `changes.json`（手动覆盖解压了增量包）
+#[allow(dead_code)]
+fn check_install_integrity(exe_dir: &Path) -> Option<&'static str> {
+    let has_patch = has_incremental_patch_manifest(exe_dir);
+    let has_maafw = exe_dir.join("maafw").join("MaaFramework.dll").is_file()
+        || exe_dir.join("MaaFramework.dll").is_file();
+    let has_python = exe_dir.join("python").join("python.exe").is_file();
+    let runtime_missing = !has_maafw || !has_python;
+
+    if has_patch && runtime_missing {
+        return Some("patch");
+    }
+    if runtime_missing {
+        return Some("incomplete");
+    }
+    if has_patch {
+        return Some("patch_overlay");
+    }
+    None
+}
+
+/// 检查 exe 路径及运行目录完整性是否存在问题
+/// 返回: None 表示正常, Some("root") 磁盘根目录, Some("temp") 临时目录,
+/// Some("patch") 直接解压了增量包, Some("incomplete") 运行文件不完整,
+/// Some("patch_overlay") 旧目录残留增量包标记（非阻断提醒）
 #[tauri::command]
 pub fn check_exe_path() -> Option<String> {
     let exe_dir = match get_exe_directory() {
@@ -802,6 +849,11 @@ pub fn check_exe_path() -> Option<String> {
         if path_str.starts_with(&tmp_lower) {
             return Some("temp".to_string());
         }
+    }
+
+    #[cfg(all(target_os = "windows", not(debug_assertions)))]
+    if let Some(issue) = check_install_integrity(&exe_dir) {
+        return Some(issue.to_string());
     }
 
     None
@@ -1150,4 +1202,62 @@ fn parse_export_timestamp(dir_name: &str) -> Option<String> {
     }
     // 形状校验通过 ⇒ 全是 ASCII，from_utf8 必然成功
     Some(std::str::from_utf8(tail).ok()?.to_string())
+}
+
+#[cfg(test)]
+mod install_integrity_tests {
+    use super::check_install_integrity;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn make_temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "maapetit_file_ops_{}_{}",
+            label,
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn detects_extracted_incremental_patch() {
+        let dir = make_temp_dir("patch");
+        fs::write(
+            dir.join("changes.json"),
+            r#"{"maapetit_patch":1,"from_version":"0.1.10","to_version":"0.1.11"}"#,
+        )
+        .unwrap();
+        assert_eq!(check_install_integrity(&dir), Some("patch"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_incomplete_runtime_without_patch_manifest() {
+        let dir = make_temp_dir("incomplete");
+        fs::create_dir_all(dir.join("maafw")).unwrap();
+        fs::write(dir.join("maafw").join("MaaFramework.dll"), b"").unwrap();
+        // Missing python/python.exe
+        assert_eq!(check_install_integrity(&dir), Some("incomplete"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_patch_overlay_and_healthy_install() {
+        let dir = make_temp_dir("healthy");
+        fs::create_dir_all(dir.join("maafw")).unwrap();
+        fs::create_dir_all(dir.join("python")).unwrap();
+        fs::write(dir.join("maafw").join("MaaFramework.dll"), b"").unwrap();
+        fs::write(dir.join("python").join("python.exe"), b"").unwrap();
+        assert_eq!(check_install_integrity(&dir), None);
+
+        fs::write(
+            dir.join("changes.json"),
+            r#"{"maapetit_patch":1,"from_version":"0.1.10","to_version":"0.1.11"}"#,
+        )
+        .unwrap();
+        assert_eq!(check_install_integrity(&dir), Some("patch_overlay"));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

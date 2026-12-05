@@ -640,8 +640,12 @@ class Exploration(Runtime):
     AUTO_CATCH_COOLDOWN = 0.75
     AUTO_BUG_INTERVAL = 0.08
     AUTO_BUG_COOLDOWN = 0.75
-    RHYTHM_INTERVAL = 0.14
+    RHYTHM_INTERVAL = 0.06
     RHYTHM_COOLDOWN = 2.0
+    COOKING_INTERVAL = 0.18
+    COOKING_COOLDOWN = 0.40
+    COOKING_SHOWCASE_COOLDOWN = 0.22
+    COOKING_POST_SKIP_WINDOW = 15.0
     TYPING_COOLDOWN = 0.30
     TEARDROP_COOLDOWN = 0.48
     CHOICE_COOLDOWN = 0.48
@@ -657,6 +661,7 @@ class Exploration(Runtime):
         self._tongs_vision = None
         self._bug_vision = None
         self._rhythm_vision = None
+        self._cooking_vision = None
 
     @staticmethod
     def _bubble_text_sig(frame: np.ndarray | None) -> np.ndarray | None:
@@ -812,9 +817,19 @@ class Exploration(Runtime):
         x, y, w, h = box
         cx = max(0, min(1279, x + w // 2))
         cy = max(0, min(719, y + h // 2))
+        return self._click_point(adapter, (cx, cy), foreground)
+
+    def _click_point(self, adapter: ForegroundInput, point: tuple[int, int], foreground: bool) -> bool:
+        cx = max(0, min(1279, int(point[0])))
+        cy = max(0, min(719, int(point[1])))
         if foreground:
             return bool(self.controller.post_click(cx, cy).wait().succeeded)
         return adapter.click_window_pos(cx, cy, self._assist_pause, seconds=0.05)
+
+    def _press_escape(self, adapter: ForegroundInput, foreground: bool) -> bool:
+        if foreground:
+            return bool(self.controller.post_click_key(27).wait().succeeded)
+        return adapter.click_window_key(27, self._assist_pause, seconds=0.06)
 
     def _trigger_pickup(self, adapter: ForegroundInput, foreground: bool) -> bool:
         # 3D world interact (`F`) requires foreground focus in 《星布谷地》.
@@ -861,6 +876,7 @@ class Exploration(Runtime):
         auto_catch_on = self._feature_enabled("MaaPetit_Assist_AutoCatch", False)
         auto_bug_on = self._feature_enabled("MaaPetit_Assist_AutoBug", False)
         rhythm_on = self._feature_enabled("MaaPetit_Assist_Rhythm", False)
+        cooking_on = self._feature_enabled("MaaPetit_Assist_Cooking", False)
         if (
             not dialogue_on
             and not pickup_on
@@ -870,6 +886,7 @@ class Exploration(Runtime):
             and not auto_catch_on
             and not auto_bug_on
             and not rhythm_on
+            and not cooking_on
         ):
             self.log("未开启任何辅助功能，常驻助手已退出。")
             return True
@@ -921,6 +938,12 @@ class Exploration(Runtime):
                 rhythm_on = False
         else:
             run_rhythm_session = None
+        if cooking_on:
+            from cooking_vision import CookingVision
+            self._cooking_vision = CookingVision()
+            if not self._cooking_vision.ready:
+                self.log("缺少辅助做菜识别模板（resource/image/exploration/cook_*.png），辅助做菜将跳过。")
+                cooking_on = False
         if (
             not dialogue_on
             and not pickup_on
@@ -930,6 +953,7 @@ class Exploration(Runtime):
             and not auto_catch_on
             and not auto_bug_on
             and not rhythm_on
+            and not cooking_on
         ):
             return False
 
@@ -984,6 +1008,8 @@ class Exploration(Runtime):
             enabled_desc.append("自动捕虫（出现黄色蝴蝶捕捉提示时自动按左键）")
         if rhythm_on:
             enabled_desc.append("自动节奏挑战（阿莱舞台对局中纯视觉识别动作并按节拍按键）")
+        if cooking_on:
+            enabled_desc.append("辅助做菜（烹饪过场、熟练度展示与获得物品页自动按 Esc，不抢鼠标）")
         self.log(f"常驻辅助已启动：{'、'.join(enabled_desc)}。")
 
         session = active_session()
@@ -1014,6 +1040,9 @@ class Exploration(Runtime):
         if rhythm_on:
             intervals["rhythm"] = self.RHYTHM_INTERVAL
             cooldowns["rhythm"] = self.RHYTHM_COOLDOWN
+        if cooking_on:
+            intervals["cooking"] = self.COOKING_INTERVAL
+            cooldowns["cooking"] = self.COOKING_COOLDOWN
         schedule = PeriodicSchedule(intervals, cooldowns, now=now)
 
         advances = 0
@@ -1024,6 +1053,14 @@ class Exploration(Runtime):
         catches = 0
         bugs = 0
         rhythm_runs = 0
+        cooking_clicks = 0
+        cook_armed_until = 0.0
+        cook_reward_seen = False
+        cook_reward_done = False
+        cook_reward_miss = 0
+        cook_showcase_seen = False
+        cook_showcase_done = False
+        cook_showcase_miss = 0
         eat_stall_streak = 0
         last_eat_at = 0.0
         eat_cooldown_until = 0.0
@@ -1049,7 +1086,9 @@ class Exploration(Runtime):
             choice_cache["logged_kw"] = None
 
         def _loop() -> bool:
-            nonlocal advances, pickups, reels, eats, jumps, catches, bugs, rhythm_runs, eat_stall_streak
+            nonlocal advances, pickups, reels, eats, jumps, catches, bugs, rhythm_runs, cooking_clicks
+            nonlocal cook_armed_until, cook_reward_seen, cook_reward_done, cook_reward_miss
+            nonlocal cook_showcase_seen, cook_showcase_done, cook_showcase_miss, eat_stall_streak
             nonlocal last_eat_at, eat_cooldown_until, last_dialogue_seen_at
             nonlocal last_teardrop_sig, last_teardrop_at, typing_acted_sig, typing_acted_at
             nonlocal bg_key_stall_count, bg_key_last_sig, bg_use_click_fallback
@@ -1086,6 +1125,11 @@ class Exploration(Runtime):
                     schedule.intervals["rhythm"] = (
                         self.RHYTHM_INTERVAL if (foreground or can_bg_rhythm) else 0.50
                     )
+                if cooking_on:
+                    can_bg_cook = not adapter.capture_requires_foreground
+                    schedule.intervals["cooking"] = (
+                        self.COOKING_INTERVAL if (foreground or can_bg_cook) else 0.45
+                    )
 
                 now = wall_time.monotonic()
                 due = schedule.due(now)
@@ -1102,6 +1146,7 @@ class Exploration(Runtime):
                     continue
 
                 frame = self._capture_assist()
+                frame_ts = wall_time.monotonic()
                 dialogue_active_now = False
 
                 if "rhythm" in due and self._rhythm_vision is not None and run_rhythm_session is not None:
@@ -1114,8 +1159,10 @@ class Exploration(Runtime):
                         if b_hit is not None:
                             rhythm_acted = True
                             rhythm_runs += 1
+                            # Log locally without blocking RPC so Round 1's t_listen stays exact.
                             self.log(
-                                f"检测到阿莱舞台「节奏挑战」（{b_hit.phase}），开始第 {rhythm_runs} 场自动接管。"
+                                f"检测到阿莱舞台「节奏挑战」（{b_hit.phase}），开始第 {rhythm_runs} 场自动接管。",
+                                detail=True,
                             )
                             result = run_rhythm_session(
                                 adapter,
@@ -1127,6 +1174,7 @@ class Exploration(Runtime):
                                 now_fn=wall_time.monotonic,
                                 initial_phase=b_hit.phase,
                                 initial_frame=frame,
+                                initial_ts=frame_ts,
                                 log_fn=lambda msg: self.log(msg, detail=True),
                             )
                             bar_note = f"，平均小节 {result.avg_bar_sec:.2f}s" if result.avg_bar_sec > 0 else ""
@@ -1399,6 +1447,75 @@ class Exploration(Runtime):
                                         detail=True,
                                     )
                     schedule.checked("auto_bug", wall_time.monotonic(), acted=bug_acted)
+
+                if "cooking" in due and self._cooking_vision is not None:
+                    cook_acted = False
+                    can_cook_now = adapter.foreground() or (
+                        not adapter.capture_requires_foreground and adapter.capturable()
+                    )
+                    if not dialogue_active_now and frame is not None and can_cook_now and not self.stopped:
+                        now_k = wall_time.monotonic()
+                        armed = now_k <= cook_armed_until
+                        if not armed:
+                            cook_armed_until = 0.0
+                            cook_reward_seen = cook_reward_done = False
+                            cook_showcase_seen = cook_showcase_done = False
+                            cook_reward_miss = cook_showcase_miss = 0
+                        allow_reward = armed and not cook_reward_done
+                        allow_showcase = armed and not cook_showcase_done
+                        c_hit = self._cooking_vision.detect(
+                            frame,
+                            allow_reward=allow_reward,
+                            allow_showcase=allow_showcase,
+                        )
+                        if c_hit is None:
+                            if cook_reward_seen and not cook_reward_done:
+                                cook_reward_miss += 1
+                                if cook_reward_miss >= 2:
+                                    cook_reward_done = True
+                            if cook_showcase_seen and not cook_showcase_done:
+                                cook_showcase_miss += 1
+                                if cook_showcase_miss >= 2:
+                                    cook_showcase_done = True
+                            if cook_reward_done and cook_showcase_done:
+                                cook_armed_until = 0.0
+                        elif not self.stopped and adapter.window_alive():
+                            cook_acted = self._press_escape(adapter, adapter.foreground())
+                            if cook_acted:
+                                cooking_clicks += 1
+                                now_done = wall_time.monotonic()
+                                if c_hit.kind == "skip":
+                                    cook_armed_until = now_done + self.COOKING_POST_SKIP_WINDOW
+                                    cook_reward_seen = cook_reward_done = False
+                                    cook_showcase_seen = cook_showcase_done = False
+                                    cook_reward_miss = cook_showcase_miss = 0
+                                    schedule.cooldowns["cooking"] = self.COOKING_COOLDOWN
+                                elif c_hit.kind == "reward":
+                                    cook_reward_seen = True
+                                    cook_reward_miss = 0
+                                    if cook_showcase_seen:
+                                        cook_showcase_done = True
+                                    cook_armed_until = max(cook_armed_until, now_done + 8.0)
+                                    schedule.cooldowns["cooking"] = self.COOKING_COOLDOWN
+                                else:
+                                    cook_showcase_seen = True
+                                    cook_showcase_miss = 0
+                                    if cook_reward_seen:
+                                        cook_reward_done = True
+                                    cook_armed_until = max(cook_armed_until, now_done + 8.0)
+                                    schedule.cooldowns["cooking"] = self.COOKING_SHOWCASE_COOLDOWN
+                                if cooking_clicks == 1 or cooking_clicks % 10 == 0:
+                                    stage_labels = {
+                                        "skip": "按 Esc 跳过烹饪过场",
+                                        "reward": "按 Esc 关闭获得物品页",
+                                        "showcase": "按 Esc 加速菜品熟练度展示",
+                                    }
+                                    stage = stage_labels.get(c_hit.kind, c_hit.kind)
+                                    self.log(
+                                        f"辅助做菜已触发 {cooking_clicks} 次（最近状态：{stage}，score={c_hit.primary_score:.2f}/{c_hit.secondary_score:.2f}）。",
+                                        detail=True,
+                                    )
+                    schedule.checked("cooking", wall_time.monotonic(), acted=cook_acted)
             return True
 
         try:

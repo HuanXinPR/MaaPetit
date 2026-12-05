@@ -188,14 +188,37 @@ def build_hud_mask(h: int, w: int) -> np.ndarray:
     return hud
 
 
-def whiteness_highpass(bgr: np.ndarray) -> np.ndarray:
+def whiteness_highpass(bgr: np.ndarray, *, hsv: np.ndarray | None = None) -> np.ndarray:
     """Extract sharp white outlines invariant to cyan surf waves and deep-water gradients."""
-    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
-    v = hsv[:, :, 2].astype(np.float32)
-    s = hsv[:, :, 1].astype(np.float32)
+    hsv_arr = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV) if hsv is None else hsv
+    v = hsv_arr[:, :, 2].astype(np.float32)
+    s = hsv_arr[:, :, 1].astype(np.float32)
     wmap = np.clip(v - 0.45 * s, 0.0, 255.0)
-    bg = cv2.GaussianBlur(wmap, (0, 0), sigmaX=5.0, sigmaY=5.0)
+    h, w = wmap.shape[:2]
+    # 0.5x 下采样高斯模糊近似 sigma=5.0（误差 <1 灰阶，提速 ~4x，源自 cbb3c92）。
+    small = cv2.resize(wmap, (max(8, w // 2), max(8, h // 2)), interpolation=cv2.INTER_AREA)
+    bg_small = cv2.GaussianBlur(small, (0, 0), sigmaX=2.5, sigmaY=2.5)
+    bg = cv2.resize(bg_small, (w, h), interpolation=cv2.INTER_LINEAR)
     return np.clip(wmap - bg, 0.0, 255.0).astype(np.uint8)
+
+
+def _fast_morph_close(mask: np.ndarray, ksize: int) -> np.ndarray:
+    """Run large elliptical MORPH_CLOSE at 0.5x resolution (~8x faster on 720p, cbb3c92)."""
+    h, w = mask.shape[:2]
+    if h < 120 or w < 120 or ksize < 15:
+        return cv2.morphologyEx(
+            mask,
+            cv2.MORPH_CLOSE,
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksize, ksize)),
+        )
+    hk = max(3, (ksize // 2) | 1)
+    small = cv2.resize(mask, (w // 2, h // 2), interpolation=cv2.INTER_NEAREST)
+    closed = cv2.morphologyEx(
+        small,
+        cv2.MORPH_CLOSE,
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (hk, hk)),
+    )
+    return cv2.resize(closed, (w, h), interpolation=cv2.INTER_NEAREST)
 
 
 def _fast_gaussian_sigma(arr: np.ndarray, sigma: float = 30.0, scale: int = 4) -> np.ndarray:
@@ -240,107 +263,177 @@ def segment_open_ocean(bgr: np.ndarray) -> np.ndarray:
     vv = hsv[:, :, 2]
 
     r_ratio = r / np.maximum(b, 1.0)
-    # 晴天/夜晚深海蓝度高（保留本地 r_ratio <= 0.27 覆盖暗夜 BGR=[79,48,19] R/B=0.2405）；
-    # 降雪、阴天或雾面海水下大气雾霾会抬高 R/B 至 ~0.28..0.38，仅当 strict_seed 不足时回退 muted_seed。
+    bg_diff = b - g
+    fh, fw = bgr.shape[:2]
+
+    def _extract_ocean(seed_mask: np.ndarray, s_min_v: int, r_cap_v: float) -> np.ndarray:
+        seed_vs = vv[seed_mask]
+        seed_bgs = bg_diff[seed_mask]
+        if seed_vs.size >= 3000:
+            med_v = float(np.median(seed_vs))
+            med_bg = float(np.median(seed_bgs))
+            v_floor = max(32.0, min(95.0, med_v * 0.65))
+            # 排除夜海异常高亮荧光蓝浪花带，防止浪网暗孔被闭运算/填孔误吞为鱼影。
+            glow_surf = (
+                (hh >= 95)
+                & (hh <= 118)
+                & (ss >= 140)
+                & (vv >= med_v + 38.0)
+                & (bg_diff >= med_bg + 16.0)
+            )
+        else:
+            v_floor = 48.0
+            glow_surf = np.zeros((fh, fw), dtype=bool)
+
+        if int(np.count_nonzero(glow_surf)) >= 400:
+            # 3783099：先 5×5 开运算 + 剔除 <250px 孤立星光/亮边鱼高亮，再膨胀连续浪花带。
+            surf_clean = cv2.morphologyEx(
+                glow_surf.astype(np.uint8) * 255,
+                cv2.MORPH_OPEN,
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)),
+            )
+            n_sf, lbl_sf, st_sf, _ = cv2.connectedComponentsWithStats(surf_clean)
+            surf_bands = np.zeros_like(surf_clean)
+            for s_lbl in range(1, n_sf):
+                if st_sf[s_lbl, cv2.CC_STAT_AREA] >= 250:
+                    surf_bands[lbl_sf == s_lbl] = 255
+            if np.any(surf_bands):
+                surf_u8 = cv2.dilate(
+                    surf_bands,
+                    cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)),
+                )
+                not_surf = surf_u8 == 0
+            else:
+                not_surf = np.ones((fh, fw), dtype=bool)
+        else:
+            not_surf = np.ones((fh, fw), dtype=bool)
+
+        # 收紧 hh >= 93 与 B - G >= 12，排除浅滩绿色珊瑚（H=92, B-G=8）。
+        core = (
+            (hh >= 93)
+            & (hh <= 122)
+            & (ss >= s_min_v)
+            & (vv >= v_floor)
+            & (r_ratio <= r_cap_v)
+            & (bg_diff >= 12.0)
+            & not_surf
+        ).astype(np.uint8) * 255
+        core = cv2.morphologyEx(
+            core, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+        )
+        num, labels, stats, _ = cv2.connectedComponentsWithStats(core)
+        out_oc = np.zeros_like(core)
+        for lbl in range(1, num):
+            if stats[lbl, cv2.CC_STAT_AREA] >= 8000:
+                out_oc[labels == lbl] = 255
+        if not np.any(out_oc):
+            return out_oc
+
+        out_oc = _fast_morph_close(out_oc, 31)
+        out_oc[~not_surf] = 0
+
+        # 填充封闭内孔（鱼影/落点/小泡沫），不吞并荧光浪花网围出的暗洞。
+        inv = cv2.bitwise_not(out_oc)
+        num_h, lbl_h, st_h, _ = cv2.connectedComponentsWithStats(inv)
+        for lbl in range(1, num_h):
+            if st_h[lbl, cv2.CC_STAT_AREA] <= 28000:
+                x, y, bw, bh, _ = st_h[lbl]
+                if x > 0 and y > 0 and x + bw < fw and y + bh < fh:
+                    if float(np.mean(~not_surf[lbl_h == lbl])) < 0.25:
+                        out_oc[lbl_h == lbl] = 255
+
+        # 13bd855 + d82aff3 成对门控：冷夜无暖地上下文下踢出高纹理月光青蓝内陆草地，
+        # 同时严格要求 median(S) < 230.0 以保留水下高饱和夜海草（S>=235）。
+        num_c, lbl_c, st_c, _ = cv2.connectedComponentsWithStats(out_oc)
+        suspicious: list[int] = []
+        for c_lbl in range(1, num_c):
+            if st_c[c_lbl, cv2.CC_STAT_AREA] < 8000:
+                continue
+            cm = lbl_c == c_lbl
+            if (
+                float(np.median(hh[cm])) < 98.0
+                and float(np.median(bg_diff[cm])) <= 20.0
+                and float(np.median(ss[cm])) < 230.0
+            ):
+                suspicious.append(c_lbl)
+        if suspicious:
+            hud_m = build_hud_mask(fh, fw)
+            non_oc = (out_oc == 0) & (hud_m == 0)
+            non_oc_n = int(np.count_nonzero(non_oc))
+            if non_oc_n >= 120000:
+                day_land = non_oc & (
+                    ((r > b + 15.0) & (vv >= 70.0)) | ((g > b + 15.0) & (vv >= 70.0))
+                )
+                if (float(np.count_nonzero(day_land)) / float(non_oc_n)) < 0.25:
+                    lap_v = np.abs(cv2.Laplacian(vv, cv2.CV_32F, ksize=3))
+                    er_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+                    for c_lbl in suspicious:
+                        cm_u8 = (lbl_c == c_lbl).astype(np.uint8) * 255
+                        er = cv2.erode(cm_u8, er_k) > 0
+                        if int(np.count_nonzero(er)) >= 500 and float(np.median(lap_v[er])) >= 2.5:
+                            out_oc[lbl_c == c_lbl] = 0
+        return out_oc
+
+    # 晴天/夜晚深海蓝度高（保留本地 r_ratio <= 0.27 覆盖暗夜 BGR=[79,48,19] R/B=0.2405）。
     strict_seed = (
         (hh >= 93)
         & (hh <= 122)
         & (ss >= 165)
         & (vv >= 32)
         & (r_ratio <= 0.27)
-        & ((b - g) >= 14.0)
+        & (bg_diff >= 14.0)
     )
-    if int(np.count_nonzero(strict_seed)) >= 3000:
-        seed = strict_seed
-        s_min = 165
-        r_cap = 0.27
-    else:
-        muted_seed = (
-            (hh >= 93)
-            & (hh <= 122)
-            & (ss >= 140)
-            & (vv >= 32)
-            & (r_ratio <= 0.42)
-            & ((b - g) >= 14.0)
-        )
-        seed = muted_seed
-        if int(np.count_nonzero(muted_seed)) >= 3000:
-            s_min = max(135, int(np.percentile(ss[muted_seed], 10)) - 10)
-            r_cap = min(0.44, float(np.median(r_ratio[muted_seed])) + 0.09)
-        else:
-            s_min = 165
-            r_cap = 0.27
+    ocean = (
+        _extract_ocean(strict_seed, 165, 0.27)
+        if int(np.count_nonzero(strict_seed)) >= 3000
+        else np.zeros((fh, fw), dtype=np.uint8)
+    )
+    strict_area = int(np.count_nonzero(ocean))
+    # 1723980：明亮晴海（med_v > 125）早退；暗夜/阴天（<= 125）允许 muted_seed 找回远海雾霾深水。
+    strict_med_v = float(np.median(vv[strict_seed])) if strict_area >= 20000 else 0.0
+    if strict_area >= 20000 and strict_med_v > 125.0:
+        return ocean
 
-    bg_diff = b - g
-    seed_vs = vv[seed]
-    seed_bgs = bg_diff[seed]
-    fh, fw = bgr.shape[:2]
-    if seed_vs.size >= 3000:
-        med_v = float(np.median(seed_vs))
-        med_bg = float(np.median(seed_bgs))
-        v_floor = max(32.0, min(95.0, med_v * 0.65))
-        # 上游 9a37876：排除夜海异常高亮荧光蓝浪花带，防止浪网暗孔被闭运算/填孔误吞为鱼影。
-        glow_surf = (
-            (hh >= 95)
-            & (hh <= 118)
-            & (ss >= 140)
-            & (vv >= med_v + 38.0)
-            & (bg_diff >= med_bg + 16.0)
-        )
-    else:
-        v_floor = 48.0
-        glow_surf = np.zeros((fh, fw), dtype=bool)
-
-    if int(np.count_nonzero(glow_surf)) >= 400:
-        surf_u8 = cv2.dilate(
-            glow_surf.astype(np.uint8) * 255,
-            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)),
-        )
-        not_surf = surf_u8 == 0
-    else:
-        not_surf = np.ones((fh, fw), dtype=bool)
-
-    # 收紧 hh >= 93 与 B - G >= 12，排除浅滩绿色珊瑚（H=92, B-G=8）。
-    core = (
+    muted_seed = (
         (hh >= 93)
         & (hh <= 122)
-        & (ss >= s_min)
-        & (vv >= v_floor)
-        & (r_ratio <= r_cap)
-        & (bg_diff >= 12.0)
-        & not_surf
-    ).astype(np.uint8) * 255
-
-    core = cv2.morphologyEx(
-        core, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+        & (ss >= 140)
+        & (vv >= 32)
+        & (r_ratio <= 0.42)
+        & (bg_diff >= 14.0)
     )
+    if int(np.count_nonzero(muted_seed)) >= max(3000, int(strict_area * 1.6)):
+        s_min_m = max(135, int(np.percentile(ss[muted_seed], 10)) - 10)
+        r_cap_m = min(0.44, float(np.median(r_ratio[muted_seed])) + 0.09)
+        muted_ocean = _extract_ocean(muted_seed, s_min_m, r_cap_m)
+        if int(np.count_nonzero(muted_ocean)) >= max(20000, strict_area * 2):
+            return cv2.bitwise_or(ocean, muted_ocean)
+        if strict_area == 0:
+            ocean = muted_ocean
+            strict_area = int(np.count_nonzero(ocean))
 
-    num, labels, stats, _ = cv2.connectedComponentsWithStats(core)
-    ocean = np.zeros_like(core)
-    for lbl in range(1, num):
-        if stats[lbl, cv2.CC_STAT_AREA] >= 8000:
-            ocean[labels == lbl] = 255
-
-    ocean = cv2.morphologyEx(
-        ocean, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (31, 31))
-    )
-    ocean[~not_surf] = 0
-
-    # Fill enclosed interior holes (fish shadows, reticles, small wave foam / moon spots),
-    # without swallowing dark lacy pockets enclosed by glowing surf bands.
-    inv = cv2.bitwise_not(ocean)
-    num_h, lbl_h, st_h, _ = cv2.connectedComponentsWithStats(inv)
-    for lbl in range(1, num_h):
-        if st_h[lbl, cv2.CC_STAT_AREA] <= 28000:
-            x, y, bw, bh, _ = st_h[lbl]
-            if x > 0 and y > 0 and x + bw < fw and y + bh < fh:
-                if float(np.mean(~not_surf[lbl_h == lbl])) < 0.25:
-                    ocean[lbl_h == lbl] = 255
+    # a1e62dd：暗夜/阴天外海部分雾霾（R/B 0.27..0.34）补回，严格限定 H∈[100,122], S>=165, B-G>=20。
+    if strict_area >= 20000 and strict_med_v <= 125.0:
+        dark_haze_ext = (
+            (ocean == 0)
+            & (hh >= 100)
+            & (hh <= 122)
+            & (ss >= 165)
+            & (vv >= 32)
+            & (vv <= min(105.0, strict_med_v + 10.0))
+            & (r_ratio <= 0.34)
+            & (bg_diff >= 20.0)
+        )
+        if int(np.count_nonzero(dark_haze_ext)) >= 25000:
+            merged_seed = strict_seed | dark_haze_ext
+            r_cap_dh = min(0.36, max(0.30, float(np.median(r_ratio[merged_seed])) + 0.08))
+            dh_ocean = _extract_ocean(merged_seed, 165, r_cap_dh)
+            if int(np.count_nonzero(dh_ocean)) >= max(strict_area + 25000, int(strict_area * 1.25)):
+                return cv2.bitwise_or(ocean, dh_ocean)
 
     # 上游 b91601d + 5692c3a：黄昏/极晚霞海面回退（dusk_core / bright_dusk_core / plum_core）。
     # 物理门控：必须存在 >=5% 的暖红/晚霞光照上下文（R - B >= 22, R >= 75），防止纯冷色夜晚干沙滩
     # （BGR≈(95,89,88), S≈22）、暗色广场（52,42,34）或月光雪地河流被误分割为黄昏海面。
-    strict_area = int(np.count_nonzero(ocean))
     has_warm_sunset_ctx = (
         strict_area < 20000
         and float(np.mean(((r - b) >= 22.0) & (r >= 75.0))) >= 0.05
@@ -371,7 +464,9 @@ def segment_open_ocean(bgr: np.ndarray) -> np.ndarray:
         dusk_ocean = np.zeros_like(dusk_core)
         for lbl in range(1, num_d):
             if st_d[lbl, cv2.CC_STAT_AREA] >= 12000:
-                dusk_ocean[lbl_d == lbl] = 255
+                cm = lbl_d == lbl
+                if float(np.median(bg_diff[cm])) >= 7.5:
+                    dusk_ocean[cm] = 255
         if int(np.count_nonzero(dusk_ocean)) >= max(20000, strict_area * 2):
             dusk_ocean = cv2.morphologyEx(
                 dusk_ocean, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25))
@@ -413,7 +508,9 @@ def segment_open_ocean(bgr: np.ndarray) -> np.ndarray:
         for lbl in range(1, num_bd):
             x, y, bw, bh, area = st_bd[lbl]
             if area >= 20000 and (x <= 4 or y <= 4 or x + bw >= fw - 4 or y + bh >= fh - 4):
-                bright_dusk_ocean[lbl_bd == lbl] = 255
+                cm = lbl_bd == lbl
+                if float(np.median(bg_diff[cm])) >= 7.5:
+                    bright_dusk_ocean[cm] = 255
         if int(np.count_nonzero(bright_dusk_ocean)) >= max(25000, strict_area * 2):
             bright_dusk_ocean = cv2.morphologyEx(
                 bright_dusk_ocean, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25))
@@ -1554,6 +1651,7 @@ def detect_fish_shadows(
     max_y: int = 575,
     player_xy: tuple[float, float] = PLAYER_SCREEN_CENTER,
     use_yolo: bool = True,
+    exclude_xy: tuple[float, float] | None = None,
 ) -> list[FishShadow]:
     """Detect dark navy-indigo fish silhouettes & schools across varying time-of-day lighting.
 
@@ -1569,6 +1667,18 @@ def detect_fish_shadows(
     h, w = bgr.shape[:2]
     ocean = segment_open_ocean(bgr) if ocean_mask is None else ocean_mask
     hud = build_hud_mask(h, w)
+    if exclude_xy is not None:
+        # 8611a7e：瞄准期间屏蔽活跃抛竿落点及其发光光晕，防止暗夜海面自追假鱼影。
+        cv2.ellipse(
+            hud,
+            (int(round(exclude_xy[0])), int(round(exclude_xy[1]))),
+            (78, 54),
+            0.0,
+            0.0,
+            360.0,
+            255,
+            -1,
+        )
     hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
 
     b = bgr[:, :, 0].astype(np.float32)
@@ -1644,15 +1754,21 @@ def detect_fish_shadows(
     )
     num, labels, stats, _ = cv2.connectedComponentsWithStats(grouped)
 
-    # 上游 c68f9d0：剔除接触岸边 <= 3px 的路灯/花盆/岸墙/礁石连续倒影。
-    unclipped_dark = ocean_px & ((v_drop >= 12.0) | (g_drop >= 12.0))
+    # 77ec3f1：16 灰阶跌落 + 按候选自身像素 raw_mask 查询，避免平缓近岸礁坡把离岸真鱼误连到岸边。
+    unclipped_dark = ocean_px & ((v_drop >= 16.0) | (g_drop >= 16.0))
     _, dark_labels, _, _ = cv2.connectedComponentsWithStats(unclipped_dark.astype(np.uint8))
     shore_edge_mask = dist_from_shore <= 3.0
     shore_touch_cache: dict[int, bool] = {}
 
-    def _is_shore_attached_shadow(bx: int, by: int, bbw: int, bbh: int) -> bool:
+    def _is_shore_attached_shadow(
+        bx: int,
+        by: int,
+        bbw: int,
+        bbh: int,
+        raw_mask: np.ndarray | None = None,
+    ) -> bool:
         patch = dark_labels[by : by + bbh, bx : bx + bbw]
-        nonzero = patch[patch > 0]
+        nonzero = patch[raw_mask & (patch > 0)] if raw_mask is not None else patch[patch > 0]
         if nonzero.size == 0:
             return False
         u_lbls, counts = np.unique(nonzero, return_counts=True)
@@ -1678,7 +1794,7 @@ def detect_fish_shadows(
         raw_px = int(np.sum(sub_raw))
         if raw_px < 75 or raw_px > 4500:
             continue
-        if _is_shore_attached_shadow(int(x), int(y), int(bw), int(bh)):
+        if _is_shore_attached_shadow(int(x), int(y), int(bw), int(bh), sub_raw):
             continue
         ys, xs = np.nonzero(sub_raw)
         cx = x + float(np.mean(xs))
@@ -1686,6 +1802,9 @@ def detect_fish_shadows(
         peak_dg = float(np.percentile(g_drop[y + ys, x + xs], 90))
         peak_rel = float(np.percentile(g_rel_drop[y + ys, x + xs], 90))
         med_dh = float(np.median(h_shift[y + ys, x + xs]))
+        # a1e62dd：剔除落入发光亮浪兜（远亮于开阔深海中位亮度 +25）的伪暗影。
+        if float(np.median(vv[y + ys, x + xs])) > ocean_v_med + 25.0:
+            continue
         shore_d = float(dist_from_shore[int(round(cy)), int(round(cx))])
         pad_r = max(28, int(max(bw, bh) * 0.55) + 14)
         rxs = np.clip(np.round(cx + pad_r * ring_cos).astype(int), 0, w - 1)
@@ -1729,9 +1848,9 @@ def detect_fish_shadows(
         search_day[max_y:, :] = False
     day_px = (
         search_day
-        & (v_drop >= 16.0)
+        & (v_drop >= 16.0 * dark_scale)
         & (v_rel_drop >= 0.15)
-        & (g_drop >= 13.0)
+        & (g_drop >= 10.0 * dark_scale)
         & (g_rel_drop >= 0.14)
         & (hh >= 85.0)
         & (hh <= 130.0)
@@ -1755,7 +1874,7 @@ def detect_fish_shadows(
             raw_px = int(np.sum(sub_raw))
             if raw_px < 80 or raw_px > 5000:
                 continue
-            if _is_shore_attached_shadow(int(x), int(y), int(bw), int(bh)):
+            if _is_shore_attached_shadow(int(x), int(y), int(bw), int(bh), sub_raw):
                 continue
             ys, xs = np.nonzero(sub_raw)
             cx = x + float(np.mean(xs))
@@ -1771,7 +1890,13 @@ def detect_fish_shadows(
             ring_g_p25 = float(np.percentile(g[rys, rxs], 25))
             dv25 = ring_v_p25 - body_v
             dg25 = ring_g_p25 - body_g
-            if dv25 < 22.0 or dg25 < 20.0 or (dv25 / max(ring_v_p25, 1.0)) < 0.19:
+            min_dg25 = min(20.0 * dark_scale, max(8.0, 0.17 * ring_g_p25))
+            if (
+                dv25 < 22.0 * dark_scale
+                or dg25 < min_dg25
+                or (dv25 / max(ring_v_p25, 1.0)) < 0.19
+                or (dg25 / max(ring_g_p25, 1.0)) < 0.17
+            ):
                 continue
             if any(float(np.hypot(existing.cx - cx, existing.cy - cy)) <= 45.0 for existing in candidates):
                 continue
@@ -1795,6 +1920,12 @@ def detect_fish_shadows(
     search_gold[:105, :] = False
     if max_y < h:
         search_gold[max_y:, :] = False
+    # d82aff3：涉水浅海草时挖除角色自身与头顶黄色名牌/称号矩形，防误检为金边鱼。
+    px_i, py_i = int(round(px0)), int(round(py0))
+    search_gold[
+        max(0, py_i - 145) : min(h, py_i + 45),
+        max(0, px_i - 48) : min(w, px_i + 48),
+    ] = False
     rb_diff = r - b
     gb_diff = g - b
     gold_px = (
@@ -1833,14 +1964,14 @@ def detect_fish_shadows(
             rys = np.clip(np.round(cy + pad_r * ring_sin).astype(int), 0, h - 1)
             if float(np.mean(ocean[rys, rxs] > 0)) < 0.65:
                 continue
-            # Ensure the surrounding ring is genuinely cool blue/cyan water, not warm sunset shore/sand.
-            if float(np.mean(rb_diff[rys, rxs])) > -18.0:
+            # 18f2711：中位数抗离群亮点，合并半径放宽至 55px（保留本地 hh>=10 暖日落金边）。
+            if float(np.median(rb_diff[rys, rxs])) > -18.0:
                 continue
 
             # Merge with an overlapping dark-body fish shadow if both interior and gold rim matched.
             merged = False
             for idx, existing in enumerate(candidates):
-                if float(np.hypot(existing.cx - cx, existing.cy - cy)) <= 45.0:
+                if float(np.hypot(existing.cx - cx, existing.cy - cy)) <= 55.0:
                     ex0, ey0, ebw, ebh = existing.box
                     nx0 = min(ex0, int(x))
                     ny0 = min(ey0, int(y))
@@ -1899,9 +2030,9 @@ def detect_fish_shadows(
         )
         dusk_dark_px = (
             search_dusk
-            & (ocean_r_med >= 0.90)
+            & (ocean_r_med >= 0.68)
             & (v_drop >= 10.0)
-            & (br_boost >= 10.0)
+            & ((br_boost >= 10.0) | (v_drop >= 16.0))
             & (vv >= 30.0)
             & (vv <= 95.0)
             & ((r - b) <= 18.0)
@@ -1934,6 +2065,7 @@ def detect_fish_shadows(
                 if not (
                     (peak_s >= 24.0 and peak_br >= 10.0)
                     or (ocean_r_med >= 0.90 and peak_br >= 14.0 and peak_dv >= 12.0)
+                    or (ocean_r_med >= 0.68 and peak_dv >= 18.0)
                 ):
                     continue
                 pad_r = max(28, int(max(bw, bh) * 0.55) + 14)
@@ -1954,7 +2086,11 @@ def detect_fish_shadows(
                     and (body_br - ring_br_p75) >= 10.0
                     and (ring_v_p25 - body_v) >= 8.0
                 )
-                if not (ok_cool or ok_plum):
+                ok_slate_dark = ocean_r_med >= 0.68 and (
+                    ((ring_v_p25 - body_v) >= 15.0 and (body_br - ring_br_p75) >= 2.0)
+                    or (ring_v_p25 - body_v) >= 20.0
+                )
+                if not (ok_cool or ok_plum or ok_slate_dark):
                     continue
                 if any(float(np.hypot(existing.cx - cx, existing.cy - cy)) <= 45.0 for existing in candidates):
                     continue
@@ -2041,12 +2177,28 @@ def detect_fish_shadows(
                 peak_db = float(np.percentile(b_boost[y + ys, x + xs], 90))
                 if peak_dv < 10.0 or peak_db < 10.0:
                     continue
-                if float(np.percentile(v_grad[y + ys, x + xs], 90)) < 26.0:
+                grad_p90 = float(np.percentile(v_grad[y + ys, x + xs], 90))
+                if grad_p90 < 26.0:
                     continue
-                if float(np.median(h_shift_rim[y + ys, x + xs])) > 1.0:
+                # d82aff3：低填充细波纹（<6%）需更高菲涅尔边缘梯度（>=56）。
+                if (raw_px / max(float(bw * bh), 1.0)) < 0.06 and grad_p90 < 56.0:
+                    continue
+                # 77ec3f1：真水下鱼影亮边偏青/中性（<=+0.05），月光水面波纹偏靛蓝（>=+0.07）。
+                if float(np.median(h_shift_rim[y + ys, x + xs])) > 0.05:
                     continue
                 if float(np.median(ss[y + ys, x + xs])) < 105.0:
                     continue
+                # 77ec3f1：较亮月光夜海（ocean_v_med >= 70）追加梯度 p95 与 sigma=3 高通 p98 拒光滑涌浪。
+                if ocean_v_med >= 70.0:
+                    sub_vg_box = v_grad[y : y + bh, x : x + bw]
+                    if float(np.percentile(sub_vg_box, 95)) < 35.0:
+                        continue
+                    py0_b, py1_b = max(0, y - 8), min(h, y + bh + 8)
+                    px0_b, px1_b = max(0, x - 8), min(w, x + bw + 8)
+                    v_blur = cv2.GaussianBlur(vv[py0_b:py1_b, px0_b:px1_b], (0, 0), 3.0)
+                    v_hp = vv[y : y + bh, x : x + bw] - v_blur[y - py0_b : y - py0_b + bh, x - px0_b : x - px0_b + bw]
+                    if float(np.percentile(v_hp, 98)) < 7.0:
+                        continue
                 # 拒绝高红抬升白沫/浪花（如 ΔR>=14），保留真夜海亮青/中性菲涅尔边。
                 if float(np.median(r_ratio[y + ys, x + xs])) > (ocean_r_med + 0.042):
                     continue
@@ -2058,10 +2210,9 @@ def detect_fish_shadows(
                     continue
                 ring_v = vv[rys[oc_ring_mask], rxs[oc_ring_mask]]
                 ring_v_p75 = float(np.percentile(ring_v, 75))
-                ring_v_p90 = float(np.percentile(ring_v, 90))
                 body_v_p90 = float(np.percentile(vv[y + ys, x + xs], 90))
                 body_v_p50 = float(np.percentile(vv[y + ys, x + xs], 50))
-                if ring_v_p90 > ocean_v_med + 20.0:
+                if ring_v_p75 > ocean_v_med + 16.0:
                     continue
                 if (body_v_p90 - ring_v_p75) < 8.5 or (body_v_p50 - float(np.median(ring_v))) < 4.5:
                     continue
@@ -2190,7 +2341,24 @@ def detect_fish_shadows(
             min_box_water_ratio=0.35,
             player_xy=player_xy,
         )
+        if exclude_xy is not None and yolo_hits:
+            # 先于 merge_fish_shadows 过滤落点光晕内的假 ONNX 框，避免去重时吞掉邻近合法鱼影。
+            ex0, ey0 = float(exclude_xy[0]), float(exclude_xy[1])
+            yolo_hits = [
+                c
+                for c in yolo_hits
+                if ((c.cx - ex0) / 78.0) ** 2 + ((c.cy - ey0) / 54.0) ** 2 > 1.0
+            ]
         candidates = merge_fish_shadows(candidates, yolo_hits, dist_px=42.0)
+
+    if exclude_xy is not None and candidates:
+        # 兜底过滤各分支中与活跃落点光晕重叠的候选，避免自追。
+        ex0, ey0 = float(exclude_xy[0]), float(exclude_xy[1])
+        candidates = [
+            c
+            for c in candidates
+            if ((c.cx - ex0) / 78.0) ** 2 + ((c.cy - ey0) / 54.0) ** 2 > 1.0
+        ]
 
     # Prefer closer, well-positioned targets within castable range.
     candidates.sort(key=lambda c: c.dist_to_player - min(c.area_px, 1800) * 0.04)
@@ -2353,6 +2521,8 @@ class CoastalVision:
     def __init__(self, image_root: Path = RESOURCE / "image" / "fishing"):
         self._image_root = image_root
         self._bobber_templates: list[tuple[str, float, np.ndarray]] = []
+        self._bobber_templates_half: list[tuple[str, float, np.ndarray]] = []
+        self._last_bobber_scale: float | None = None
         self._load_templates()
 
     def _load_gray(self, filename: str) -> np.ndarray | None:
@@ -2381,11 +2551,121 @@ class CoastalVision:
                 else:
                     interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC
                     scaled = cv2.resize(base, (sw, sh), interpolation=interp)
-                self._bobber_templates.append((name, scale, np.ascontiguousarray(scaled)))
+                scaled_c = np.ascontiguousarray(scaled)
+                self._bobber_templates.append((name, scale, scaled_c))
+                hw = max(5, int(round(sw * 0.5)))
+                hh = max(5, int(round(sh * 0.5)))
+                half = cv2.resize(scaled_c, (hw, hh), interpolation=cv2.INTER_AREA)
+                self._bobber_templates_half.append((name, scale, np.ascontiguousarray(half)))
 
     @property
     def reticle_ready(self) -> bool:
         return bool(self._bobber_templates)
+
+    def _match_bobber_in_crop(
+        self,
+        hp_crop: np.ndarray,
+        ox: int,
+        oy: int,
+        best: tuple[float, float, int, int] | None = None,
+        *,
+        fast_scale: float | None = None,
+    ) -> tuple[float, float, int, int] | None:
+        ch, cw = hp_crop.shape[:2]
+        templates = self._bobber_templates
+        if fast_scale is not None:
+            near = [t for t in templates if abs(t[1] - fast_scale) <= 0.14]
+            rest = [t for t in templates if abs(t[1] - fast_scale) > 0.14]
+            for _, scale, tpl in near:
+                th, tw = tpl.shape[:2]
+                if ch < th or cw < tw:
+                    continue
+                res = cv2.matchTemplate(hp_crop, tpl, cv2.TM_CCOEFF_NORMED)
+                _, mv, _, ml = cv2.minMaxLoc(res)
+                score = float(mv)
+                if best is None or score > best[0]:
+                    best = (score, scale, ox + int(ml[0]) + tw // 2, oy + int(ml[1]) + th // 2)
+            if best is not None and best[0] >= max(_BOBBER_MATCH_THRESHOLD + 0.12, 0.72):
+                return best
+            templates = rest
+        for _, scale, tpl in templates:
+            th, tw = tpl.shape[:2]
+            if ch < th or cw < tw:
+                continue
+            res = cv2.matchTemplate(hp_crop, tpl, cv2.TM_CCOEFF_NORMED)
+            _, mv, _, ml = cv2.minMaxLoc(res)
+            score = float(mv)
+            if best is None or score > best[0]:
+                best = (score, scale, ox + int(ml[0]) + tw // 2, oy + int(ml[1]) + th // 2)
+        return best
+
+    def _classify_bobber_ring(
+        self,
+        hsv_roi: np.ndarray,
+        ox: int,
+        oy: int,
+        score: float,
+        scale: float,
+        cx: int,
+        cy: int,
+    ) -> CastReticle | None:
+        """向量化椭圆环连续性判定（cbb3c92）；严守 vals >= 145.0 & cov >= 0.82 防虚线假命中。"""
+        rh, rw = hsv_roi.shape[:2]
+        lx = cx - ox
+        ly = cy - oy
+        ry_center_l = ly + int(round(8.0 * scale))
+        v = hsv_roi[:, :, 2].astype(np.float32)
+        s = hsv_roi[:, :, 1].astype(np.float32)
+        ring_map = np.clip(v - 0.35 * s, 0.0, 255.0)
+        best_ring: dict[str, float | int] | None = None
+        rx_lo = max(36, int(round(48.0 * scale)))
+        rx_hi = min(92, int(round(72.0 * scale)))
+        dr_vec = np.array([-2.0, -1.0, 0.0, 1.0, 2.0], dtype=np.float32)[:, None]
+        cos_row = _ELLIPSE_COS[None, :]
+        sin_row = _ELLIPSE_SIN[None, :]
+        for rx in range(rx_lo, rx_hi, 2):
+            x2 = np.clip(np.round(lx + (rx + dr_vec) * cos_row).astype(np.intp), 0, rw - 1)
+            xi = np.clip(np.round(lx + rx * 0.72 * _ELLIPSE_COS).astype(np.intp), 0, rw - 1)
+            for aspect in (0.48, 0.56, 0.64, 0.72, 0.80):
+                ry = rx * aspect
+                y2 = np.clip(
+                    np.round(ry_center_l + (ry + dr_vec * aspect) * sin_row).astype(np.intp),
+                    0,
+                    rh - 1,
+                )
+                vals = ring_map[y2, x2].max(axis=0)
+                yi = np.clip(np.round(ry_center_l + ry * 0.72 * _ELLIPSE_SIN).astype(np.intp), 0, rh - 1)
+                contrast = vals - ring_map[yi, xi]
+                mean_c = float(np.mean(contrast))
+                if best_ring is None or mean_c > best_ring["mean_c"]:
+                    on = (contrast >= 32.0) & (vals >= 145.0)
+                    cov72 = float(np.mean(on))
+                    tr = int(np.sum(on != np.roll(on, 1)))
+                    best_ring = {
+                        "mean_c": mean_c,
+                        "cov72": cov72,
+                        "tr": tr,
+                        "p50": float(np.percentile(contrast, 50)),
+                    }
+        if best_ring is not None and best_ring["cov72"] >= 0.30 and best_ring["mean_c"] >= 22.0:
+            p_v = v[max(0, ly - 12) : min(rh, ly + 13), max(0, lx - 12) : min(rw, lx + 13)]
+            p_s = s[max(0, ly - 12) : min(rh, ly + 13), max(0, lx - 12) : min(rw, lx + 13)]
+            ib = int(np.sum((p_v >= 200.0) & (p_s <= 130.0)))
+            tr = int(best_ring["tr"])
+            cov = float(best_ring["cov72"])
+            p50 = float(best_ring["p50"])
+            is_hit = (cov >= 0.82 and tr <= 10) or (tr <= 10 and ib >= 170 and p50 >= 65.0)
+            self._last_bobber_scale = scale
+            return CastReticle(
+                state="hit" if is_hit else "miss",
+                cx=cx,
+                cy=cy + int(round(8.0 * scale)),
+                score=score,
+                coverage=cov,
+                transitions=tr,
+                inner_bright=ib,
+            )
+        return None
 
     def detect_cast_reticle(
         self,
@@ -2395,94 +2675,90 @@ class CoastalVision:
     ) -> CastReticle | None:
         """Locate the held-LMB fishing cast reticle and classify `"hit"`, `"miss"`, or `"red"`.
 
-        When `hint_xy` is supplied during active reticle tracking, searches a `380×300` local ROI
-        first (~6-8× faster) and transparently falls back to the full frame on miss.
+        Uses local crop fast-path (`hint_xy`) and full-frame 0.5x coarse-to-fine matching (`cbb3c92`)
+        while preserving strict `vals >= 145.0` & `cov >= 0.82` ring classification.
         """
         h, w = bgr.shape[:2]
         hud = build_hud_mask(h, w)
+
+        # 快速路径 A：已知上一帧落点时仅在局部 380×300 裁剪区做 HSV + 高通 + 尺度优先匹配。
+        if self._bobber_templates and hint_xy is not None:
+            hx, hy = int(round(hint_xy[0])), int(round(hint_xy[1]))
+            x0, y0 = max(0, hx - 190), max(0, hy - 150)
+            x1, y1 = min(w, hx + 190), min(h, hy + 150)
+            if (x1 - x0) >= 80 and (y1 - y0) >= 80:
+                sub_bgr = bgr[y0:y1, x0:x1]
+                sub_hsv = cv2.cvtColor(sub_bgr, cv2.COLOR_BGR2HSV)
+                sub_hp = whiteness_highpass(sub_bgr, hsv=sub_hsv)
+                sub_hp[hud[y0:y1, x0:x1] > 0] = 0
+                local_best = self._match_bobber_in_crop(
+                    sub_hp, x0, y0, fast_scale=self._last_bobber_scale
+                )
+                if local_best is not None and local_best[0] >= _BOBBER_MATCH_THRESHOLD:
+                    score, scale, cx, cy = local_best
+                    if (cx - x0) >= 95 and (x1 - cx) >= 95 and (cy - y0) >= 95 and (y1 - cy) >= 95:
+                        hit_ret = self._classify_bobber_ring(sub_hsv, x0, y0, score, scale, cx, cy)
+                    else:
+                        rx0, ry0 = max(0, cx - 105), max(0, cy - 105)
+                        rx1, ry1 = min(w, cx + 105), min(h, cy + 105)
+                        ring_hsv = cv2.cvtColor(bgr[ry0:ry1, rx0:rx1], cv2.COLOR_BGR2HSV)
+                        hit_ret = self._classify_bobber_ring(ring_hsv, rx0, ry0, score, scale, cx, cy)
+                    if hit_ret is not None:
+                        return hit_ret
+
         hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
 
-        # 1. High-pass bobber template match + elliptical ring continuity check.
+        # 1. 全帧 0.5x 由粗到精高通浮漂模板匹配 + 向量化椭圆环连续性判定。
         if self._bobber_templates:
-            hp = whiteness_highpass(bgr)
+            hp = whiteness_highpass(bgr, hsv=hsv)
             hp[hud > 0] = 0
-
-            def _scan_templates(x0: int, y0: int, x1: int, y1: int) -> tuple[float, float, int, int] | None:
-                patch = hp[y0:y1, x0:x1]
-                ph, pw = patch.shape[:2]
-                local_best: tuple[float, float, int, int] | None = None
-                for _, scale, tpl in self._bobber_templates:
-                    th, tw = tpl.shape[:2]
-                    if ph < th or pw < tw:
-                        continue
-                    res = cv2.matchTemplate(patch, tpl, cv2.TM_CCOEFF_NORMED)
-                    _, mv, _, ml = cv2.minMaxLoc(res)
-                    score = float(mv)
-                    if local_best is None or score > local_best[0]:
-                        local_best = (score, scale, x0 + int(ml[0]) + tw // 2, y0 + int(ml[1]) + th // 2)
-                return local_best
-
             best: tuple[float, float, int, int] | None = None
-            if hint_xy is not None:
-                hx, hy = int(round(hint_xy[0])), int(round(hint_xy[1]))
-                rx0, ry0 = max(0, hx - 190), max(0, hy - 150)
-                rx1, ry1 = min(w, hx + 190), min(h, hy + 150)
-                if (rx1 - rx0) >= 80 and (ry1 - ry0) >= 80:
-                    cand = _scan_templates(rx0, ry0, rx1, ry1)
-                    if cand is not None and cand[0] >= _BOBBER_MATCH_THRESHOLD:
-                        best = cand
-            if best is None:
-                best = _scan_templates(0, 0, w, h)
+            if self._bobber_templates_half and h >= 120 and w >= 120:
+                hp_half = cv2.resize(hp, (w // 2, h // 2), interpolation=cv2.INTER_AREA)
+                hh_img, hw_img = hp_half.shape[:2]
+                sx = w / float(hw_img)
+                sy = h / float(hh_img)
+                peaks: list[tuple[float, int, int]] = []
+                coarse_floor = _BOBBER_MATCH_THRESHOLD - 0.16
+                for idx_t, (_, _, tpl_h) in enumerate(self._bobber_templates_half):
+                    if len(self._bobber_templates_half) >= 12 and (idx_t % 2 == 1):
+                        continue
+                    th, tw = tpl_h.shape[:2]
+                    if hh_img < th or hw_img < tw:
+                        continue
+                    res_h = cv2.matchTemplate(hp_half, tpl_h, cv2.TM_CCOEFF_NORMED)
+                    _, mv, _, ml = cv2.minMaxLoc(res_h)
+                    if float(mv) >= coarse_floor:
+                        peaks.append(
+                            (
+                                float(mv),
+                                int(round((int(ml[0]) + tw * 0.5) * sx)),
+                                int(round((int(ml[1]) + th * 0.5) * sy)),
+                            )
+                        )
+                peaks.sort(key=lambda item: item[0], reverse=True)
+                chosen: list[tuple[int, int]] = []
+                for _, px, py in peaks:
+                    if all(abs(px - ox) > 28 or abs(py - oy) > 28 for ox, oy in chosen):
+                        chosen.append((px, py))
+                        if len(chosen) >= 4:
+                            break
+                for px, py in chosen:
+                    x0, y0 = max(0, px - 52), max(0, py - 52)
+                    x1, y1 = min(w, px + 52), min(h, py + 52)
+                    best = self._match_bobber_in_crop(hp[y0:y1, x0:x1], x0, y0, best)
+                if best is None or best[0] < _BOBBER_MATCH_THRESHOLD:
+                    best = self._match_bobber_in_crop(hp, 0, 0)
+            else:
+                best = self._match_bobber_in_crop(hp, 0, 0)
 
             if best is not None and best[0] >= _BOBBER_MATCH_THRESHOLD:
                 score, scale, cx, cy = best
-                ry_center = cy + int(round(8.0 * scale))
-                v = hsv[:, :, 2].astype(np.float32)
-                s = hsv[:, :, 1].astype(np.float32)
-                ring_map = np.clip(v - 0.35 * s, 0.0, 255.0)
-                best_ring: dict[str, float | int] | None = None
-                rx_lo = max(36, int(round(48.0 * scale)))
-                rx_hi = min(92, int(round(72.0 * scale)))
-                for rx in range(rx_lo, rx_hi, 2):
-                    for aspect in (0.48, 0.56, 0.64, 0.72, 0.80):
-                        ry = rx * aspect
-                        vals = np.zeros(72, dtype=np.float32)
-                        for dr in (-2, -1, 0, 1, 2):
-                            x2 = np.clip(np.round(cx + (rx + dr) * _ELLIPSE_COS).astype(int), 0, w - 1)
-                            y2 = np.clip(np.round(ry_center + (ry + dr * aspect) * _ELLIPSE_SIN).astype(int), 0, h - 1)
-                            vals = np.maximum(vals, ring_map[y2, x2])
-                        xi = np.clip(np.round(cx + rx * 0.72 * _ELLIPSE_COS).astype(int), 0, w - 1)
-                        yi = np.clip(np.round(ry_center + ry * 0.72 * _ELLIPSE_SIN).astype(int), 0, h - 1)
-                        contrast = vals - ring_map[yi, xi]
-                        mean_c = float(np.mean(contrast))
-                        if best_ring is None or mean_c > best_ring["mean_c"]:
-                            on = (contrast >= 32.0) & (vals >= 145.0)
-                            cov72 = float(np.mean(on))
-                            tr = int(np.sum(on != np.roll(on, 1)))
-                            best_ring = {
-                                "mean_c": mean_c,
-                                "cov72": cov72,
-                                "tr": tr,
-                                "p50": float(np.percentile(contrast, 50)),
-                            }
-
-                if best_ring is not None and best_ring["cov72"] >= 0.30 and best_ring["mean_c"] >= 22.0:
-                    p_v = v[max(0, cy - 12) : min(h, cy + 13), max(0, cx - 12) : min(w, cx + 13)]
-                    p_s = s[max(0, cy - 12) : min(h, cy + 13), max(0, cx - 12) : min(w, cx + 13)]
-                    ib = int(np.sum((p_v >= 200.0) & (p_s <= 130.0)))
-                    tr = int(best_ring["tr"])
-                    cov = float(best_ring["cov72"])
-                    p50 = float(best_ring["p50"])
-                    is_hit = (cov >= 0.82 and tr <= 10) or (tr <= 10 and ib >= 170 and p50 >= 65.0)
-                    return CastReticle(
-                        state="hit" if is_hit else "miss",
-                        cx=cx,
-                        cy=ry_center,
-                        score=score,
-                        coverage=cov,
-                        transitions=tr,
-                        inner_bright=ib,
-                    )
+                rx0, ry0 = max(0, cx - 105), max(0, cy - 105)
+                rx1, ry1 = min(w, cx + 105), min(h, cy + 105)
+                hit_ret = self._classify_bobber_ring(hsv[ry0:ry1, rx0:rx1], rx0, ry0, score, scale, cx, cy)
+                if hit_ret is not None:
+                    return hit_ret
 
         # 2. Hollow red invalid cast indicator on dry land (rejects solid red lanterns/props).
         red = (
@@ -2548,6 +2824,7 @@ def aim_and_cast_reticle(
     water_segmenter=None,
     fish_detector=None,
     cancel_direction: str | None = None,
+    abort_check=None,
 ) -> AimResult:
     """Hold Left Mouse Button and closed-loop steer the cast reticle onto a fish until solid HIT.
 
@@ -2567,7 +2844,7 @@ def aim_and_cast_reticle(
       castable water watching for solid `hit` on every frame. If no fish is in range after the
       sweep, returns off dry land (`red`) onto valid water before releasing as a safe fallback.
     """
-    from fishing_vision import CENTER_TOAST_ROI, NO_STAMINA_KEYWORDS, set_left_hold
+    from fishing_vision import CENTER_TOAST_ROI, NO_STAMINA_KEYWORDS, retract_cast_and_wait, set_left_hold
     from navigation.controller import relative_camera
     from task_control import task_time
 
@@ -2581,15 +2858,19 @@ def aim_and_cast_reticle(
     target_is_gold = bool(initial_target.is_gold) if initial_target is not None else False
     fish_vx = 0.0
     fish_vy = 0.0
+    vel_samples = 0
     last_fish_at = task_time.monotonic()
     # Verified from live SeizeInput telemetry: ~3.5-4.5 mouse counts per 1280x720 reticle px.
     # Start slightly conservative (3.2) and self-calibrate on observed displacement.
     gain_x = 3.2
     gain_y = 3.2
     prev_ret: CastReticle | None = None
+    last_ret: CastReticle | None = None
     prev_move: tuple[int, int] | None = None
     last_water_ret: tuple[int, int] | None = None
     drop_xy: tuple[int, int] | None = None
+    cached_ocean: np.ndarray | None = None
+    best_ring_diag: tuple[float, int, int] = (0.0, 99, 0)
     clamped_streak = 0
     missing_ret_streak = 0
     on_target_miss_steps = 0
@@ -2597,10 +2878,16 @@ def aim_and_cast_reticle(
     sweep_step = 0
     sweeping = (not strict) and (target_x is None)
     hit_cast = False
+    abort_triggered = False
     abort_logged = False
     cancel_reason = "timeout"
     aim_ticks = 0
     last_frame = runtime.capture()
+
+    def _detect_ret(img: np.ndarray, hint: tuple[float, float] | None = None) -> CastReticle | None:
+        if hint is not None and isinstance(coastal, CoastalVision):
+            return coastal.detect_cast_reticle(img, hint_xy=hint)
+        return coastal.detect_cast_reticle(img)
 
     allow_bg = bool(getattr(runtime, "allow_background", False))
     set_left_hold(adapter, True, allow_background=allow_bg)
@@ -2625,11 +2912,15 @@ def aim_and_cast_reticle(
                 else:
                     hint_xy = (float(prev_ret.cx), float(prev_ret.cy))
 
-            ret = (
-                coastal.detect_cast_reticle(frame, hint_xy=hint_xy)
-                if (hint_xy is not None and isinstance(coastal, CoastalVision))
-                else coastal.detect_cast_reticle(frame)
-            )
+            ret = _detect_ret(frame, hint_xy)
+            last_ret = ret
+            if abort_check is not None:
+                abort_reason = abort_check(frame, ret)
+                if abort_reason:
+                    cancel_reason = str(abort_reason)
+                    abort_triggered = True
+                    abort_logged = True
+                    break
             if ret is None:
                 missing_ret_streak += 1
                 # Only run OCR for zero-stamina toast when reticle failed to appear
@@ -2653,17 +2944,130 @@ def aim_and_cast_reticle(
             if ret.state in ("hit", "miss"):
                 last_water_ret = (ret.cx, ret.cy)
                 drop_xy = (ret.cx, ret.cy)
+                if ret.coverage > best_ring_diag[0] or (
+                    abs(ret.coverage - best_ring_diag[0]) < 0.02 and ret.transitions < best_ring_diag[1]
+                ):
+                    best_ring_diag = (ret.coverage, ret.transitions, ret.inner_bright)
+
+            # 8611a7e + 18f2711：实线命中前置秒放（早于鱼影检测省 ~200ms 防漂离）。
+            # strict 模式下实线环即权威锁定，直接松手不做 post-hit lead_nudge；
+            # stationary 模式保留受限 lead_nudge + 失手一步回退。
+            hit_allowed = True
+            if (
+                strict
+                and quality_policy == "gold_only"
+                and target_x is not None
+                and target_y is not None
+                and math.hypot(ret.cx - target_x, ret.cy - target_y) > 95.0
+            ):
+                hit_allowed = False
+
+            if ret.state == "hit" and hit_allowed:
+                fish_speed_now = math.hypot(fish_vx, fish_vy)
+                should_lead_nudge = False
+                if (
+                    not strict
+                    and lead_nudges_done == 0
+                    and vel_samples >= 2
+                    and (now_t - last_fish_at) <= 0.60
+                    and fish_speed_now >= 32.0
+                    and target_x is not None
+                    and target_y is not None
+                ):
+                    rel_x = ret.cx - target_x
+                    rel_y = ret.cy - target_y
+                    along_v = (rel_x * fish_vx + rel_y * fish_vy) / fish_speed_now
+                    if along_v < 8.0:
+                        should_lead_nudge = True
+
+                if should_lead_nudge and target_x is not None and target_y is not None:
+                    lead_nudges_done += 1
+                    lead_d = min(32.0, fish_speed_now * 0.45)
+                    aim_tx = target_x + (fish_vx / fish_speed_now) * lead_d
+                    aim_ty = target_y + (fish_vy / fish_speed_now) * lead_d
+                    ndx = int(max(-110, min(110, round((aim_tx - ret.cx) * gain_x * 0.75))))
+                    ndy = int(max(-85, min(85, round((aim_ty - ret.cy) * gain_y * 0.75))))
+                    if abs(ndx) >= 16 or abs(ndy) >= 16:
+                        prev_ret = ret
+                        prev_move = (ndx, ndy)
+                        relative_camera(runtime.controller, ndx, ndy)
+                        runtime.sleep(0.065)
+                        post = runtime.capture()
+                        last_frame = post
+                        post_hint = (
+                            ret.cx + ndx / max(gain_x, 1.0),
+                            ret.cy + ndy / max(gain_y, 1.0),
+                        )
+                        post_ret = _detect_ret(post, post_hint)
+                        if post_ret is not None and post_ret.state == "hit":
+                            drop_xy = (post_ret.cx, post_ret.cy)
+                            hit_cast = True
+                            runtime.log(
+                                f"抛竿落点已带提前量实线命中游动鱼影（v={fish_speed_now:.0f}px/s），立即松手抛竿。",
+                                detail=True,
+                            )
+                            break
+                        # 提前量微调失手滑出实线环时立即退回已确认的实线位置。
+                        relative_camera(runtime.controller, -ndx, -ndy)
+                        runtime.sleep(0.065)
+                        back = runtime.capture()
+                        last_frame = back
+                        back_ret = _detect_ret(back, (float(ret.cx), float(ret.cy)))
+                        if back_ret is not None and back_ret.state == "hit":
+                            drop_xy = (back_ret.cx, back_ret.cy)
+                            hit_cast = True
+                            runtime.log(
+                                f"抛竿落点实线命中鱼影（cov={back_ret.coverage:.2f}, tr={back_ret.transitions}），立即松手抛竿。",
+                                detail=True,
+                            )
+                            break
+                        prev_move = None
+                        prev_ret = back_ret
+                        last_ret = back_ret
+                        if back_ret is not None and back_ret.state in ("hit", "miss"):
+                            last_water_ret = (back_ret.cx, back_ret.cy)
+                            drop_xy = (back_ret.cx, back_ret.cy)
+                        continue
+
+                hit_cast = True
+                drop_xy = (ret.cx, ret.cy)
+                runtime.log(
+                    f"抛竿落点实线命中鱼影（cov={ret.coverage:.2f}, tr={ret.transitions}），立即松手抛竿。",
+                    detail=True,
+                )
+                break
 
             # Refresh visible open-water fish shadows & estimate 2D swimming velocity on static camera.
+            # 8611a7e：自定义 water_segmenter 每帧调用不冻结；内置 segment_open_ocean 仅缓存非空掩膜。
             if not sweeping:
+                ret_exclude = (float(ret.cx), float(ret.cy)) if ret.state in ("hit", "miss") else None
                 if fish_detector is None:
-                    ocean = (segment_open_ocean if water_segmenter is None else water_segmenter)(frame)
-                    all_fishes = detect_fish_shadows(frame, ocean_mask=ocean)
+                    if water_segmenter is not None:
+                        ocean = water_segmenter(frame)
+                    else:
+                        if cached_ocean is None:
+                            seg = segment_open_ocean(frame)
+                            if int(np.count_nonzero(seg)) > 0:
+                                cached_ocean = seg
+                            ocean = seg
+                        else:
+                            ocean = cached_ocean
+                    all_fishes = detect_fish_shadows(frame, ocean_mask=ocean, exclude_xy=ret_exclude)
                 elif water_segmenter is not None:
                     ocean = water_segmenter(frame)
-                    all_fishes = fish_detector(frame, ocean_mask=ocean)
+                    raw_det = fish_detector(frame, ocean_mask=ocean)
+                    all_fishes = (
+                        [f for f in raw_det if abs(f.cx - ret_exclude[0]) > 72.0 or abs(f.cy - ret_exclude[1]) > 50.0]
+                        if (ret_exclude is not None and aim_ticks > 1)
+                        else raw_det
+                    )
                 else:
-                    all_fishes = fish_detector(frame)
+                    raw_det = fish_detector(frame)
+                    all_fishes = (
+                        [f for f in raw_det if abs(f.cx - ret_exclude[0]) > 72.0 or abs(f.cy - ret_exclude[1]) > 50.0]
+                        if (ret_exclude is not None and aim_ticks > 1)
+                        else raw_det
+                    )
                 fishes = select_fish_shadows(all_fishes, quality_policy)
                 if fishes:
                     if target_x is not None and target_y is not None:
@@ -2671,6 +3075,7 @@ def aim_and_cast_reticle(
                             target_x, target_y = fishes[0].cx, fishes[0].cy
                             target_is_gold = True
                             fish_vx, fish_vy = 0.0, 0.0
+                            vel_samples = 0
                             last_fish_at = now_t
                         else:
                             nearest = min(
@@ -2682,9 +3087,10 @@ def aim_and_cast_reticle(
                                 if 0.04 <= dt_f <= 0.60:
                                     inst_vx = (nearest.cx - target_x) / dt_f
                                     inst_vy = (nearest.cy - target_y) / dt_f
-                                    if math.hypot(inst_vx, inst_vy) <= 260.0:
+                                    if math.hypot(inst_vx, inst_vy) <= 220.0:
                                         fish_vx = 0.50 * fish_vx + 0.50 * inst_vx
                                         fish_vy = 0.50 * fish_vy + 0.50 * inst_vy
+                                        vel_samples += 1
                                 target_x, target_y = nearest.cx, nearest.cy
                                 target_is_gold = target_is_gold or nearest.is_gold
                                 last_fish_at = now_t
@@ -2692,11 +3098,13 @@ def aim_and_cast_reticle(
                                 target_x, target_y = fishes[0].cx, fishes[0].cy
                                 target_is_gold = fishes[0].is_gold
                                 fish_vx, fish_vy = 0.0, 0.0
+                                vel_samples = 0
                                 last_fish_at = now_t
                     else:
                         target_x, target_y = fishes[0].cx, fishes[0].cy
                         target_is_gold = fishes[0].is_gold
                         fish_vx, fish_vy = 0.0, 0.0
+                        vel_samples = 0
                         last_fish_at = now_t
                 elif (
                     quality_policy == "gold_only"
@@ -2714,84 +3122,30 @@ def aim_and_cast_reticle(
                         if 0.04 <= dt_f <= 0.60:
                             inst_vx = (nearest_any.cx - target_x) / dt_f
                             inst_vy = (nearest_any.cy - target_y) / dt_f
-                            if math.hypot(inst_vx, inst_vy) <= 260.0:
+                            if math.hypot(inst_vx, inst_vy) <= 220.0:
                                 fish_vx = 0.50 * fish_vx + 0.50 * inst_vx
                                 fish_vy = 0.50 * fish_vy + 0.50 * inst_vy
+                                vel_samples += 1
                         target_x, target_y = nearest_any.cx, nearest_any.cy
                         last_fish_at = now_t
                 elif (not strict) and target_x is None:
                     sweeping = True
 
+                # 8611a7e：超过 0.60s 未刷新有效鱼影时衰减陈旧速度，防止惯性漂向空水。
+                if (now_t - last_fish_at) > 0.60:
+                    fish_vx *= 0.4
+                    fish_vy *= 0.4
+                    if math.hypot(fish_vx, fish_vy) < 15.0:
+                        fish_vx, fish_vy = 0.0, 0.0
+                        vel_samples = 0
+
             fish_speed = math.hypot(fish_vx, fish_vy)
             lead_x = 0.0
             lead_y = 0.0
-            if fish_speed >= 22.0 and target_x is not None and target_y is not None:
-                # Predict ~0.55s bobber flight time ahead, capped at 55 px so we stay within lock range.
-                lead_dist = min(55.0, fish_speed * 0.55)
+            if vel_samples >= 2 and fish_speed >= 26.0 and target_x is not None and target_y is not None:
+                lead_dist = min(42.0, fish_speed * 0.45)
                 lead_x = (fish_vx / fish_speed) * lead_dist
                 lead_y = (fish_vy / fish_speed) * lead_dist
-
-            # Instant lock-on: solid glowing ring confirmed!
-            # strict gold_only 模式下，经过远处无关普通鱼影（>95px）时忽略偶发实线命中。
-            hit_allowed = True
-            if (
-                strict
-                and quality_policy == "gold_only"
-                and target_x is not None
-                and target_y is not None
-                and math.hypot(ret.cx - target_x, ret.cy - target_y) > 95.0
-            ):
-                hit_allowed = False
-
-            # If the fish is actively swimming and we only clipped its tail (reticle trails behind
-            # its velocity vector), apply ONE quick lead nudge ahead of its nose before releasing.
-            if ret.state == "hit" and hit_allowed:
-                should_lead_nudge = False
-                if (
-                    lead_nudges_done == 0
-                    and fish_speed >= 28.0
-                    and target_x is not None
-                    and target_y is not None
-                ):
-                    rel_x = ret.cx - target_x
-                    rel_y = ret.cy - target_y
-                    along_v = (rel_x * fish_vx + rel_y * fish_vy) / fish_speed
-                    if along_v < 8.0:
-                        should_lead_nudge = True
-
-                if should_lead_nudge and target_x is not None and target_y is not None:
-                    lead_nudges_done += 1
-                    aim_tx = target_x + lead_x
-                    aim_ty = target_y + lead_y
-                    ndx = int(max(-260, min(260, round((aim_tx - ret.cx) * gain_x * 0.85))))
-                    ndy = int(max(-200, min(200, round((aim_ty - ret.cy) * gain_y * 0.85))))
-                    if abs(ndx) >= 16 or abs(ndy) >= 16:
-                        prev_ret = ret
-                        prev_move = (ndx, ndy)
-                        relative_camera(runtime.controller, ndx, ndy)
-                        runtime.sleep(0.065)
-                        # Verify nudge stayed valid (or release immediately on next frame).
-                        post = runtime.capture()
-                        last_frame = post
-                        post_ret = coastal.detect_cast_reticle(post)
-                        if post_ret is not None and post_ret.state == "hit":
-                            drop_xy = (post_ret.cx, post_ret.cy)
-                            hit_cast = True
-                            runtime.log(
-                                f"抛竿落点已带提前量实线命中游动鱼影（v={fish_speed:.0f}px/s），立即松手抛竿。",
-                                detail=True,
-                            )
-                            break
-                        # If the lead nudge stepped slightly ahead of the solid ring, keep tracking 1 more tick.
-                        continue
-
-                hit_cast = True
-                drop_xy = (ret.cx, ret.cy)
-                runtime.log(
-                    f"抛竿落点实线命中鱼影（cov={ret.coverage:.2f}, tr={ret.transitions}），立即松手抛竿。",
-                    detail=True,
-                )
-                break
 
             # Self-calibrate mouse-delta -> screen-pixel gain and detect max cast-radius clamping.
             if prev_ret is not None and prev_move is not None:
@@ -2868,11 +3222,12 @@ def aim_and_cast_reticle(
                     dx = int(max(-280, min(280, round(off_x * gain_x))))
                     dy = int(max(-220, min(220, round(off_y * gain_y))))
                 else:
-                    scale_boost = 1.05 if ret.state == "red" else 0.88
-                    dx = int(max(-580, min(580, round(ex * gain_x * scale_boost))))
-                    # `relative_camera` 单次限幅 |dy| <= 300；此处放宽到 ±520 并通过 `_split_reticle_move` 拆成 <=2 段，
-                    # 避免纵向大距离鱼影（如 cy≈390）逐拍 ±260 慢爬耗尽超时。
-                    dy = int(max(-520, min(520, round(ey * gain_y * scale_boost))))
+                    # 8611a7e：水面单步限幅（<=~85px，小于 ~115px 实线锁定直径）防跨帧跳过鱼影；红圈陆地仍快跨。
+                    scale_boost = 1.05 if ret.state == "red" else 0.85
+                    max_dx = 560 if ret.state == "red" else 320
+                    max_dy = 520 if ret.state == "red" else 210
+                    dx = int(max(-max_dx, min(max_dx, round(ex * gain_x * scale_boost))))
+                    dy = int(max(-max_dy, min(max_dy, round(ey * gain_y * scale_boost))))
                     if dx == 0 and abs(ex) >= 5.0:
                         dx = 24 if ex > 0 else -24
                     if dy == 0 and abs(ey) >= 5.0:
@@ -2887,16 +3242,20 @@ def aim_and_cast_reticle(
         if runtime.stopped:
             return AimResult("stopped", last_frame, drop_xy, reason="stopped")
 
+        cancelled_on_red = False
         if not hit_cast:
-            if strict:
+            if strict or abort_triggered:
                 if not abort_logged:
                     runtime.log(
-                        f"闭环瞄准超时（{timeout_s:.1f}s，共 {aim_ticks} 帧）仍未实线命中，取消抛竿继续巡逻。",
+                        f"闭环瞄准超时（{timeout_s:.1f}s，共 {aim_ticks} 帧，最佳 cov={best_ring_diag[0]:.2f}, "
+                        f"tr={best_ring_diag[1]}, ib={best_ring_diag[2]}）仍未实线命中，取消抛竿继续巡逻。",
                         detail=True,
                     )
-                if cancel_direction == "down":
+                if abort_triggered and last_ret is not None and last_ret.state == "red":
+                    cancelled_on_red = True
+                elif cancel_direction == "down":
                     # 星空街市拱桥等单侧石沿场景：垂直向下拉回桥面取消抛竿。
-                    for _ in range(4):
+                    for _ in range(5):
                         if runtime.stopped:
                             return AimResult("stopped", last_frame, drop_xy, reason="stopped")
                         relative_camera(runtime.controller, 0, 240)
@@ -2905,9 +3264,10 @@ def aim_and_cast_reticle(
                         last_frame = chk
                         r_chk = coastal.detect_cast_reticle(chk)
                         if r_chk is not None and r_chk.state == "red":
+                            cancelled_on_red = True
                             break
                 else:
-                    # 斜向拉回角色内陆脚边干沙（`red`）再松手取消，避免纯横拖在远海扫空导致甩入深水再收线。
+                    # 保留本地动态斜向拉回内陆脚边干沙（`red`）再松手取消（2d93e99 仅移植 cancelled_on_red）。
                     land_dir = 1 if ocean_side == "left" else -1
                     land_tx = 640 + land_dir * 260
                     land_ty = 560
@@ -2916,6 +3276,7 @@ def aim_and_cast_reticle(
                         if runtime.stopped:
                             return AimResult("stopped", last_frame, drop_xy, reason="stopped")
                         if r_chk is not None and r_chk.state == "red":
+                            cancelled_on_red = True
                             break
                         if r_chk is not None:
                             ex_l = land_tx - r_chk.cx
@@ -2933,6 +3294,7 @@ def aim_and_cast_reticle(
                         last_frame = chk
                         r_chk = coastal.detect_cast_reticle(chk)
                         if r_chk is not None and r_chk.state == "red":
+                            cancelled_on_red = True
                             break
             else:
                 # Stationary fallback: if sweep ended on dry land (`red`), nudge back onto water before release.
@@ -2967,27 +3329,27 @@ def aim_and_cast_reticle(
     if runtime.stopped:
         return AimResult("stopped", last_frame, drop_xy, reason="stopped")
 
-    if not hit_cast and strict:
-        # 拖上陆地取消后轮询等待 Tab 徽章出现（正常取消 ~0.15s 秒退）；若意外落水则待浮漂落稳（1.15s）后再点 1 次收竿，
-        # 并轮询最多 1.8s 待收竿后摇结束，避免空中无效点击或后摇未完被主循环二次左键重新短抛到脚边。
+    if not hit_cast and (strict or abort_triggered):
+        # 统一等待 1.05s（红圈快恢复时下方 is_tool_visible 会早退），避免 Tab 慢恢复时误点左键二次抛竿。
         chk = last_frame
         if fishing_vision.tool_tab_ready:
-            settle_end = task_time.monotonic() + 1.15
+            settle_wait = 1.05
+            settle_end = task_time.monotonic() + settle_wait
             tab_back = False
             while task_time.monotonic() < settle_end and not runtime.stopped:
                 runtime.sleep(0.15)
                 chk = runtime.capture()
-                if fishing_vision.is_tool_visible(chk):
+                if chk is not None and fishing_vision.is_tool_visible(chk):
                     tab_back = True
                     break
-            if not tab_back and not runtime.stopped:
-                adapter.click_mouse(0, seconds=0.08)
-                retract_end = task_time.monotonic() + 1.80
-                while task_time.monotonic() < retract_end and not runtime.stopped:
-                    runtime.sleep(0.15)
-                    chk = runtime.capture()
-                    if fishing_vision.is_tool_visible(chk):
-                        break
+            if runtime.stopped:
+                return AimResult("stopped", chk, drop_xy, reason="stopped")
+            rod_eq_fn = getattr(fishing_vision, "is_fishing_rod_equipped", None)
+            if not tab_back and (chk is None or not (callable(rod_eq_fn) and rod_eq_fn(chk))):
+                retracted = retract_cast_and_wait(runtime, adapter, fishing_vision, timeout_s=2.6, retries=2)
+                if not retracted:
+                    runtime.log("取消抛竿后收竿等待超时，Tab 工具栏仍未恢复。", detail=True)
+                chk = runtime.capture()
         else:
             runtime.sleep(0.45)
             chk = runtime.capture()

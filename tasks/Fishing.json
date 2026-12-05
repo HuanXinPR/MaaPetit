@@ -1073,6 +1073,36 @@
           }
         }
       ]
+    },
+    "BazaarFishing_AvoidCompetition": {
+      "type": "switch",
+      "label": "抢鱼回避",
+      "description": "在当前桥角点位检测到其他玩家已出竿钓鱼时，立即放弃当前点位（若正在瞄准则先取消抛竿）并前往下一个点位。",
+      "default_case": "Yes",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "开启（推荐）",
+          "pipeline_override": {
+            "MaaPetit_BazaarBridgeFishing": {
+              "custom_action_param": {
+                "avoid_competition": true
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "关闭",
+          "pipeline_override": {
+            "MaaPetit_BazaarBridgeFishing": {
+              "custom_action_param": {
+                "avoid_competition": false
+              }
+            }
+          }
+        }
+      ]
     }
   },
   "task": [
@@ -1156,6 +1186,7 @@
       ],
       "option": [
         "BazaarFishing_MaxCatches",
+        "BazaarFishing_AvoidCompetition",
         "BazaarFishing_AutoEat",
         "BazaarFishing_RecordHarvest"
       ]

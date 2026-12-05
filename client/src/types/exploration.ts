@@ -49,6 +49,12 @@ export const explorationFeatures = [
     description: '参加阿莱舞台「节奏挑战」时纯视觉识别主持人动作并按节拍自动按键，不依赖声音。',
     defaultValue: false,
   },
+  {
+    key: 'AssistCooking',
+    label: '辅助做菜',
+    description: '做菜时自动按 Esc 跳过烹饪过场并关闭「获得物品」页，不抢鼠标。',
+    defaultValue: false,
+  },
 ] as const;
 
 export type ExplorationFeature = typeof explorationFeatures[number]['key'];

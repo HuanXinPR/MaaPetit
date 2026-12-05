@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
+import logging
 import math
 import os
 import re
@@ -11,6 +12,8 @@ from task_control import task_time as time
 
 from .models import GameWindowClosed, NavigationError
 from game_keys import Binding, GameKeys, MACRO_KEYS
+
+_LOGGER = logging.getLogger(__name__)
 
 
 MAX_CAMERA_PIXELS = 8192
@@ -1104,6 +1107,22 @@ class ForegroundInput:
                     self.force_mouse_up(button)
             else:
                 self.force_mouse_up(button)
+                # SendInput 仅投递 WM_LBUTTONUP 到当前前台窗口；窗口失焦时同步补发给游戏 HWND 防止左键卡住。
+                if button == 0 and self.user32.IsWindow(self.hwnd):
+                    lparam = self._bg_left_lparam
+                    if not lparam:
+                        rect = ctypes.wintypes.RECT()
+                        if self.user32.GetClientRect(self.hwnd, ctypes.byref(rect)):
+                            cx = max(1, (rect.right - rect.left) // 2)
+                            cy = max(1, (rect.bottom - rect.top) // 2)
+                            lparam = ((cy & 0xFFFF) << 16) | (cx & 0xFFFF)
+                    posted = bool(self.user32.PostMessageW(self.hwnd, _WM_LBUTTONUP, 0, lparam))
+                    if not posted:
+                        _LOGGER.warning(
+                            "失焦补发 WM_LBUTTONUP 失败（hwnd=%s, lparam=0x%x）。",
+                            self.hwnd,
+                            lparam,
+                        )
         finally:
             self.buttons.discard(button)
 

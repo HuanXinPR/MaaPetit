@@ -478,7 +478,7 @@ class CoastalPickupAction(CustomAction):
             update_progress_anchor,
         )
         from daily.exploration import DialogueDetector, PickupDetector
-        from fishing_vision import BAG_FULL_KEYWORDS
+        from fishing_vision import BAG_FULL_KEYWORDS, CENTER_TOAST_ROI
         from jump_vision import has_jump_prompt
         from navigation.controller import relative_camera
         from navigation.map_player_loc import MapPositionTracker
@@ -867,7 +867,7 @@ class CoastalPickupAction(CustomAction):
                 # 1. 每 3 秒检查一次背包满提示，避免走路期间高频全屏 OCR。
                 if now - last_bag_check_at >= BAG_CHECK_INTERVAL_S:
                     last_bag_check_at = now
-                    if runtime.find_text(BAG_FULL_KEYWORDS, frame=frame) is not None:
+                    if runtime.find_text(BAG_FULL_KEYWORDS, roi=CENTER_TOAST_ROI, frame=frame) is not None:
                         runtime.log("【定时捡贝壳和珊瑚枝】检测到背包已满，安全停止。")
                         stats.stop_all = True
                         stats.reason = "背包已满"

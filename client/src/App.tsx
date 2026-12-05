@@ -923,11 +923,20 @@ function App() {
       if (isTauri()) {
         try {
           const pathIssue = await invoke<string | null>('check_exe_path');
-          if (pathIssue) {
-            log.warn('检测到程序路径问题:', pathIssue);
+          if (pathIssue === 'patch_overlay') {
+            log.warn('检测到目录残留增量包标记 changes.json（疑似手动覆盖解压增量包）');
+            toast.warning(
+              t(
+                'badPath.patchOverlayToast',
+                '检测到目录残留增量包文件（changes.json），建议离线重新解压完整包覆盖，避免文件错乱。',
+              ),
+              { id: 'patch-overlay-warning', duration: 12000 },
+            );
+          } else if (pathIssue) {
+            log.warn('检测到程序路径或运行目录问题:', pathIssue);
             setBadPathType(pathIssue as BadPathType);
             setShowBadPathModal(true);
-            // 路径有问题就不继续加载了，但仍需显示窗口以呈现错误界面
+            // 路径或运行目录有问题就不继续加载了，但仍需显示窗口以呈现错误界面
             showWindow();
             return;
           }

@@ -102,7 +102,9 @@ def format_harvest_summary(counts: Counter[str], total_catches: int) -> str:
 BITE_SEARCH_ROI = (80, 40, 1120, 620)
 TOOL_TAB_ROI = (1175, 570, 90, 60)
 ROD_ACTION_ROI = (1118, 632, 74, 80)
-# 鱼线处于抛出态时，跳跃图标隐藏，同一白色钓竿轮廓右移至最右下角。
+# 瞄准（按住左键）或抛线入水态下，跳跃与 Tab 图标隐藏，同一白色钓竿轮廓右移约 +70px（x: 1133 -> 1203）。
+ROD_ACTION_ACTIVE_ROI = (1188, 632, 74, 80)
+# 兼容本地更宽的抛线位检测 ROI（is_line_cast_icon_visible）。
 CAST_ROD_ACTION_ROI = (1182, 630, 90, 85)
 WHEEL_SEARCH_ROI = (400, 140, 480, 460)
 WHEEL_BADGE_ROI = (1050, 70, 220, 80)
@@ -222,6 +224,8 @@ class FishingVision:
     def __init__(self, image_root: Path = RESOURCE / "image" / "fishing"):
         self._image_root = image_root
         self._bite_templates: list[tuple[float, np.ndarray]] = []
+        self._bite_templates_half: list[tuple[float, np.ndarray]] = []
+        self._max_bite_dim: int = 32
         self._tool_tab: np.ndarray | None = None
         self._rod_action_mask: np.ndarray | None = None
         self._wheel_rod_mask: np.ndarray | None = None
@@ -249,12 +253,21 @@ class FishingVision:
         bite = self._load_bgr("bite_icon.png")
         if bite is not None:
             bh, bw = bite.shape[:2]
+            max_dim = 0
             for scale in BITE_SCALES:
                 sw = max(8, int(round(bw * scale)))
                 sh = max(8, int(round(bh * scale)))
                 interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC
                 scaled = bite if abs(scale - 1.0) < 1e-6 else cv2.resize(bite, (sw, sh), interpolation=interp)
-                self._bite_templates.append((scale, np.ascontiguousarray(scaled)))
+                scaled_c = np.ascontiguousarray(scaled)
+                self._bite_templates.append((scale, scaled_c))
+                max_dim = max(max_dim, sw, sh)
+                hw = max(5, int(round(sw * 0.5)))
+                hh = max(5, int(round(sh * 0.5)))
+                half = cv2.resize(scaled_c, (hw, hh), interpolation=cv2.INTER_AREA)
+                self._bite_templates_half.append((scale, np.ascontiguousarray(half)))
+            if max_dim > 0:
+                self._max_bite_dim = max_dim
         self._tool_tab = self._load_bgr("tool_tab.png")
         self._rod_action_mask = self._load_gray("rod_action_icon.png")
         self._wheel_rod_mask = self._load_gray("wheel_rod_icon.png")
@@ -271,25 +284,25 @@ class FishingVision:
     def rod_action_ready(self) -> bool:
         return self._rod_action_mask is not None
 
-    def detect_bite(self, frame: np.ndarray) -> BiteHit | None:
-        """Multi-scale shape + color match for the golden hook bite icon."""
-        if not self._bite_templates:
-            return None
-        rx, ry, rw, rh = BITE_SEARCH_ROI
-        crop = frame[ry : ry + rh, rx : rx + rw]
-        best: BiteHit | None = None
-
+    def _match_bite_in_crop(
+        self,
+        sub: np.ndarray,
+        ox: int,
+        oy: int,
+        best: BiteHit | None,
+    ) -> BiteHit | None:
+        sh, sw = sub.shape[:2]
         for scale, tpl in self._bite_templates:
             th, tw = tpl.shape[:2]
-            if crop.shape[0] < th or crop.shape[1] < tw:
+            if sh < th or sw < tw:
                 continue
-            cc_map = cv2.matchTemplate(crop, tpl, cv2.TM_CCOEFF_NORMED)
+            cc_map = cv2.matchTemplate(sub, tpl, cv2.TM_CCOEFF_NORMED)
             _, max_val, _, max_loc = cv2.minMaxLoc(cc_map)
             cc_score = float(max_val)
             if cc_score < BITE_CC_THRESHOLD:
                 continue
             lx, ly = int(max_loc[0]), int(max_loc[1])
-            patch = crop[ly : ly + th, lx : lx + tw]
+            patch = sub[ly : ly + th, lx : lx + tw]
             sq_val = float(cv2.matchTemplate(patch, tpl, cv2.TM_SQDIFF_NORMED)[0, 0])
             sq_score = 1.0 - sq_val
             if sq_score < BITE_SQ_THRESHOLD:
@@ -299,8 +312,119 @@ class FishingVision:
                     scale=scale,
                     cc_score=cc_score,
                     sq_score=sq_score,
-                    box=(rx + lx, ry + ly, tw, th),
+                    box=(ox + lx, oy + ly, tw, th),
                 )
+        return best
+
+    def detect_bite(self, frame: np.ndarray) -> BiteHit | None:
+        """Multi-scale shape + color match for the golden hook bite icon (half-res gold prefilter + 0.5x pyramid)."""
+        if not self._bite_templates:
+            return None
+        rx, ry, rw, rh = BITE_SEARCH_ROI
+        crop = frame[ry : ry + rh, rx : rx + rw]
+        ch, cw = crop.shape[:2]
+        if ch < 16 or cw < 16:
+            return None
+
+        # 1. 半分辨率 INTER_AREA 亮金候选预筛（消除单相位混叠，同时供金字塔分支复用）。
+        crop_half = cv2.resize(
+            crop,
+            (max(8, cw // 2), max(8, ch // 2)),
+            interpolation=cv2.INTER_AREA,
+        )
+        hh_c, hw_c = crop_half.shape[:2]
+        sx = cw / float(hw_c)
+        sy = ch / float(hh_c)
+        hb = crop_half[:, :, 0].astype(np.int16)
+        hg = crop_half[:, :, 1].astype(np.int16)
+        hr = crop_half[:, :, 2].astype(np.int16)
+        gold_half = (
+            (hr >= 158)
+            & (hg >= 115)
+            & ((hr - hb) >= 48)
+            & ((hg - hb) >= 22)
+        ).astype(np.uint8) * 255
+        if int(cv2.countNonZero(gold_half)) < 4:
+            return None
+
+        gold_dil = cv2.dilate(
+            gold_half,
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)),
+        )
+        num_g, _, stats_g, _ = cv2.connectedComponentsWithStats(gold_dil)
+        pad = self._max_bite_dim + 12
+        boxes: list[tuple[int, int, int, int]] = []
+        for lbl in range(1, num_g):
+            gx, gy, gw, gh, _ = stats_g[lbl]
+            raw_px = int(cv2.countNonZero(gold_half[gy : gy + gh, gx : gx + gw]))
+            if raw_px < 4:
+                continue
+            x0 = max(0, int(int(gx) * sx) - pad)
+            y0 = max(0, int(int(gy) * sy) - pad)
+            x1 = min(cw, int(int(gx + gw) * sx) + 1 + pad)
+            y1 = min(ch, int(int(gy + gh) * sy) + 1 + pad)
+            boxes.append((x0, y0, x1, y1))
+        if not boxes:
+            # 总亮金像素 >= 4 但分散在多个 <4 px 碎片时保留全部非空连通域，避免小/渐入图标被漏裁。
+            for lbl in range(1, num_g):
+                gx, gy, gw, gh, _ = stats_g[lbl]
+                if int(cv2.countNonZero(gold_half[gy : gy + gh, gx : gx + gw])) <= 0:
+                    continue
+                x0 = max(0, int(int(gx) * sx) - pad)
+                y0 = max(0, int(int(gy) * sy) - pad)
+                x1 = min(cw, int(int(gx + gw) * sx) + 1 + pad)
+                y1 = min(ch, int(int(gy + gh) * sy) + 1 + pad)
+                boxes.append((x0, y0, x1, y1))
+        if not boxes:
+            return None
+
+        merged: list[list[int]] = []
+        for x0, y0, x1, y1 in sorted(boxes):
+            placed = False
+            for mb in merged:
+                if x0 <= mb[2] and x1 >= mb[0] and y0 <= mb[3] and y1 >= mb[1]:
+                    mb[0] = min(mb[0], x0)
+                    mb[1] = min(mb[1], y0)
+                    mb[2] = max(mb[2], x1)
+                    mb[3] = max(mb[3], y1)
+                    placed = True
+                    break
+            if not placed:
+                merged.append([x0, y0, x1, y1])
+
+        total_area = sum((b[2] - b[0]) * (b[3] - b[1]) for b in merged)
+        best: BiteHit | None = None
+        if total_area <= int(cw * ch * 0.20) and len(merged) <= 10:
+            for x0, y0, x1, y1 in merged:
+                best = self._match_bite_in_crop(crop[y0:y1, x0:x1], rx + x0, ry + y0, best)
+            return best
+
+        # 2. 暖色高亮大面积铺屏时降级为 0.5x 由粗到精金字塔匹配；未命中时回退全分辨率保召回。
+        peaks: list[tuple[float, int, int]] = []
+        coarse_thresh = BITE_CC_THRESHOLD - 0.16
+        for _, tpl_h in self._bite_templates_half:
+            th, tw = tpl_h.shape[:2]
+            if hh_c < th or hw_c < tw:
+                continue
+            cc_h = cv2.matchTemplate(crop_half, tpl_h, cv2.TM_CCOEFF_NORMED)
+            _, mv, _, ml = cv2.minMaxLoc(cc_h)
+            if float(mv) >= coarse_thresh:
+                peaks.append((float(mv), int(round(int(ml[0]) * sx)), int(round(int(ml[1]) * sy))))
+        peaks.sort(key=lambda item: item[0], reverse=True)
+        chosen: list[tuple[int, int]] = []
+        for _, px, py in peaks:
+            if all(abs(px - ox) > 24 or abs(py - oy) > 24 for ox, oy in chosen):
+                chosen.append((px, py))
+                if len(chosen) >= 4:
+                    break
+        for px, py in chosen:
+            x0 = max(0, px - pad)
+            y0 = max(0, py - pad)
+            x1 = min(cw, px + self._max_bite_dim + pad)
+            y1 = min(ch, py + self._max_bite_dim + pad)
+            best = self._match_bite_in_crop(crop[y0:y1, x0:x1], rx + x0, ry + y0, best)
+        if best is None:
+            best = self._match_bite_in_crop(crop, rx, ry, None)
         return best
 
     def tool_tab_scores(self, frame: np.ndarray) -> tuple[float, float]:
@@ -351,11 +475,20 @@ class FishingVision:
         """Return True when the bottom-right HUD shows the fishing rod as the active tool."""
         return self.rod_action_score(frame) >= ROD_ACTION_CC_THRESHOLD
 
+    def is_fishing_rod_active(self, frame: np.ndarray) -> bool:
+        """Return True when the rod icon is in its shifted active slot (aiming or cast in water)."""
+        if self.tool_tab_ready and self.is_tool_visible(frame):
+            return False
+        return self.rod_action_score(frame, roi=ROD_ACTION_ACTIVE_ROI) >= ROD_ACTION_CC_THRESHOLD
+
     def is_line_cast_icon_visible(self, frame: np.ndarray) -> bool:
         """Return True when the fishing line is currently cast out (Tab hidden, rod icon shifted right)."""
         if self.tool_tab_ready and self.is_tool_visible(frame):
             return False
-        return self.rod_action_score(frame, roi=CAST_ROD_ACTION_ROI) >= CAST_ROD_ACTION_CC_THRESHOLD
+        return (
+            self.rod_action_score(frame, roi=CAST_ROD_ACTION_ROI) >= CAST_ROD_ACTION_CC_THRESHOLD
+            or self.rod_action_score(frame, roi=ROD_ACTION_ACTIVE_ROI) >= ROD_ACTION_CC_THRESHOLD
+        )
 
     def find_wheel_rod_slot(self, frame: np.ndarray) -> tuple[int, int] | None:
         """Locate the fishing rod icon inside an open Tab radial tool wheel (1280x720)."""
@@ -566,6 +699,41 @@ def set_left_hold(adapter, held: bool, *, allow_background: bool = False) -> boo
     return False
 
 
+def retract_cast_and_wait(
+    runtime,
+    adapter,
+    vision: FishingVision,
+    *,
+    timeout_s: float = 2.4,
+    retries: int = 2,
+) -> bool:
+    """Click LMB to retract an idle fishing line and wait until the Tab tool badge returns."""
+    from task_control import task_time
+
+    rod_equipped_fn = getattr(vision, "is_fishing_rod_equipped", None)
+    attempts = max(1, int(retries))
+    for _ in range(attempts):
+        if runtime.stopped:
+            return False
+        pre = runtime.capture()
+        if pre is not None and (
+            (vision.tool_tab_ready and vision.is_tool_visible(pre))
+            or (callable(rod_equipped_fn) and rod_equipped_fn(pre))
+        ):
+            return True
+        adapter.click_mouse(0, seconds=0.08)
+        if not vision.tool_tab_ready:
+            runtime.sleep(1.8)
+            return True
+        deadline = task_time.monotonic() + timeout_s
+        while task_time.monotonic() < deadline and not runtime.stopped:
+            runtime.sleep(0.15)
+            frame = runtime.capture()
+            if frame is not None and vision.is_tool_visible(frame):
+                return True
+    return False
+
+
 def run_reel_loop(
     adapter,
     vision: FishingVision,
@@ -766,23 +934,54 @@ def ensure_fishing_rod_equipped(
     if vision.is_fishing_rod_equipped(curr):
         return True
 
-    # 若上次任务异常中止或启动前鱼线已挂在水中（Tab 隐藏且钓竿轮廓右移至抛线位），先点 1 次左键收竿，
-    # 避免误判未持竿或打不开工具轮盘；严格校验右移钓竿轮廓，绝不在手机/弹窗界面误点。
+    # 若上次任务异常中止或启动前已处于瞄准（按住左键）/抛线入水态（Tab 隐藏且钓竿轮廓右移）：
+    # 先释放可能残留的左键（遵循 allow_background），仍未回到待机持竿再收竿等待，绝不在弹窗误点。
+    is_active_fn = getattr(vision, "is_fishing_rod_active", None)
     cast_check = getattr(vision, "is_line_cast_icon_visible", None)
-    if callable(cast_check) and cast_check(curr) and hasattr(adapter, "click_mouse"):
-        from task_control import task_time
-
-        adapter.check()
-        runtime.log("启动时检测到鱼线处于抛出状态，先自动收竿恢复待机。", detail=True)
-        adapter.click_mouse(0, seconds=0.08)
-        retract_end = task_time.monotonic() + 1.80
-        while task_time.monotonic() < retract_end and not runtime.stopped:
-            runtime.sleep(0.15)
-            curr = runtime.capture()
-            if vision.is_fishing_rod_equipped(curr):
+    rod_is_active = (
+        (callable(is_active_fn) and is_active_fn(curr))
+        or (callable(cast_check) and cast_check(curr))
+    )
+    if rod_is_active:
+        allow_bg = bool(getattr(runtime, "allow_background", False))
+        if hasattr(adapter, "buttons"):
+            set_left_hold(adapter, False, allow_background=allow_bg)
+        runtime.sleep(0.35)
+        chk = runtime.capture()
+        if chk is not None and vision.is_fishing_rod_equipped(chk):
+            runtime.log("检测到当前已处于持竿瞄准/抛竿状态，已自动复位为空闲持竿。", detail=True)
+            return True
+        chk_still_active = chk is not None and (
+            (callable(is_active_fn) and is_active_fn(chk))
+            or (callable(cast_check) and cast_check(chk))
+        )
+        both_active_checks = callable(is_active_fn) and callable(cast_check)
+        if (
+            chk is not None
+            and getattr(vision, "tool_tab_ready", False)
+            and not vision.is_tool_visible(chk)
+            and (chk_still_active or not both_active_checks)
+            and callable(getattr(adapter, "click_mouse", None))
+        ):
+            if callable(getattr(adapter, "check", None)):
+                adapter.check()
+            runtime.log("启动时检测到鱼线处于抛出状态，先自动收竿恢复待机。", detail=True)
+            retracted = retract_cast_and_wait(runtime, adapter, vision)
+            if not retracted:
+                runtime.log("启动时自动收竿等待超时，Tab 工具栏仍未恢复。", detail=True)
+            chk = runtime.capture()
+            if chk is not None and vision.is_fishing_rod_equipped(chk):
+                runtime.log("检测到当前已处于抛竿/收线状态，已自动收竿复位为手持钓竿。", detail=True)
                 return True
-            if vision.tool_tab_ready and vision.is_tool_visible(curr):
-                break
+        still_active = chk is not None and (
+            (callable(is_active_fn) and is_active_fn(chk))
+            or (callable(cast_check) and cast_check(chk))
+        )
+        if still_active:
+            runtime.log("检测到当前已手持钓竿（处于瞄准/抛竿状态），跳过工具轮盘切换。", detail=True)
+            return True
+        if chk is not None:
+            curr = chk
 
     from navigation.controller import relative_camera
 

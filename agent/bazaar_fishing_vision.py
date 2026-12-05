@@ -786,6 +786,234 @@ def detect_bazaar_bobber(
 
 
 @dataclass(frozen=True)
+class BazaarOtherCastHit:
+    """Detected fishing cast belonging to another player in the active Bazaar canal."""
+
+    kind: str  # "bobber" | "line"
+    cx: float
+    cy: float
+    strength: float
+
+
+@dataclass(frozen=True)
+class BazaarOtherCastCache:
+    """Static canal/bridge mask cache reused across frames on a locked aiming camera."""
+
+    water: np.ndarray
+    dist_water: np.ndarray
+    base_valid_u8: np.ndarray
+    min_reach_y: float
+
+
+def build_bazaar_other_cast_cache(
+    bgr: np.ndarray,
+    *,
+    water_mask: np.ndarray | None = None,
+    bridge_mask: np.ndarray | None = None,
+    active_side: str | None = None,
+    player_xy: tuple[float, float] = PLAYER_SCREEN_CENTER,
+    aiming: bool = False,
+) -> BazaarOtherCastCache | None:
+    """Precompute static canal, bridge, and active-side masks for fast other-cast checks."""
+    h, w = bgr.shape[:2]
+    water = segment_bazaar_canal(bgr) if water_mask is None else water_mask
+    if int(np.count_nonzero(water)) < 12000:
+        return None
+    bridge = segment_bazaar_bridge(bgr) if bridge_mask is None else bridge_mask
+    hud = build_bazaar_hud_mask(h, w)
+    dist_water = cv2.distanceTransform(water, cv2.DIST_L2, 5)
+    if int(np.count_nonzero(bridge)) > 0:
+        dist_bridge = cv2.distanceTransform(cv2.bitwise_not(bridge), cv2.DIST_L2, 5)
+    else:
+        dist_bridge = np.full((h, w), 999.0, dtype=np.float32)
+
+    valid_u8 = ((dist_water >= 6.0) & (dist_bridge >= 16.0) & (hud == 0)).astype(np.uint8) * 255
+
+    # Exclude our own character, raised rod, and overhead nameplate strip at screen center.
+    px_i, py_i = int(round(player_xy[0])), int(round(player_xy[1]))
+    if aiming:
+        cv2.ellipse(valid_u8, (px_i, py_i + 8), (82, 108), 0.0, 0.0, 360.0, 0, -1)
+    else:
+        cv2.circle(valid_u8, (px_i, py_i), 62, 0, -1)
+    valid_u8[max(0, py_i - 135) : max(0, py_i - 80), max(0, px_i - 82) : min(w, px_i + 82)] = 0
+    valid_u8[520:, :] = 0
+
+    if active_side:
+        bridge_state = analyze_bazaar_bridge(bgr, water_mask=water, bridge_mask=bridge)
+        if bridge_state.bridge_visible:
+            if active_side == "left" and bridge_state.bridge_left_x is not None:
+                valid_u8[:, max(0, bridge_state.bridge_left_x - 16) :] = 0
+            elif active_side == "right" and bridge_state.bridge_right_x is not None:
+                valid_u8[:, : min(w, bridge_state.bridge_right_x + 16)] = 0
+
+    far_wall_y = measure_far_wall_bottom_y(bgr, water_mask=water)
+    min_reach_y = max(135.0, far_wall_y + 8.0) if far_wall_y is not None else 140.0
+    return BazaarOtherCastCache(
+        water=water,
+        dist_water=dist_water,
+        base_valid_u8=valid_u8,
+        min_reach_y=min_reach_y,
+    )
+
+
+def detect_bazaar_other_player_cast(
+    bgr: np.ndarray,
+    *,
+    active_side: str | None = None,
+    water_mask: np.ndarray | None = None,
+    bridge_mask: np.ndarray | None = None,
+    player_xy: tuple[float, float] = PLAYER_SCREEN_CENTER,
+    exclude_reticle_xy: tuple[float, float] | None = None,
+    allow_line_check: bool = True,
+    cache: BazaarOtherCastCache | None = None,
+) -> BazaarOtherCastHit | None:
+    """Detect another player's active cast (floating bobber or cast line) in the active canal.
+
+    Designed to run while we are idle (pre-aim) or aiming (`exclude_reticle_xy` set):
+    1. Coral-red floating bobber cap in royal-blue canal water (`R >= 150`, `R - B >= 45`,
+       `R - G >= 15`) below the far underwater wall — cleanly disjoint from white aim reticles.
+    2. Continuous thin pure-white cast fishing line (`V >= 200`, `S <= 85`, `R >= 165`,
+       height `>= 28 px`, diagonal `>= 48 px`, thickness `p90 <= 2.6 px`) directly flanked by
+       royal-blue canal water — catches all rod/bobber skins while rejecting idle players,
+       white overhead nicknames (tiny disconnected glyphs), chat bubbles, and UI toasts.
+    """
+    h, w = bgr.shape[:2]
+    ctx = cache
+    if ctx is None:
+        ctx = build_bazaar_other_cast_cache(
+            bgr,
+            water_mask=water_mask,
+            bridge_mask=bridge_mask,
+            active_side=active_side,
+            player_xy=player_xy,
+            aiming=exclude_reticle_xy is not None,
+        )
+    if ctx is None:
+        return None
+
+    water = ctx.water
+    dist_water = ctx.dist_water
+    bob_valid = ctx.base_valid_u8 > 0
+    min_reach_y = ctx.min_reach_y
+
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    bb = bgr[:, :, 0].astype(np.float32)
+    gg = bgr[:, :, 1].astype(np.float32)
+    rr = bgr[:, :, 2].astype(np.float32)
+    ss = hsv[:, :, 1]
+    vv = hsv[:, :, 2]
+
+    # 1. Floating coral-red bobber cap inside the active canal basin (never masked by white reticle).
+    red_px = (
+        bob_valid
+        & (dist_water >= 8.0)
+        & (rr >= 150.0)
+        & ((rr - bb) >= 45.0)
+        & ((rr - gg) >= 15.0)
+        & (vv >= 150)
+    ).astype(np.uint8) * 255
+    red_px[:95, :] = 0
+    red_px[490:, :] = 0
+    if int(np.count_nonzero(red_px)) >= 12:
+        grouped_r = cv2.dilate(red_px, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
+        nr, lr, str_, cent_r = cv2.connectedComponentsWithStats(grouped_r)
+        ring_th = np.linspace(0.0, 2.0 * np.pi, 16, endpoint=False, dtype=np.float32)
+        rcos = np.cos(ring_th)
+        rsin = np.sin(ring_th)
+        best_bob: BazaarOtherCastHit | None = None
+        for lbl in range(1, nr):
+            x, y, bw, bh, _ = str_[lbl]
+            if max(bw, bh) > 48:
+                continue
+            raw_px = int(
+                np.sum((red_px[y : y + bh, x : x + bw] > 0) & (lr[y : y + bh, x : x + bw] == lbl))
+            )
+            if not (12 <= raw_px <= 500):
+                continue
+            cx = float(cent_r[lbl][0])
+            cy = float(cent_r[lbl][1])
+            if cy < min_reach_y:
+                continue
+            rxs = np.clip(np.round(cx + 28.0 * rcos).astype(int), 0, w - 1)
+            rys = np.clip(np.round(cy + 28.0 * rsin).astype(int), 0, h - 1)
+            if float(np.mean(water[rys, rxs] > 0)) < 0.70:
+                continue
+            if best_bob is None or raw_px > best_bob.strength:
+                best_bob = BazaarOtherCastHit(kind="bobber", cx=cx, cy=cy, strength=float(raw_px))
+        if best_bob is not None:
+            return best_bob
+
+    if not allow_line_check:
+        return None
+
+    # 2. Continuous thin pure-white cast fishing line suspended directly over royal-blue water.
+    if exclude_reticle_xy is not None:
+        line_valid_u8 = ctx.base_valid_u8.copy()
+        rx_i, ry_i = int(round(exclude_reticle_xy[0])), int(round(exclude_reticle_xy[1]))
+        px_i, py_i = int(round(player_xy[0])), int(round(player_xy[1]))
+        cv2.ellipse(line_valid_u8, (rx_i, ry_i), (112, 88), 0.0, 0.0, 360.0, 0, -1)
+        cv2.line(line_valid_u8, (px_i, max(0, py_i - 35)), (rx_i, ry_i), 0, thickness=76)
+        line_valid = line_valid_u8 > 0
+    else:
+        line_valid = bob_valid
+
+    white = (
+        line_valid
+        & (vv >= 200)
+        & (ss <= 85)
+        & (rr >= 165.0)
+        & (gg >= 175.0)
+        & (bb >= 175.0)
+    ).astype(np.uint8) * 255
+    if int(np.count_nonzero(white)) < 36:
+        return None
+
+    canal_blue = (water > 0) & (rr <= 32.0) & ((bb - rr) >= 70.0) & (ss >= 170)
+    # Minimal 3x3 dilation bridges 1-px diagonal anti-aliasing along a real fishing line
+    # without ever fusing separate character glyphs of floating white player nicknames.
+    dil = cv2.dilate(white, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+    nl, ll, stl, _ = cv2.connectedComponentsWithStats(dil)
+    best_line: BazaarOtherCastHit | None = None
+    for lbl in range(1, nl):
+        x, y, bw, bh, _ = stl[lbl]
+        diag = float(math.hypot(bw, bh))
+        if diag < 48.0 or bh < 28:
+            continue
+        if (y + bh) < min_reach_y:
+            continue
+        sub = (white[y : y + bh, x : x + bw] > 0) & (ll[y : y + bh, x : x + bw] == lbl)
+        raw_px = int(np.sum(sub))
+        if raw_px < 36 or raw_px > 2600:
+            continue
+        dt_sub = cv2.distanceTransform(sub.astype(np.uint8) * 255, cv2.DIST_L2, 3)
+        p90_r = float(np.percentile(dt_sub[sub], 90))
+        if p90_r > 2.6:
+            continue
+        if (raw_px / max(diag, 1.0)) > 6.5:
+            continue
+
+        pad = 12
+        x0, y0 = max(0, int(x) - pad), max(0, int(y) - pad)
+        x1, y1 = min(w, int(x + bw) + pad), min(h, int(y + bh) + pad)
+        comp_patch = np.zeros((y1 - y0, x1 - x0), dtype=np.uint8)
+        comp_patch[int(y) - y0 : int(y) - y0 + int(bh), int(x) - x0 : int(x) - x0 + int(bw)][sub] = 255
+        outer = cv2.dilate(comp_patch, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17)))
+        inner = cv2.dilate(comp_patch, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+        collar = (outer > 0) & (inner == 0)
+        if int(np.count_nonzero(collar)) < 70:
+            continue
+        if float(np.mean(canal_blue[y0:y1, x0:x1][collar])) < 0.58:
+            continue
+
+        ys, xs = np.nonzero(sub)
+        cx = float(x) + float(np.mean(xs))
+        cy = float(y) + float(np.mean(ys))
+        if best_line is None or diag > best_line.strength:
+            best_line = BazaarOtherCastHit(kind="line", cx=cx, cy=cy, strength=diag)
+    return best_line
+
+
+@dataclass(frozen=True)
 class BazaarPose:
     """Metric 2D rigid pose `(x, y, yaw_deg)` of the player in unified bridge coordinates.
 

@@ -280,11 +280,19 @@ class TestRiverVisionAndAimCallback(unittest.TestCase):
             def log(self, m, **kw): del m, kw
 
         class FakeCoastal:
+            def __init__(self):
+                self.calls = 0
+
             def detect_cast_reticle(self, frame):
                 del frame
+                self.calls += 1
+                # 8611a7e 实线命中前置秒放：第 1 帧返回 miss 验证自定义回调路由，第 2 帧返回 hit 立即抛竿。
                 return cvmod.CastReticle(
-                    state="hit", cx=820, cy=320, score=0.95,
-                    coverage=0.88, transitions=2, inner_bright=18,
+                    state="miss" if self.calls == 1 else "hit",
+                    cx=820, cy=320, score=0.95,
+                    coverage=0.55 if self.calls == 1 else 0.88,
+                    transitions=14 if self.calls == 1 else 2,
+                    inner_bright=18,
                 )
 
         import fishing_vision

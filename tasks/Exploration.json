@@ -325,6 +325,36 @@
           }
         }
       ]
+    },
+    "AssistCooking": {
+      "type": "switch",
+      "label": "辅助做菜",
+      "description": "做菜时自动按 Esc 跳过烹饪过场动画，加速菜品熟练度展示并在弹出「获得物品」结算页时自动按 Esc 关闭，全程不移动鼠标。",
+      "default_case": "No",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "开启",
+          "pipeline_override": {
+            "MaaPetit_Assist_Cooking": {
+              "custom_action_param": {
+                "value": true
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "关闭",
+          "pipeline_override": {
+            "MaaPetit_Assist_Cooking": {
+              "custom_action_param": {
+                "value": false
+              }
+            }
+          }
+        }
+      ]
     }
   }
 }

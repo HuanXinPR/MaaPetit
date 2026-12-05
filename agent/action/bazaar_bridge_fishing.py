@@ -33,12 +33,16 @@ from maa.custom_action import CustomAction
 from bazaar_fishing_vision import (
     BAZAAR_RED_LINE_ROI,
     BazaarBridgeLocalizer,
+    BazaarOtherCastCache,
+    BazaarOtherCastHit,
     BazaarPose,
     analyze_bazaar_bridge,
     bazaar_cast_ellipse_ratio,
     bazaar_scene_motion,
+    build_bazaar_other_cast_cache,
     detect_bazaar_bobber,
     detect_bazaar_canal_fish,
+    detect_bazaar_other_player_cast,
     segment_bazaar_canal,
     world_delta_to_camera,
     wrap_angle_deg,
@@ -60,6 +64,7 @@ from fishing_vision import (
     ensure_fishing_rod_equipped,
     extract_catch_name,
     format_harvest_summary,
+    retract_cast_and_wait,
     run_reel_loop,
 )
 from food_vision import FoodVision, VK_Z
@@ -781,8 +786,7 @@ class BazaarBridgeFishingAction(CustomAction):
                 runtime.log(f"第 {cast_idx} 竿浮漂附近鱼影已游走，提前收竿重寻。", detail=True)
             else:
                 runtime.log(f"第 {cast_idx} 竿等待 {bite_timeout:.0f}s 未咬钩，收竿重寻。", detail=True)
-            adapter.click_mouse(0, seconds=0.08)
-            runtime.sleep(0.85)
+            retract_cast_and_wait(runtime, adapter, vision)
             return ("escaped" if escaped_retract else "miss", eats_added)
 
         reel_outcome = "new_catch" if early_dialogue else "timeout"
@@ -848,6 +852,85 @@ class BazaarBridgeFishingAction(CustomAction):
         runtime.log(f"第 {cast_idx} 竿收线未完成（{reel_outcome}），继续扫描。", detail=True)
         return ("miss", eats_added)
 
+    @staticmethod
+    def _same_other_cast(
+        a: BazaarOtherCastHit,
+        b: BazaarOtherCastHit,
+        *,
+        max_dist_px: float = 120.0,
+    ) -> bool:
+        """两帧竞钓确认要求目标类型一致且中心位移不超过 `max_dist_px`。"""
+        return a.kind == b.kind and math.hypot(b.cx - a.cx, b.cy - a.cy) <= max_dist_px
+
+    def _confirm_other_player_cast(
+        self,
+        runtime: Runtime,
+        fishing_vision: FishingVision,
+        frame,
+        *,
+        side: str,
+    ) -> BazaarOtherCastHit | None:
+        """连续两帧确认当前侧运河存在其他玩家已出竿的浮漂/鱼线（4eed07d）。"""
+        if fishing_vision.tool_tab_ready and not fishing_vision.is_tool_visible(frame):
+            return None
+        hit1 = detect_bazaar_other_player_cast(frame, active_side=side)
+        if hit1 is None:
+            return None
+        runtime.sleep(0.11)
+        if runtime.stopped:
+            return None
+        frame2 = runtime.capture()
+        if fishing_vision.tool_tab_ready and not fishing_vision.is_tool_visible(frame2):
+            return None
+        hit2 = detect_bazaar_other_player_cast(frame2, active_side=side)
+        if hit2 is not None and self._same_other_cast(hit1, hit2):
+            return hit2
+        return None
+
+    def _make_aim_competition_guard(
+        self,
+        runtime: Runtime,
+        *,
+        side: str,
+    ):
+        """为 `aim_and_cast_reticle` 返回锁定瞄准相机下的逐帧抢鱼回避回调（4eed07d）。"""
+        cache_holder: list[BazaarOtherCastCache | None] = [None]
+
+        def _guard(aim_frame, ret) -> str | None:
+            if cache_holder[0] is None:
+                cache_holder[0] = build_bazaar_other_cast_cache(
+                    aim_frame, active_side=side, aiming=True
+                )
+            ctx = cache_holder[0]
+            if ctx is None:
+                return None
+            ret_xy = (float(ret.cx), float(ret.cy)) if ret is not None else None
+            hit1 = detect_bazaar_other_player_cast(
+                aim_frame,
+                active_side=side,
+                exclude_reticle_xy=ret_xy,
+                allow_line_check=ret is not None,
+                cache=ctx,
+            )
+            if hit1 is None:
+                return None
+            runtime.sleep(0.09)
+            if runtime.stopped:
+                return None
+            confirm_frame = runtime.capture()
+            hit2 = detect_bazaar_other_player_cast(
+                confirm_frame,
+                active_side=side,
+                exclude_reticle_xy=ret_xy,
+                allow_line_check=ret is not None,
+                cache=ctx,
+            )
+            if hit2 is not None and self._same_other_cast(hit1, hit2):
+                return "other_player_cast"
+            return None
+
+        return _guard
+
     def _fish_current_spot(
         self,
         runtime: Runtime,
@@ -866,6 +949,7 @@ class BazaarBridgeFishingAction(CustomAction):
         reel_timeout: float,
         auto_eat: bool,
         record_harvest: bool,
+        avoid_competition: bool = True,
         harvest_counts: Counter[str],
     ) -> tuple[str, int, int, int]:
         """Clear all reachable near-half canal fish at the current bridge corner spot."""
@@ -884,7 +968,7 @@ class BazaarBridgeFishingAction(CustomAction):
 
             adapter.check()
             frame = runtime.capture()
-            if runtime.find_text(BAG_FULL_KEYWORDS, frame=frame) is not None:
+            if runtime.find_text(BAG_FULL_KEYWORDS, roi=CENTER_TOAST_ROI, frame=frame) is not None:
                 runtime.log("检测到背包已满或钓具状态提示，街市绕桥钓鱼安全停止。")
                 return ("stop", catches_added, casts_added, eats_added)
 
@@ -898,6 +982,17 @@ class BazaarBridgeFishingAction(CustomAction):
             eats_added += eat_inc
             if not can_cont:
                 return ("stop", catches_added, casts_added, eats_added)
+
+            if avoid_competition:
+                other_hit = self._confirm_other_player_cast(
+                    runtime, fishing_vision, frame, side=side
+                )
+                if other_hit is not None:
+                    kind_cn = "浮漂" if other_hit.kind == "bobber" else "鱼线"
+                    runtime.log(
+                        f"{spot_label}检测到其他玩家已出竿（{kind_cn}），触发抢鱼回避，前往下一个点位。"
+                    )
+                    return ("avoided", catches_added, casts_added, eats_added)
 
             now_t = task_time.monotonic()
             skip_zones = [(sx, sy, exp) for sx, sy, exp in skip_zones if exp > now_t]
@@ -932,7 +1027,18 @@ class BazaarBridgeFishingAction(CustomAction):
                 self._micro_slide_for_fish(runtime, adapter, side, target)
                 if runtime.stopped:
                     return ("stopped", catches_added, casts_added, eats_added)
-                refreshed = detect_bazaar_canal_fish(runtime.capture(), active_side=side)
+                slide_frame = runtime.capture()
+                if avoid_competition:
+                    other_hit = self._confirm_other_player_cast(
+                        runtime, fishing_vision, slide_frame, side=side
+                    )
+                    if other_hit is not None:
+                        kind_cn = "浮漂" if other_hit.kind == "bobber" else "鱼线"
+                        runtime.log(
+                            f"{spot_label}检测到其他玩家已出竿（{kind_cn}），触发抢鱼回避，前往下一个点位。"
+                        )
+                        return ("avoided", catches_added, casts_added, eats_added)
+                refreshed = detect_bazaar_canal_fish(slide_frame, active_side=side)
                 refreshed = [
                     f
                     for f in refreshed
@@ -962,6 +1068,11 @@ class BazaarBridgeFishingAction(CustomAction):
                 ocean_side=side,
                 fish_detector=lambda f, s=side: detect_bazaar_canal_fish(f, active_side=s),
                 cancel_direction="down",
+                abort_check=(
+                    self._make_aim_competition_guard(runtime, side=side)
+                    if avoid_competition
+                    else None
+                ),
             )
             if aim_res.status == "stopped" or runtime.stopped:
                 return ("stopped", catches_added, casts_added, eats_added)
@@ -979,6 +1090,11 @@ class BazaarBridgeFishingAction(CustomAction):
                     eats_added += 1
                 continue
             if aim_res.status == "cancelled":
+                if getattr(aim_res, "reason", "") == "other_player_cast":
+                    runtime.log(
+                        f"{spot_label}瞄准期间检测到其他玩家已出竿，放弃抛竿并前往下一个点位。"
+                    )
+                    return ("avoided", catches_added, casts_added, eats_added)
                 skip_zones.append((target.cx, target.cy, task_time.monotonic() + 7.5))
                 consecutive_misses += 1
                 runtime.sleep(0.35)
@@ -1207,6 +1323,7 @@ class BazaarBridgeFishingAction(CustomAction):
         reel_timeout = max(15.0, min(60.0, float(params.get("reel_timeout", 45.0))))
         auto_eat = bool(params.get("auto_eat", True))
         record_harvest = bool(params.get("record_harvest", True))
+        avoid_competition = bool(params.get("avoid_competition", True))
 
         if not fishing_vision.bite_ready:
             runtime.log("缺少咬钩图标模板 resource/image/fishing/bite_icon.png，无法启动街市绕桥钓鱼。")
@@ -1220,12 +1337,16 @@ class BazaarBridgeFishingAction(CustomAction):
 
         target_note = "无限循环" if max_catches == 0 else f"目标 {max_catches} 条"
         eat_note = " + 零饥饿自动吃食物" if (auto_eat and food_vision.ready) else ""
-        runtime.log(f"开始星空街市绕桥自动钓鱼（{target_note}，拱桥三维位姿定位 H 形四点位循环{eat_note}）……")
+        avoid_note = " + 抢鱼回避" if avoid_competition else ""
+        runtime.log(
+            f"开始星空街市绕桥自动钓鱼（{target_note}，拱桥三维位姿定位 H 形四点位循环{avoid_note}{eat_note}）……"
+        )
 
         casts = 0
         catches = 0
         eats = 0
         crossings = 0
+        avoided_spots = 0
         pose_lost_failure = False
         harvest_counts: Counter[str] = Counter()
 
@@ -1303,11 +1424,14 @@ class BazaarBridgeFishingAction(CustomAction):
                         reel_timeout=reel_timeout,
                         auto_eat=auto_eat,
                         record_harvest=record_harvest,
+                        avoid_competition=avoid_competition,
                         harvest_counts=harvest_counts,
                     )
                     catches += c_add
                     casts += cast_add
                     eats += eat_add
+                    if status == "avoided":
+                        avoided_spots += 1
                     if status == "stopped":
                         return False
                     if status == "stop":
@@ -1348,9 +1472,10 @@ class BazaarBridgeFishingAction(CustomAction):
 
         eat_summary = f"，自动进食 {eats} 次" if eats > 0 else ""
         cross_summary = f"，过桥切换 {crossings} 次" if crossings > 0 else ""
+        avoid_summary = f"，抢鱼回避 {avoided_spots} 次" if avoided_spots > 0 else ""
         harvest_summary = format_harvest_summary(harvest_counts, catches) if record_harvest else ""
         harvest_note = f"；渔获统计：{harvest_summary}" if harvest_summary else ""
         runtime.log(
-            f"星空街市绕桥钓鱼结束：共抛竿 {casts} 次，成功钓获 {catches} 条{cross_summary}{eat_summary}{harvest_note}。"
+            f"星空街市绕桥钓鱼结束：共抛竿 {casts} 次，成功钓获 {catches} 条{cross_summary}{avoid_summary}{eat_summary}{harvest_note}。"
         )
         return not pose_lost_failure

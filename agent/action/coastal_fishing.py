@@ -71,6 +71,7 @@ from fishing_vision import (
     ensure_fishing_rod_equipped,
     extract_catch_name,
     format_harvest_summary,
+    retract_cast_and_wait,
     run_reel_loop,
 )
 from food_vision import FoodVision, VK_Z
@@ -440,17 +441,7 @@ class CoastalFishingAction(CustomAction):
                 runtime.log(f"第 {cast_idx} 竿落点附近鱼影已游走，提前收竿重寻。", detail=True)
             else:
                 runtime.log(f"第 {cast_idx} 竿等待 {bite_timeout:.0f}s 未咬钩，收竿继续巡逻。", detail=True)
-            for _retract_try in range(2):
-                adapter.click_mouse(0, seconds=0.08)
-                wait_end = task_time.monotonic() + 0.95
-                retracted = not vision.tool_tab_ready
-                while task_time.monotonic() < wait_end and not runtime.stopped:
-                    runtime.sleep(0.12)
-                    if vision.tool_tab_ready and vision.is_tool_visible(runtime.capture()):
-                        retracted = True
-                        break
-                if retracted or runtime.stopped:
-                    break
+            retract_cast_and_wait(runtime, adapter, vision)
             return ("escaped" if escaped_retract else "miss", eats_added)
 
         # 3. Reel in with top-down red-line bounds.
@@ -806,7 +797,7 @@ class CoastalFishingAction(CustomAction):
                     if walking:
                         adapter._up(fwd_b)
                         walking = False
-                    runtime.sleep(0.18)
+                    runtime.sleep(0.22)
                     rechk = runtime.capture()
                     if not runtime.stopped:
                         from navigation.beacon_nav import MAP_CLOSE_PT, VK_M, _is_map_open
@@ -836,24 +827,21 @@ class CoastalFishingAction(CustomAction):
                         and not fishing_vision.is_tool_visible(rechk)
                         and cast_icon_ok
                     ):
-                        if retract_attempts < 2:
-                            retract_attempts += 1
-                            runtime.log("检测到鱼线仍处于抛出状态，先自动收竿再继续巡逻。", detail=True)
-                            adapter.click_mouse(0, seconds=0.08)
-                            # 轮询最多 1.8s 等待收竿后摇重新显示 Tab，防止 0.85s 未出徽章就二次左键重新短抛入水。
-                            wait_end = task_time.monotonic() + 1.80
-                            while task_time.monotonic() < wait_end and not runtime.stopped:
-                                runtime.sleep(0.15)
-                                if fishing_vision.is_tool_visible(runtime.capture()):
-                                    retract_attempts = 0
-                                    break
-                            prev_motion_frame = None
-                            stall_ticks = 0
-                            fish_confirm_streak = 0
-                            continue
-                        runtime.log("连续 2 次补收竿后仍未见工具徽章，暂停 8s 检测继续巡逻。", detail=True)
-                        retract_attempts = 0
-                        retract_cooldown_until = task_time.monotonic() + 8.0
+                        retract_attempts += 1
+                        runtime.log("检测到鱼线仍处于抛出状态，先自动收竿再继续巡逻。", detail=True)
+                        retracted = retract_cast_and_wait(
+                            runtime, adapter, fishing_vision, timeout_s=2.6, retries=1
+                        )
+                        if retracted:
+                            retract_attempts = 0
+                        elif retract_attempts >= 2:
+                            runtime.log("连续 2 次补收竿后仍未见工具徽章，暂停 8s 检测继续巡逻。", detail=True)
+                            retract_attempts = 0
+                            retract_cooldown_until = task_time.monotonic() + 8.0
+                        prev_motion_frame = None
+                        stall_ticks = 0
+                        fish_confirm_streak = 0
+                        continue
                 elif fishing_vision.tool_tab_ready and fishing_vision.is_tool_visible(frame):
                     retract_attempts = 0
 
