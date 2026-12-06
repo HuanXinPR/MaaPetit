@@ -1852,8 +1852,8 @@ def _has_nearby_bullseye_beacon(
     cy: float,
     *,
     search_radius: int = 68,
-    min_max_dist: float = 38.0,
-    dist_scale: float = 2.9,
+    min_max_dist: float = 36.0,
+    dist_scale: float = 2.45,
 ) -> bool:
     """Detect whether (cx, cy) sits next to a floating 「寻找友邻」 cyan bullseye beacon (`◎`).
 
@@ -2241,8 +2241,9 @@ def detect_fish_shadows(
             peak_gb = float(np.percentile(gb_diff[y + ys, x + xs], 90))
             if peak_gold < 22.0 or peak_gb < 28.0:
                 continue
-            # 过滤悬浮「寻找友邻」青色信标 `◎` 旁附带的实心黄色指向箭头 `▸`（实机 area≈80-150px）。
-            if raw_px <= 280 and _has_nearby_bullseye_beacon(hh, ss, vv, cx, cy):
+            # 过滤悬浮「寻找友邻」青色信标 `◎` 旁附带的实心黄色指向箭头 `▸`（含白芯微连时原始跨度 <= 38px，距心 <= 36px）。
+            raw_span = max(int(xs.max() - xs.min() + 1), int(ys.max() - ys.min() + 1))
+            if raw_px <= 280 and raw_span <= 38 and _has_nearby_bullseye_beacon(hh, ss, vv, cx, cy):
                 continue
             pad_r = max(30, int(max(bw, bh) * 0.58) + 14)
             rxs = np.clip(np.round(cx + pad_r * ring_cos).astype(int), 0, w - 1)
@@ -3602,7 +3603,8 @@ def aim_and_cast_reticle(
                     land_dir = 1 if ocean_side == "left" else -1
                     land_tx = 640 + land_dir * 420
                     land_ty = 630
-                    r_chk = prev_ret
+                    # 仅采信当前帧未丢帧时的 red，防止丢帧后凭过期 prev_ret=red 跳过干沙拉回导致松手空抛。
+                    r_chk = last_ret if (last_ret is not None and missing_ret_streak == 0) else None
                     for _ in range(7):
                         if runtime.stopped:
                             return AimResult("stopped", last_frame, drop_xy, reason="stopped")

@@ -148,25 +148,20 @@ CAST_ROD_ACTION_CC_THRESHOLD = 0.50
 WHEEL_ROD_CC_THRESHOLD = 0.62
 VK_TAB = 0x09
 
-# Reeling & anti-snap control timings (grounded in 《星布谷地》 fishing mechanics:
-# across all 7 sea-fish struggle profiles, continuous pull during a red danger state snaps
-# the line at 0.80s, ANY single non-input render frame resets the danger timer to 0.0s,
-# red-state exit also requires a non-input frame once its duration elapses, and pulling
-# during red always beats releasing by 0.25-1.30 m/s).
+# Reeling & anti-snap control timings (restored f905094 gentle low-duty red-line pulse tap:
+# immediately release LMB on red line, keep LMB released across synchronous capture_frame(),
+# pulse-tap 45ms hold / 115ms rest (~28% duty), and require 2 consecutive clear frames before
+# resuming continuous hold — avoids upstream 160ms/45ms 78%-duty snaps under frame/capture jitter).
 INITIAL_LIFT_HOLD_S = 1.10
-RED_HOLD_S = 0.16
-RED_RELEASE_S = 0.045
-RED_CLEAR_CONFIRM_FRAMES = 1
-# Backward-compatible aliases (old pulsed-tap naming).
-RED_TAP_PULSE_S = RED_HOLD_S
-RED_TAP_INTERVAL_S = RED_HOLD_S + RED_RELEASE_S
-# Universal anti-snap safety heartbeat: caps continuous hold well below the 0.80s snap ceiling
-# (~91% duty cycle) even if red-line HSV detection is blinded by HDR, occlusion, short close-range
-# lines, or extreme camera angles.
+RED_TAP_INTERVAL_S = 0.16
+RED_TAP_PULSE_S = 0.045
+RED_CLEAR_CONFIRM_FRAMES = 2
+# Aliases kept for callers importing RED_HOLD_S / RED_RELEASE_S.
+RED_HOLD_S = RED_TAP_PULSE_S
+RED_RELEASE_S = round(RED_TAP_INTERVAL_S - RED_TAP_PULSE_S, 4)
+# HDR-only anti-snap safety heartbeat (disabled on SDR hosts per 5b66671 to avoid idle re-cast).
 HDR_HEARTBEAT_HOLD_S = 0.48
 HDR_HEARTBEAT_RELEASE_S = 0.045
-# Minimum continuous hold before an entry-red flush fires (avoids double-flushing on 1-frame flicker).
-_RED_ENTRY_MIN_HOLD_S = 0.08
 _RED_EVENT_DEBOUNCE_S = 0.35
 
 
@@ -590,19 +585,27 @@ class FishingVision:
 
         from illuminant import estimate_scene_illuminant
 
-        # v0.1.15 (0bf2e37) 三段红线掩膜 + 本地强日落动态抬高下限：
-        # - high [165, 179]: 屏蔽街市紫砖（H<=162）与暗湿岸沙边（S<=95, V<=135），强日落再抬至 (120, 180)
-        # - pure [0, 2]: 匹配浪花/日落背景下的纯亮红危险线
-        # - warm [3, 6]: 高饱和度屏蔽三文鱼色湿沙与日落木桥
+        # 融合 f905094 抗锯齿粉红召回与 0bf2e37 强日落/纯红抑制：
+        # - 常规时段（含亮青蓝海面）：保留 H∈[150, 179], S>=65, V>=105，避免细红线与青水抗锯齿混色偏粉后漏检；
+        # - 强日落时段：收紧至 H∈[165, 179], S>=120, V>=180，过滤粉紫晚霞浪花；
+        # - pure [0, 2] + warm [3, 8] 覆盖纯亮红与偏暖红危险线。
         is_sunset = estimate_scene_illuminant(frame).is_strong_sunset
-        high_s_min, high_v_min = (120, 180) if is_sunset else (110, 145)
-        mask_high = cv2.inRange(
-            hsv,
-            np.array([165, high_s_min, high_v_min], dtype=np.uint8),
-            np.array([179, 255, 255], dtype=np.uint8),
-        )
-        mask_pure = cv2.inRange(hsv, np.array([0, 130, 165], dtype=np.uint8), np.array([2, 255, 255], dtype=np.uint8))
-        mask_warm = cv2.inRange(hsv, np.array([3, 185, 155], dtype=np.uint8), np.array([6, 255, 255], dtype=np.uint8))
+        if is_sunset:
+            mask_high = cv2.inRange(
+                hsv,
+                np.array([165, 120, 180], dtype=np.uint8),
+                np.array([179, 255, 255], dtype=np.uint8),
+            )
+            mask_pure = cv2.inRange(hsv, np.array([0, 130, 165], dtype=np.uint8), np.array([2, 255, 255], dtype=np.uint8))
+            mask_warm = cv2.inRange(hsv, np.array([3, 185, 155], dtype=np.uint8), np.array([6, 255, 255], dtype=np.uint8))
+        else:
+            mask_high = cv2.inRange(
+                hsv,
+                np.array([150, 65, 105], dtype=np.uint8),
+                np.array([179, 255, 255], dtype=np.uint8),
+            )
+            mask_pure = cv2.inRange(hsv, np.array([0, 125, 155], dtype=np.uint8), np.array([2, 255, 255], dtype=np.uint8))
+            mask_warm = cv2.inRange(hsv, np.array([3, 180, 150], dtype=np.uint8), np.array([8, 255, 255], dtype=np.uint8))
         red_mask = cv2.bitwise_or(cv2.bitwise_or(mask_high, mask_pure), mask_warm)
 
         if int(cv2.countNonZero(red_mask)) < 60:
@@ -674,8 +677,8 @@ class FishingVision:
                 else:
                     break
             thicknesses.append(width)
-            # 孤立细红线两侧应为非红水面；大面积红衣/旗帜/屋顶会填满 ±7..12px 垂直侧翼（0bf2e37）。
-            for d in (-12, -9, -7, 7, 9, 12):
+            # 孤立细红线两侧应为非红水面；采样 ±9..14px 避开发光红线自身光晕，同时拒绝大面积红衣/旗帜/屋顶。
+            for d in (-14, -11, -9, 9, 11, 14):
                 px = int(round(cx + nx * d))
                 py = int(round(cy + ny * d))
                 if 0 <= px < rw and 0 <= py < rh and red_mask[py, px] > 0:
@@ -687,7 +690,7 @@ class FishingVision:
         max_thickness = 5.5 if best_len < 130.0 else 6.5
         if median_thickness > max_thickness:
             return None
-        if (flank_red_hits / max(1, hit_samples * 6)) > 0.18:
+        if (flank_red_hits / max(1, hit_samples * 6)) > 0.22:
             return None
 
         ys, xs = np.nonzero(red_mask)
@@ -955,6 +958,7 @@ def run_reel_loop(
     red_clear_streak = 0
     red_events = 0
     last_red_seen_at = -1e9
+    next_tap_at = 0.0
     used_background = False
     hold_started_at: float | None = None
     outcome = "timeout"
@@ -1172,9 +1176,9 @@ def run_reel_loop(
                     break
                 continue
 
-            # Priority 4: High-duty-cycle red-line anti-snap (160ms hold / 45ms crisp flush).
-            # Search locked region first for speed, but always fall back to full `red_line_bounds`
-            # when missed so a fish pulled closer or darting sideways in round 2/3 never goes blind.
+            # Priority 4: 稳态低占空比红线缓钓（f905094）：见到红线立即松手卸力，
+            # 同步 capture_frame() 期间全程保持松键，仅按 ~45ms 点按 / ~115ms 休息稳步泄压；
+            # 仍保留 line_lock 丢失后回退全 ROI 的第 2/3 回合防丢线能力。
             if line_lock.region is not None:
                 red_seg = vision.detect_red_line(frame, region=line_lock.region)
                 if red_seg is None:
@@ -1186,43 +1190,51 @@ def run_reel_loop(
             if red_seg is not None:
                 line_lock.observe(red_seg)
                 red_clear_streak = 0
-                held_s = (now - hold_started_at) if hold_started_at is not None else 0.0
                 if not red_active:
                     red_active = True
                     if (now - last_red_seen_at) >= _RED_EVENT_DEBOUNCE_S:
                         red_events += 1
                     last_red_seen_at = now
-                    if held_s >= _RED_ENTRY_MIN_HOLD_S:
-                        if not _flush_and_rehold(eff_red_release):
-                            break
-                        if sleep_fn(min(0.05, eff_red_hold)) is False:
-                            outcome = "stopped"
-                            break
-                        continue
-                else:
-                    last_red_seen_at = now
-
-                if held_s >= eff_red_hold:
-                    if not _flush_and_rehold(eff_red_release):
-                        break
-                    if sleep_fn(min(0.05, eff_red_hold)) is False:
+                    _hold(False)
+                    next_tap_at = now + 0.06
+                    if sleep_fn(0.05) is False:
                         outcome = "stopped"
                         break
-                else:
-                    if not _hold(True):
+                    continue
+
+                last_red_seen_at = now
+                if now >= next_tap_at:
+                    if is_stopped():
+                        _hold(False)
+                        outcome = "stopped"
+                        break
+                    if not _can_drive() or not _hold(True):
                         outcome = "focus_lost"
                         break
-                    wait_s = min(0.05, max(0.015, eff_red_hold - held_s))
+                    if sleep_fn(eff_red_hold) is False:
+                        _hold(False)
+                        outcome = "stopped"
+                        break
+                    _hold(False)
+                    next_tap_at = now_fn() + max(0.05, eff_red_release)
+                else:
+                    _hold(False)
+                    wait_s = min(0.05, max(0.02, next_tap_at - now))
                     if sleep_fn(wait_s) is False:
                         outcome = "stopped"
                         break
             else:
                 if red_active:
                     red_clear_streak += 1
-                    if red_clear_streak >= RED_CLEAR_CONFIRM_FRAMES:
-                        red_active = False
-                        red_clear_streak = 0
-                        line_lock.reset()
+                    if red_clear_streak < RED_CLEAR_CONFIRM_FRAMES:
+                        _hold(False)
+                        if sleep_fn(0.05) is False:
+                            outcome = "stopped"
+                            break
+                        continue
+                    red_active = False
+                    red_clear_streak = 0
+                    line_lock.reset()
 
                 if use_hdr_heartbeat:
                     held_s = (now - hold_started_at) if hold_started_at is not None else 0.0

@@ -86,14 +86,15 @@ class TestReelLoopOptimalStrategyV13(unittest.TestCase):
                 up_at = ts
                 down_at = None
 
-        self.assertTrue(all(1.38 <= t_up <= 2.45 for t_up, _ in releases), f"unexpected release timing: {releases}")
+        self.assertTrue(all(1.38 <= t_up <= 2.55 for t_up, _ in releases), f"unexpected release timing: {releases}")
         self.assertGreaterEqual(len(releases), 4)
-        for _, dur in releases:
-            self.assertAlmostEqual(dur, fv_mod.RED_RELEASE_S, delta=1e-6)
         self.assertTrue(holds_during_red)
-        self.assertLess(max(holds_during_red), 0.25)
-        total_red_rel = sum(dur for t_up, dur in releases if 1.40 <= t_up < 2.40)
-        self.assertGreater(1.0 - total_red_rel / 1.0, 0.70)
+        # 恢复 f905094 低占空比缓钓：红线期间单次点按 <= 60ms，每次休息 >= 0.05s，总占空比 < 0.45。
+        for h_dur in holds_during_red:
+            self.assertAlmostEqual(h_dur, fv_mod.RED_TAP_PULSE_S, delta=1e-6)
+        self.assertTrue(all(dur >= 0.05 for _, dur in releases), f"release too brief: {releases}")
+        total_red_hold = sum(holds_during_red)
+        self.assertLess(total_red_hold / 1.0, 0.45)
 
     def test_hdr_guard_caps_continuous_hold_when_red_detection_is_blind(self) -> None:
         adapter = self._FakeClockAdapter()
@@ -237,7 +238,12 @@ class TestReelLoopOptimalStrategyV13(unittest.TestCase):
         cv2.line(canvas, (640, 470), (725, 535), (30, 30, 245), thickness=2)
         seg = fv_mod.FishingVision.detect_red_line(canvas)
         self.assertIsNotNone(seg)
-        # 0bf2e37: 大面积纯红服装/旗帜/屋顶（±7..12px 垂直侧翼 > 0.18）必须拒绝，不能误触发红线松手。
+        # 青蓝海面抗锯齿混色偏粉红（H≈156, S≈88, V≈145）细红线在常规时段也必须稳定检出（防 0bf2e37 漏检）。
+        pink_canvas = np.full((720, 1280, 3), (165, 130, 22), dtype=np.uint8)
+        pink_bgr = tuple(int(v) for v in cv2.cvtColor(np.uint8([[[156, 88, 145]]]), cv2.COLOR_HSV2BGR)[0, 0])
+        cv2.line(pink_canvas, (560, 290), (740, 370), pink_bgr, thickness=2)
+        self.assertIsNotNone(fv_mod.FishingVision.detect_red_line(pink_canvas))
+        # 0bf2e37: 大面积纯红服装/旗帜/屋顶（±9..14px 垂直侧翼 > 0.22）必须拒绝，不能误触发红线松手。
         outfit = np.full((720, 1280, 3), (180, 120, 20), dtype=np.uint8)
         outfit[360:460, 580:720] = (30, 30, 245)
         self.assertIsNone(fv_mod.FishingVision.detect_red_line(outfit))
