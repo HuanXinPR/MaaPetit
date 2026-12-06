@@ -954,6 +954,28 @@ class TestCodexReviewFixesV13(unittest.TestCase):
         self.assertEqual(res_nf.reason, "not_fish")
         self.assertTrue(any("cov=0.62" in m and "面积=960" in m for m in logs_nf), logs_nf)
 
+    def test_detect_fish_shadows_rejects_floating_bullseye_beacon_yellow_arrow(self) -> None:
+        """悬浮「寻找友邻」青色信标 `◎` 旁的实心黄箭头 `▸` 不得误检为金边鱼影，且不误伤真金边鱼。"""
+        # 构造均匀开阔蓝海（BGR: 165, 130, 22 -> HSV 约 H=94, S=221, V=165）。
+        frame = np.full((720, 1280, 3), (165, 130, 22), dtype=np.uint8)
+        ocean = np.full((720, 1280), 255, dtype=np.uint8)
+        # 在 (1020, 240) 绘制 3 层同心信标 `◎`：亮青外环 -> 暗灰中环 -> 白芯点。
+        cv2.circle(frame, (1020, 240), 13, (235, 235, 105), -1)
+        cv2.circle(frame, (1020, 240), 7, (62, 68, 72), -1)
+        cv2.circle(frame, (1020, 240), 2, (205, 212, 220), -1)
+        # 在右侧 (1044, 240) 绘制实心黄色指向箭头 `▸`（area≈96px）。
+        arrow = np.array([[1038, 231], [1038, 249], [1050, 240]], dtype=np.int32)
+        cv2.fillPoly(frame, [arrow], (130, 245, 250))
+
+        # 同时在远离信标的 (520, 320) 放置一条真金边鱼影（亮金环，无同心信标）。
+        cv2.ellipse(frame, (520, 320), (32, 16), 0.0, 0.0, 360.0, (95, 225, 245), 3)
+
+        fishes = cv_mod.detect_fish_shadows(frame, ocean_mask=ocean, use_yolo=False)
+        beacon_hits = [f for f in fishes if abs(f.cx - 1044) < 35 and abs(f.cy - 240) < 35]
+        gold_hits = [f for f in fishes if f.is_gold and abs(f.cx - 520) < 35 and abs(f.cy - 320) < 35]
+        self.assertEqual(beacon_hits, [], f"beacon arrow misclassified as fish: {beacon_hits}")
+        self.assertEqual(len(gold_hits), 1, f"real gold fish dropped: {fishes}")
+
 
 if __name__ == "__main__":
     unittest.main()

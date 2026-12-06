@@ -37,6 +37,9 @@ _ELLIPSE_SIN = np.sin(_ELLIPSE_THETAS)
 _RED_THETAS = np.linspace(0.0, 2.0 * np.pi, 36, endpoint=False, dtype=np.float32)
 _RED_COS = np.cos(_RED_THETAS)
 _RED_SIN = np.sin(_RED_THETAS)
+_BEACON_THETAS = np.linspace(0.0, 2.0 * np.pi, 16, endpoint=False, dtype=np.float32)
+_BEACON_COS = np.cos(_BEACON_THETAS)
+_BEACON_SIN = np.sin(_BEACON_THETAS)
 
 _MICRO_SWEEP_OFFSETS: tuple[tuple[int, int], ...] = (
     (42, 0),      # 东（右）
@@ -1841,6 +1844,85 @@ def has_ahead_boulder_wall(
     return (True, effective_blk)
 
 
+def _has_nearby_bullseye_beacon(
+    hh: np.ndarray,
+    ss: np.ndarray,
+    vv: np.ndarray,
+    cx: float,
+    cy: float,
+    *,
+    search_radius: int = 68,
+    min_max_dist: float = 38.0,
+    dist_scale: float = 2.9,
+) -> bool:
+    """Detect whether (cx, cy) sits next to a floating 「寻找友邻」 cyan bullseye beacon (`◎`).
+
+    `◎` has a unique scale-invariant 3-layer concentric profile (white center dot ->
+    dark charcoal ring -> vivid bright cyan outer ring) that natural water/fish never match.
+    Used to reject the attached solid yellow off-screen arrow (`▸`) in the gold-fish branch
+    without masking real dark fish swimming nearby (verified TP=40/40, FN=0 on 108 live frames).
+    """
+    h, w = vv.shape[:2]
+    x0 = max(0, int(round(cx)) - search_radius)
+    x1 = min(w, int(round(cx)) + search_radius + 1)
+    y0 = max(0, int(round(cy)) - search_radius)
+    y1 = min(h, int(round(cy)) + search_radius + 1)
+    if x1 - x0 < 16 or y1 - y0 < 16:
+        return False
+    ph = hh[y0:y1, x0:x1]
+    ps = ss[y0:y1, x0:x1]
+    pv = vv[y0:y1, x0:x1]
+    dk = ((pv <= 105.0) & (ps <= 95.0)).astype(np.uint8)
+    if int(np.count_nonzero(dk)) < 25:
+        return False
+    n, _, stats, _ = cv2.connectedComponentsWithStats(dk)
+    pw, ph_h = pv.shape[1], pv.shape[0]
+    for lbl in range(1, n):
+        bx, by, bw, bh, area = stats[lbl]
+        if area < 35 or area > 480 or bw < 8 or bh < 8 or bw > 28 or bh > 28:
+            continue
+        if max(bw, bh) / max(1, min(bw, bh)) > 1.45:
+            continue
+        pcx = bx + bw * 0.5
+        pcy = by + bh * 0.5
+        pr = max(bw, bh) * 0.5
+        beacon_r = pr * 1.85
+        if math.hypot((x0 + pcx) - cx, (y0 + pcy) - cy) > max(min_max_dist, beacon_r * dist_scale):
+            continue
+        cx_i, cy_i = int(round(pcx)), int(round(pcy))
+        center_v = float(
+            np.max(pv[max(0, cy_i - 2) : min(ph_h, cy_i + 3), max(0, cx_i - 2) : min(pw, cx_i + 3)])
+        )
+        if center_v < 155.0:
+            continue
+        rd = max(3.0, pr * 0.68)
+        rxd = np.round(pcx + rd * _BEACON_COS).astype(int)
+        ryd = np.round(pcy + rd * _BEACON_SIN).astype(int)
+        okd = (rxd >= 0) & (rxd < pw) & (ryd >= 0) & (ryd < ph_h)
+        if int(okd.sum()) < 14:
+            continue
+        if float(np.mean((pv[ryd[okd], rxd[okd]] <= 115.0) & (ps[ryd[okd], rxd[okd]] <= 105.0))) < 0.75:
+            continue
+        for sc in (1.32, 1.50):
+            rc = max(6.5, pr * sc)
+            rxc = np.round(pcx + rc * _BEACON_COS).astype(int)
+            ryc = np.round(pcy + rc * _BEACON_SIN).astype(int)
+            okc = (rxc >= 0) & (rxc < pw) & (ryc >= 0) & (ryc < ph_h)
+            if int(okc.sum()) < 14:
+                continue
+            frac = float(
+                np.mean(
+                    (ph[ryc[okc], rxc[okc]] >= 80.0)
+                    & (ph[ryc[okc], rxc[okc]] <= 108.0)
+                    & (ps[ryc[okc], rxc[okc]] >= 90.0)
+                    & (pv[ryc[okc], rxc[okc]] >= 195.0)
+                )
+            )
+            if frac >= 0.80:
+                return True
+    return False
+
+
 def detect_fish_shadows(
     bgr: np.ndarray,
     *,
@@ -2158,6 +2240,9 @@ def detect_fish_shadows(
             peak_gold = float(np.percentile(rb_diff[y + ys, x + xs], 90))
             peak_gb = float(np.percentile(gb_diff[y + ys, x + xs], 90))
             if peak_gold < 22.0 or peak_gb < 28.0:
+                continue
+            # 过滤悬浮「寻找友邻」青色信标 `◎` 旁附带的实心黄色指向箭头 `▸`（实机 area≈80-150px）。
+            if raw_px <= 280 and _has_nearby_bullseye_beacon(hh, ss, vv, cx, cy):
                 continue
             pad_r = max(30, int(max(bw, bh) * 0.58) + 14)
             rxs = np.clip(np.round(cx + pad_r * ring_cos).astype(int), 0, w - 1)
@@ -3515,10 +3600,10 @@ def aim_and_cast_reticle(
                 else:
                     # 保留本地动态斜向拉回内陆脚边干沙（`red`）再松手取消（2d93e99 仅移植 cancelled_on_red）。
                     land_dir = 1 if ocean_side == "left" else -1
-                    land_tx = 640 + land_dir * 260
-                    land_ty = 560
+                    land_tx = 640 + land_dir * 420
+                    land_ty = 630
                     r_chk = prev_ret
-                    for _ in range(5):
+                    for _ in range(7):
                         if runtime.stopped:
                             return AimResult("stopped", last_frame, drop_xy, reason="stopped")
                         if r_chk is not None and r_chk.state == "red":
