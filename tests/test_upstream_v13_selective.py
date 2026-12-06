@@ -237,6 +237,11 @@ class TestReelLoopOptimalStrategyV13(unittest.TestCase):
         cv2.line(canvas, (640, 470), (725, 535), (30, 30, 245), thickness=2)
         seg = fv_mod.FishingVision.detect_red_line(canvas)
         self.assertIsNotNone(seg)
+        # 0bf2e37: 大面积纯红服装/旗帜/屋顶（±7..12px 垂直侧翼 > 0.18）必须拒绝，不能误触发红线松手。
+        outfit = np.full((720, 1280, 3), (180, 120, 20), dtype=np.uint8)
+        outfit[360:460, 580:720] = (30, 30, 245)
+        self.assertIsNone(fv_mod.FishingVision.detect_red_line(outfit))
+        # 零遥测契约：不得导入 coastal_samples 或暴露旧 _detect_windows_hdr_active。
         self.assertFalse(hasattr(fv_mod, "_detect_windows_hdr_active"))
 
         adapter = self._FakeClockAdapter()
@@ -258,6 +263,7 @@ class TestReelLoopOptimalStrategyV13(unittest.TestCase):
             is_stopped=lambda: False,
             now_fn=lambda: adapter.now,
             reel_timeout=10.0,
+            hdr_guard=True,
         )
         self.assertEqual(res.outcome, "caught")
         holds_after_lift: list[float] = []
@@ -272,19 +278,39 @@ class TestReelLoopOptimalStrategyV13(unittest.TestCase):
         self.assertGreaterEqual(len(holds_after_lift), 3)
         self.assertLess(max(holds_after_lift), 0.56)
 
+        # 5b66671: 收线心跳期间若出现抛竿瞄准准星（误从空闲起手），必须立即松手并结束返回 caught。
+        ad_ret = self._FakeClockAdapter()
+        res_ret = fv_mod.run_reel_loop(
+            ad_ret,
+            SimpleNamespace(
+                tool_tab_ready=True,
+                is_tool_visible=lambda _f: False,
+                detect_red_line=lambda _f, region=None: None,
+            ),
+            capture_frame=lambda: np.zeros((4, 4, 3), dtype=np.uint8),
+            sleep_fn=lambda s: (setattr(ad_ret, "now", ad_ret.now + s), True)[1],
+            is_stopped=lambda: False,
+            now_fn=lambda: ad_ret.now,
+            detect_reticle=lambda _f: (640, 360) if ad_ret.now >= 0.45 else None,
+            reel_timeout=5.0,
+            hdr_guard=True,
+        )
+        self.assertEqual(res_ret.outcome, "caught")
+        self.assertNotIn(0, ad_ret.buttons)
+
 
 class TestCoastalVisionAndPickupV13(unittest.TestCase):
-    def test_sunlit_teal_shelf_extends_bright_and_rejects_dim_overcast(self) -> None:
-        # Bright sunlit ocean (V=168) extends smoothly into calm turquoise nearshore water (V=174).
+    def test_sunlit_deep_ocean_boundary_not_pulled_inland_by_shallow_shelf(self) -> None:
+        # 实机回归防线：已检测到深海（strict_area 充足）时，绝不把浅滩青绿水（B-G=-20, H≈85）吞入 open_ocean，
+        # 避免把 165px 巡逻海岸线偏移推向内陆草坡与木栈桥坡道（2026-12-06 13:57 实机回归）。
         day = np.zeros((720, 1280, 3), dtype=np.uint8)
-        day[460:, :] = (110, 155, 185)
-        day[240:460, :] = (174, 156, 49)
-        day[:240, :] = (168, 138, 24)
+        day[460:, :] = (108, 110, 112)       # 冷色/中性海岸（排除 _apply_warm_cyan_ext 暖霞路径）
+        day[240:460, :] = (148, 168, 46)     # 近岸浅滩青绿水（H≈84, B-G=-20）
+        day[:240, :] = (168, 138, 24)        # 已检出的明亮深海（V=168）
         oc_day = cv_mod.segment_open_ocean(day)
         self.assertEqual(int(oc_day[120, 640]), 255)
-        self.assertEqual(int(oc_day[360, 640]), 255)
+        self.assertEqual(int(oc_day[360, 640]), 0)
 
-        # Dimmer cool overcast ocean (V=136 < 150, cold shore warm_ctx < 0.10) rejects shallow reef band.
         overcast = np.zeros((720, 1280, 3), dtype=np.uint8)
         overcast[460:, :] = (108, 110, 112)
         overcast[240:460, :] = (138, 126, 44)
@@ -751,108 +777,59 @@ class TestCodexReviewFixesV13(unittest.TestCase):
         self.assertEqual(ad_dl.events[-1][1], "up")
         self.assertEqual([ts for ts, k in ad_dl.events if k == "down" and ts >= 0.46], [])
 
-    def test_reel_loop_flushes_on_time_during_sudden_072s_blocking_capture_spike(self) -> None:
-        import contextvars
+    def test_reel_loop_keeps_capture_strictly_on_main_thread_for_ipc_safety(self) -> None:
         import threading
-        import time
 
+        # 实机回归防线（2026-12-06 14:01/14:03 Transceiver.cpp:515 size mismatch）：
+        # MaaFramework AgentServer 的 Transceiver IPC 套接字严格单线程；capture_frame 与 adapter
+        # 必须 100% 在主线程同步执行，绝不可使用后台线程并发抓帧。
         main_tid = threading.get_ident()
-        t0 = time.monotonic()
-        cap_calls = [0]
-        adapter_tids: set[int] = set()
-        # 模拟 MaaFramework C++ ControllerAgent 串行队列锁：post_screencap 与 release_mouse/post_touch_up 共用同一把锁。
-        ctrl_queue_lock = threading.Lock()
-        force_up_calls = [0]
-        session_var: contextvars.ContextVar[str] = contextvars.ContextVar("test_active_session", default="none")
-        seen_ctx_values: list[str] = []
+        cap_tids: set[int] = set()
+        ad_tids: set[int] = set()
+        ad = TestReelLoopOptimalStrategyV13._FakeClockAdapter()
+        orig_down = ad.mouse_down
+        orig_rel = ad.release_mouse
 
-        class _RealClockSerialQueueAdapter:
-            def __init__(self) -> None:
-                self.buttons: set[int] = set()
-                self.events: list[tuple[float, str]] = []
+        def _down(btn: int) -> None:
+            ad_tids.add(threading.get_ident())
+            orig_down(btn)
 
-            def window_alive(self) -> bool:
-                return True
+        def _rel(btn: int) -> None:
+            ad_tids.add(threading.get_ident())
+            orig_rel(btn)
 
-            def foreground(self) -> bool:
-                return True
+        ad.mouse_down = _down  # type: ignore[method-assign]
+        ad.release_mouse = _rel  # type: ignore[method-assign]
 
-            def capturable(self) -> bool:
-                return True
-
-            def mouse_down(self, btn: int) -> None:
-                adapter_tids.add(threading.get_ident())
-                self.buttons.add(btn)
-                self.events.append((time.monotonic() - t0, "down"))
-
-            def release_mouse(self, btn: int) -> None:
-                # 若未走 immediate force_mouse_up，会被正在持锁 0.72s 的 post_screencap 堵死。
-                with ctrl_queue_lock:
-                    adapter_tids.add(threading.get_ident())
-                    self.buttons.discard(btn)
-                    self.events.append((time.monotonic() - t0, "up"))
-
-            def force_mouse_up(self, btn: int) -> None:
-                # 直走 Win32 mouse_event/SendInput，不经过 ControllerAgent 串行锁。
-                del btn
-                adapter_tids.add(threading.get_ident())
-                force_up_calls[0] += 1
-                self.events.append((time.monotonic() - t0, "up"))
-
-        def _spiky_capture():
-            seen_ctx_values.append(session_var.get())
-            cap_calls[0] += 1
-            delay = 0.72 if cap_calls[0] == 3 else 0.06
-            with ctrl_queue_lock:
-                time.sleep(delay)
+        def _cap():
+            cap_tids.add(threading.get_ident())
+            ad.now += 0.04
             return np.zeros((4, 4, 3), dtype=np.uint8)
 
-        ad = _RealClockSerialQueueAdapter()
-        tok = session_var.set("sess-42")
-        try:
-            res = fv_mod.run_reel_loop(
-                ad,
-                SimpleNamespace(
-                    tool_tab_ready=True,
-                    is_tool_visible=lambda _f: False,
-                    detect_red_line=lambda _f, region=None: None,
-                ),
-                capture_frame=_spiky_capture,
-                sleep_fn=lambda s: (time.sleep(s), True)[1],
-                is_stopped=lambda: False,
-                now_fn=time.monotonic,
-                reel_timeout=1.10,
-                hdr_guard=True,
-            )
-        finally:
-            session_var.reset(tok)
-
-        self.assertEqual(res.outcome, "timeout")
+        res = fv_mod.run_reel_loop(
+            ad,
+            SimpleNamespace(
+                tool_tab_ready=True,
+                is_tool_visible=lambda _f: ad.now >= 1.80,
+                detect_red_line=lambda _f, region=None: None,
+            ),
+            capture_frame=_cap,
+            sleep_fn=lambda s: (setattr(ad, "now", ad.now + s), True)[1],
+            is_stopped=lambda: False,
+            now_fn=lambda: ad.now,
+            reel_timeout=5.0,
+            hdr_guard=True,
+        )
+        self.assertEqual(res.outcome, "caught")
+        self.assertEqual(cap_tids, {main_tid})
+        self.assertEqual(ad_tids, {main_tid})
         self.assertNotIn(0, ad.buttons)
-        self.assertGreaterEqual(cap_calls[0], 3)
-        self.assertGreaterEqual(force_up_calls[0], 1, "expected immediate force_mouse_up during blocking capture")
-        # adapter 严禁跨线程调用，全部鼠标事件必须在主线程发出。
-        self.assertEqual(adapter_tids, {main_tid})
-        # ContextVar（active_session）必须完整传播到工作线程内的 capture_frame。
-        self.assertTrue(seen_ctx_values and all(v == "sess-42" for v in seen_ctx_values), seen_ctx_values)
 
-        holds: list[float] = []
-        down_at: float | None = None
-        for ts, kind in ad.events:
-            if kind == "down":
-                down_at = ts
-            elif kind == "up" and down_at is not None:
-                holds.append(ts - down_at)
-                down_at = None
-        self.assertGreaterEqual(len(holds), 2, f"expected mid-spike flush: {ad.events}")
-        # 绕开 ControllerAgent 串行锁后，即使第 3 帧突发持锁阻塞 0.72s，最大连按仍 <= 0.50s。
-        self.assertLessEqual(max(holds), 0.50, f"spike caused overlong hold: {holds}, events={ad.events}")
-
-        # 异常在工作线程抛出后必须在主线程原样传播，且先松开左键再回收线程。
+        # 截图异常必须在主线程原样传播且先释放左键。
         class _CustomCaptureBoom(RuntimeError):
             pass
 
-        ad_boom = _RealClockSerialQueueAdapter()
+        ad_boom = TestReelLoopOptimalStrategyV13._FakeClockAdapter()
         with self.assertRaises(_CustomCaptureBoom):
             fv_mod.run_reel_loop(
                 ad_boom,
@@ -864,7 +841,7 @@ class TestCodexReviewFixesV13(unittest.TestCase):
                 capture_frame=lambda: (_ for _ in ()).throw(_CustomCaptureBoom("bad frame")),
                 sleep_fn=lambda _s: True,
                 is_stopped=lambda: False,
-                now_fn=time.monotonic,
+                now_fn=lambda: ad_boom.now,
                 reel_timeout=2.0,
                 hdr_guard=True,
             )

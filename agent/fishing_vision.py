@@ -7,10 +7,11 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable, Iterable
-from concurrent.futures import ThreadPoolExecutor, wait as futures_wait
-import contextvars
+import ctypes
+import ctypes.wintypes
 from dataclasses import dataclass
 import math
+import os
 from pathlib import Path
 import re
 
@@ -589,16 +590,20 @@ class FishingVision:
 
         from illuminant import estimate_scene_illuminant
 
-        # 强橘红/粉紫日落背景（实测 16:56 粉紫浪花 H≈165, S≈90, V≈130）下收紧粉红下限，
-        # 消除日落海浪误报为断线红线，同时保留高亮度自发光红线告警（V>=200）；正常时段零改动。
-        high_s_min, high_v_min = (120, 180) if estimate_scene_illuminant(frame).is_strong_sunset else (60, 100)
+        # v0.1.15 (0bf2e37) 三段红线掩膜 + 本地强日落动态抬高下限：
+        # - high [165, 179]: 屏蔽街市紫砖（H<=162）与暗湿岸沙边（S<=95, V<=135），强日落再抬至 (120, 180)
+        # - pure [0, 2]: 匹配浪花/日落背景下的纯亮红危险线
+        # - warm [3, 6]: 高饱和度屏蔽三文鱼色湿沙与日落木桥
+        is_sunset = estimate_scene_illuminant(frame).is_strong_sunset
+        high_s_min, high_v_min = (120, 180) if is_sunset else (110, 145)
         mask_high = cv2.inRange(
             hsv,
-            np.array([150, high_s_min, high_v_min], dtype=np.uint8),
+            np.array([165, high_s_min, high_v_min], dtype=np.uint8),
             np.array([179, 255, 255], dtype=np.uint8),
         )
-        mask_low = cv2.inRange(hsv, np.array([0, 190, 150], dtype=np.uint8), np.array([8, 255, 255], dtype=np.uint8))
-        red_mask = cv2.bitwise_or(mask_high, mask_low)
+        mask_pure = cv2.inRange(hsv, np.array([0, 130, 165], dtype=np.uint8), np.array([2, 255, 255], dtype=np.uint8))
+        mask_warm = cv2.inRange(hsv, np.array([3, 185, 155], dtype=np.uint8), np.array([6, 255, 255], dtype=np.uint8))
+        red_mask = cv2.bitwise_or(cv2.bitwise_or(mask_high, mask_pure), mask_warm)
 
         if int(cv2.countNonZero(red_mask)) < 60:
             return None
@@ -635,6 +640,7 @@ class FishingVision:
         sample_count = 40
         thicknesses: list[int] = []
         hit_samples = 0
+        flank_red_hits = 0
         for i in range(sample_count):
             t = (i + 0.5) / sample_count
             cx = x1 + (x2 - x1) * t
@@ -668,12 +674,20 @@ class FishingVision:
                 else:
                     break
             thicknesses.append(width)
+            # 孤立细红线两侧应为非红水面；大面积红衣/旗帜/屋顶会填满 ±7..12px 垂直侧翼（0bf2e37）。
+            for d in (-12, -9, -7, 7, 9, 12):
+                px = int(round(cx + nx * d))
+                py = int(round(cy + ny * d))
+                if 0 <= px < rw and 0 <= py < rh and red_mask[py, px] > 0:
+                    flank_red_hits += 1
 
         if hit_samples < 26 or not thicknesses:
             return None
         median_thickness = float(np.median(thicknesses))
         max_thickness = 5.5 if best_len < 130.0 else 6.5
         if median_thickness > max_thickness:
+            return None
+        if (flank_red_hits / max(1, hit_samples * 6)) > 0.18:
             return None
 
         ys, xs = np.nonzero(red_mask)
@@ -764,6 +778,99 @@ def set_left_hold(
     return False
 
 
+def _query_windows_hdr_active() -> bool:
+    """纯 Win32 查询当前活动显示器是否开启 Windows HDR（零遥测、零外部依赖）。"""
+    if os.name != "nt":
+        return False
+    try:
+        wt = ctypes.wintypes
+        user32 = ctypes.windll.user32
+        qdc_only_active = 2
+        info_get_advanced_color = 9
+
+        class _Luid(ctypes.Structure):
+            _fields_ = [("LowPart", wt.DWORD), ("HighPart", wt.LONG)]
+
+        class _PathSource(ctypes.Structure):
+            _fields_ = [
+                ("adapterId", _Luid),
+                ("id", wt.UINT),
+                ("modeInfoIdx", wt.UINT),
+                ("statusFlags", wt.UINT),
+            ]
+
+        class _Rational(ctypes.Structure):
+            _fields_ = [("Numerator", wt.UINT), ("Denominator", wt.UINT)]
+
+        class _PathTarget(ctypes.Structure):
+            _fields_ = [
+                ("adapterId", _Luid),
+                ("id", wt.UINT),
+                ("modeInfoIdx", wt.UINT),
+                ("outputTechnology", wt.UINT),
+                ("rotation", wt.UINT),
+                ("scaling", wt.UINT),
+                ("refreshRate", _Rational),
+                ("scanLineOrdering", wt.UINT),
+                ("targetAvailable", wt.BOOL),
+                ("statusFlags", wt.UINT),
+            ]
+
+        class _PathInfo(ctypes.Structure):
+            _fields_ = [("sourceInfo", _PathSource), ("targetInfo", _PathTarget), ("flags", wt.UINT)]
+
+        class _ModeInfo(ctypes.Structure):
+            _fields_ = [("infoType", wt.UINT), ("id", wt.UINT), ("adapterId", _Luid), ("pad", ctypes.c_byte * 48)]
+
+        class _DeviceInfoHeader(ctypes.Structure):
+            _fields_ = [("type", wt.UINT), ("size", wt.UINT), ("adapterId", _Luid), ("id", wt.UINT)]
+
+        class _AdvancedColorInfo(ctypes.Structure):
+            _fields_ = [
+                ("header", _DeviceInfoHeader),
+                ("value", wt.UINT),
+                ("colorEncoding", wt.UINT),
+                ("bitsPerColorChannel", wt.UINT),
+            ]
+
+        n_paths = wt.UINT(0)
+        n_modes = wt.UINT(0)
+        if user32.GetDisplayConfigBufferSizes(qdc_only_active, ctypes.byref(n_paths), ctypes.byref(n_modes)) != 0:
+            return False
+        if n_paths.value == 0:
+            return False
+        paths = (_PathInfo * n_paths.value)()
+        modes = (_ModeInfo * max(1, n_modes.value))()
+        if user32.QueryDisplayConfig(qdc_only_active, ctypes.byref(n_paths), paths, ctypes.byref(n_modes), modes, None) != 0:
+            return False
+        for i in range(n_paths.value):
+            info = _AdvancedColorInfo()
+            info.header.type = info_get_advanced_color
+            info.header.size = ctypes.sizeof(info)
+            info.header.adapterId = paths[i].targetInfo.adapterId
+            info.header.id = paths[i].targetInfo.id
+            if user32.DisplayConfigGetDeviceInfo(ctypes.byref(info)) == 0 and bool(info.value & 0x2):
+                return True
+        return False
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
+def _is_idle_hud(vision: FishingVision, frame: np.ndarray | None) -> bool:
+    """Return True when the bottom-right HUD shows the player is back in idle (not cast/reeling)."""
+    if frame is None:
+        return False
+    if getattr(vision, "tool_tab_ready", False):
+        is_vis = getattr(vision, "is_tool_visible", None)
+        if callable(is_vis) and is_vis(frame):
+            return True
+    if getattr(vision, "rod_action_ready", True):
+        is_eq = getattr(vision, "is_fishing_rod_equipped", None)
+        if callable(is_eq) and is_eq(frame):
+            return True
+    return False
+
+
 def retract_cast_and_wait(
     runtime,
     adapter,
@@ -772,29 +879,26 @@ def retract_cast_and_wait(
     timeout_s: float = 2.4,
     retries: int = 2,
 ) -> bool:
-    """Click LMB to retract an idle fishing line and wait until the Tab tool badge returns."""
+    """Click LMB to retract an idle fishing line and wait until the idle HUD returns."""
     from task_control import task_time
 
-    rod_equipped_fn = getattr(vision, "is_fishing_rod_equipped", None)
+    hud_checkable = bool(getattr(vision, "tool_tab_ready", False) or getattr(vision, "rod_action_ready", False))
     attempts = max(1, int(retries))
     for _ in range(attempts):
         if runtime.stopped:
             return False
         pre = runtime.capture()
-        if pre is not None and (
-            (vision.tool_tab_ready and vision.is_tool_visible(pre))
-            or (callable(rod_equipped_fn) and rod_equipped_fn(pre))
-        ):
+        if _is_idle_hud(vision, pre):
             return True
         adapter.click_mouse(0, seconds=0.08)
-        if not vision.tool_tab_ready:
+        if not hud_checkable:
             runtime.sleep(1.8)
             return True
         deadline = task_time.monotonic() + timeout_s
         while task_time.monotonic() < deadline and not runtime.stopped:
             runtime.sleep(0.15)
             frame = runtime.capture()
-            if frame is not None and vision.is_tool_visible(frame):
+            if _is_idle_hud(vision, frame):
                 return True
     return False
 
@@ -808,6 +912,7 @@ def run_reel_loop(
     is_stopped,
     now_fn,
     detect_dialogue=None,
+    detect_reticle=None,
     reel_timeout: float = 45.0,
     allow_background: bool = True,
     initial_lift_s: float = INITIAL_LIFT_HOLD_S,
@@ -822,20 +927,9 @@ def run_reel_loop(
 ) -> ReelResult:
     """Shared reeling state machine for all fishing modes and resident assist.
 
-    Grounded in 《星布谷地》's exact drag/snap rules across all 7 sea-fish struggle profiles:
-    - Safe (white/yellow/orange) phases: 100% continuous left-mouse hold (theoretical max speed).
-    - Red danger phase: continuous input snaps at 0.80s, ANY single non-input render frame resets
-      the snap timer to 0.0s and unlocks state exit once duration elapses, while pulling during
-      red always slows fish escape (or even reels easy fish in). Therefore:
-        1. On red entry (if held >= 80ms): immediately release for a crisp `red_release_s` (45ms,
-           spanning >=1 frame at 30 FPS and >=2 frames at 60 FPS) to flush the snap timer.
-        2. While red persists: hold up to `red_hold_s` (160ms, ~78% duty cycle) while continuing
-           to capture frames every ~50ms for instant catch/dialogue detection, then flush 45ms.
-        3. On red clear: resume continuous hold immediately with zero dead-release wait.
-    - Universal anti-snap heartbeat: enabled by default (`hdr_guard=None` or `True`), inserting a
-      brief 45ms micro-release every 480ms (~91% duty cycle) even if red HSV detection is blinded
-      by HDR, splash/foliage occlusion, short close-range lines, or unusual camera angles,
-      guaranteeing zero 0.80s snaps across all fish profiles.
+    严格单线程执行 `capture_frame()`：MaaFramework `AgentServer` 的 `Transceiver` IPC
+    套接字非线程安全，严禁在子线程并发调用截图（实机已复现与 `get_node_data` 撞包导致
+    `handle_image size mismatch [header.size=2764800] [msg.size()=90]` 并永久死锁）。
     """
     eff_red_hold = max(0.04, float(red_hold_s if red_hold_s is not None else red_tap_pulse))
     eff_red_release = max(
@@ -846,9 +940,12 @@ def run_reel_loop(
             else max(0.035, float(red_tap_interval) - eff_red_hold)
         ),
     )
-    use_hdr_heartbeat = True if hdr_guard is None else bool(hdr_guard)
+    # 5b66671: 仅 Windows HDR 开启（或显式 hdr_guard=True）时启用 0.48s 防断线心跳；
+    # 常规 SDR 无红线阶段保持纯连续长按，杜绝收竿结束瞬间微松重按触发二次抛竿。
+    use_hdr_heartbeat = _query_windows_hdr_active() if hdr_guard is None else bool(hdr_guard)
     eff_hb_hold = max(0.15, float(heartbeat_hold_s))
     eff_hb_release = max(0.035, float(heartbeat_release_s))
+    hud_checkable = bool(getattr(vision, "tool_tab_ready", False) or getattr(vision, "rod_action_ready", False))
 
     reel_start = now_fn()
     reel_deadline = reel_start + reel_timeout
@@ -887,10 +984,10 @@ def run_reel_loop(
             hold_started_at = now_fn()
         return ok
 
-    def _flush_and_rehold(release_s: float, *, immediate: bool = False) -> bool:
-        """Drop LMB for a crisp `release_s` (single-frame snap reset + state-exit unlock), then re-hold."""
-        nonlocal outcome
-        if not _hold(False, immediate=immediate):
+    def _flush_and_rehold(release_s: float, *, check_idle: bool = True) -> bool:
+        """Drop LMB for a crisp `release_s`, verify not back in idle/dialogue, then re-hold."""
+        nonlocal outcome, dialogue_frame
+        if not _hold(False):
             outcome = "focus_lost"
             return False
         if sleep_fn(release_s) is False:
@@ -901,26 +998,35 @@ def run_reel_loop(
             return False
         if now_fn() >= reel_deadline:
             return False
-        if not _can_drive() or not _hold(True, immediate=immediate):
+        if check_idle and (hud_checkable or detect_dialogue is not None) and (now_fn() - reel_start) >= 0.80:
+            chk = capture_frame()
+            if is_stopped():
+                outcome = "stopped"
+                return False
+            if chk is not None:
+                if detect_dialogue is not None and detect_dialogue(chk) is not None:
+                    outcome = "new_catch"
+                    dialogue_frame = chk
+                    return False
+                if hud_checkable and _is_idle_hud(vision, chk):
+                    outcome = "caught"
+                    return False
+            if now_fn() >= reel_deadline:
+                return False
+        if not _can_drive() or not _hold(True):
             outcome = "focus_lost"
             return False
         return True
 
-    def _maybe_flush_heartbeat(cur_now: float, *, lead_s: float = 0.0) -> bool | None:
+    def _maybe_flush_heartbeat(cur_now: float, *, lead_s: float = 0.0, check_idle: bool = True) -> bool | None:
         """Enforce anti-snap heartbeat cap across slow captures, `frame is None`, and `initial_lift_s`."""
-        if not use_hdr_heartbeat or hold_started_at is None:
+        if not use_hdr_heartbeat or hold_started_at is None or tab_visible_streak > 0:
             return None
         if (cur_now - hold_started_at) >= max(0.0, eff_hb_hold - lead_s):
-            return _flush_and_rehold(eff_hb_release)
+            return _flush_and_rehold(eff_hb_release, check_idle=check_idle)
         return None
 
     est_cap_s = 0.06
-    hung_capture = False
-    cap_exec: ThreadPoolExecutor | None = (
-        ThreadPoolExecutor(max_workers=1, thread_name_prefix="reel-cap")
-        if use_hdr_heartbeat
-        else None
-    )
     try:
         if not _can_drive() or not _hold(True):
             return ReelResult(outcome="focus_lost", red_events=0, used_background=used_background)
@@ -933,9 +1039,9 @@ def run_reel_loop(
                 outcome = "focus_lost"
                 break
             released_for_cap = False
-            if use_hdr_heartbeat and hold_started_at is not None:
+            if use_hdr_heartbeat and hold_started_at is not None and tab_visible_streak == 0:
                 if est_cap_s >= eff_hb_hold * 0.85:
-                    # 单次截图耗时接近心跳上限时，在阻塞截图前先松键防断线。
+                    # 单次截图耗时接近心跳上限时，在同步截图前先松键防断线（绝不跨线程调用 IPC 截图）。
                     if not _hold(False):
                         outcome = "focus_lost"
                         break
@@ -948,83 +1054,25 @@ def run_reel_loop(
                     if now_fn() >= reel_deadline:
                         break
                     released_for_cap = True
-                elif _maybe_flush_heartbeat(now_fn(), lead_s=est_cap_s) is False:
+                elif _maybe_flush_heartbeat(now_fn(), lead_s=est_cap_s, check_idle=True) is False:
                     break
             if now_fn() >= reel_deadline:
                 _hold(False)
                 break
 
             cap_t0 = now_fn()
-            if cap_exec is not None and hold_started_at is not None:
-                # 异步提交截图并复制 ContextVar（保留 active_session()），主线程按短步长等待；
-                # 等待期间松键一律传 immediate=True，直走 Win32 绕开 MaaFramework post_screencap 串行队列。
-                cap_ctx = contextvars.copy_context()
-                fut = cap_exec.submit(cap_ctx.run, capture_frame)
-                got_frame = False
-                aborted_in_cap = False
-                frame = None
-                while not fut.done():
-                    cur_t = now_fn()
-                    if is_stopped():
-                        _hold(False, immediate=True)
-                        outcome = "stopped"
-                        aborted_in_cap = True
-                        break
-                    if not _can_drive():
-                        _hold(False, immediate=True)
-                        outcome = "focus_lost"
-                        aborted_in_cap = True
-                        break
-                    if cur_t >= reel_deadline:
-                        _hold(False, immediate=True)
-                        aborted_in_cap = True
-                        break
-                    if hold_started_at is not None:
-                        held_in_cap = cur_t - hold_started_at
-                        hb_cap = max(0.0, eff_hb_hold - 0.025)
-                        if held_in_cap >= hb_cap:
-                            if not _flush_and_rehold(eff_hb_release, immediate=True):
-                                aborted_in_cap = True
-                                break
-                            continue
-                        rem_hb = max(0.0, hb_cap - held_in_cap)
-                    else:
-                        rem_hb = 0.015
-                    rem_dl = max(0.0, reel_deadline - cur_t)
-                    wait_step = min(0.015, max(0.002, min(rem_hb, rem_dl)))
-                    done_step, _ = futures_wait((fut,), timeout=wait_step)
-                    if fut in done_step:
-                        frame = fut.result()
-                        got_frame = True
-                        break
-                    # 虚拟时钟单测中 futures_wait 超时不会推进 now_fn()，回退 sleep_fn 推进时钟。
-                    if now_fn() <= cur_t and sleep_fn(wait_step) is False:
-                        _hold(False, immediate=True)
-                        outcome = "stopped"
-                        aborted_in_cap = True
-                        break
-                if aborted_in_cap:
-                    # 左键已通过 immediate=True 立即释放：用 futures_wait 区分已就绪异常（含 TimeoutError）与失焦挂起。
-                    done_abort, _ = futures_wait((fut,), timeout=0.05)
-                    if fut in done_abort:
-                        fut.result()
-                    else:
-                        hung_capture = True
-                    break
-                if not got_frame:
-                    frame = fut.result()
-            else:
-                frame = capture_frame()
+            # 严格在主线程同步抓帧，避免并发访问 MaaFramework AgentServer 单线程 Transceiver IPC 套接字。
+            frame = capture_frame()
             now = now_fn()
             cap_dt = max(0.0, now - cap_t0)
             if cap_dt > 0.0:
                 est_cap_s = max(0.06, cap_dt)
             if is_stopped():
-                _hold(False, immediate=cap_exec is not None)
+                _hold(False)
                 outcome = "stopped"
                 break
             if not _can_drive():
-                _hold(False, immediate=cap_exec is not None)
+                _hold(False)
                 outcome = "focus_lost"
                 break
             if now >= reel_deadline:
@@ -1036,7 +1084,7 @@ def run_reel_loop(
                         outcome = "focus_lost"
                         break
                 else:
-                    hb_res = _maybe_flush_heartbeat(now)
+                    hb_res = _maybe_flush_heartbeat(now, check_idle=False)
                     if hb_res is False:
                         break
                 wait_nil = 0.05
@@ -1056,9 +1104,9 @@ def run_reel_loop(
                 dialogue_frame = frame
                 break
 
-            # Priority 2: Bottom-right Tab icon returned -> catch completed.
-            if vision.tool_tab_ready and elapsed >= 1.0:
-                if vision.is_tool_visible(frame):
+            # Priority 2: Bottom-right idle HUD (Tab or idle rod icon) returned -> catch completed (5b66671).
+            if hud_checkable and elapsed >= 0.80:
+                if _is_idle_hud(vision, frame):
                     tab_visible_streak += 1
                     if tab_visible_streak >= 2:
                         _hold(False)
@@ -1066,6 +1114,19 @@ def run_reel_loop(
                         break
                 else:
                     tab_visible_streak = 0
+
+            # 5b66671: 收线过程中绝不会出现抛竿瞄准准星；一旦出现说明误从空闲起手瞄准，立即松手结束。
+            if detect_reticle is not None and elapsed >= 0.40 and detect_reticle(frame) is not None:
+                _hold(False)
+                outcome = "caught"
+                break
+
+            # 刚看到空闲 HUD 时冻结微松重按，再持键确认 1 帧避免从空闲状态误起手二次抛竿。
+            if tab_visible_streak > 0:
+                if sleep_fn(0.05) is False:
+                    outcome = "stopped"
+                    break
+                continue
 
             if released_for_cap:
                 if not _can_drive() or not _hold(True):
@@ -1076,7 +1137,17 @@ def run_reel_loop(
                 elapsed = now - reel_start
             else:
                 # 慢截图返回后立即执行心跳检查，防止进入后续视觉检测前持续按住超时。
-                hb_res = _maybe_flush_heartbeat(now)
+                if (
+                    use_hdr_heartbeat
+                    and hold_started_at is not None
+                    and (now - hold_started_at) >= eff_hb_hold
+                    and detect_reticle is not None
+                    and detect_reticle(frame) is not None
+                ):
+                    _hold(False)
+                    outcome = "caught"
+                    break
+                hb_res = _maybe_flush_heartbeat(now, check_idle=True)
                 if hb_res is False:
                     break
                 if hb_res is True:
@@ -1156,6 +1227,10 @@ def run_reel_loop(
                 if use_hdr_heartbeat:
                     held_s = (now - hold_started_at) if hold_started_at is not None else 0.0
                     if held_s >= eff_hb_hold:
+                        if detect_reticle is not None and detect_reticle(frame) is not None:
+                            _hold(False)
+                            outcome = "caught"
+                            break
                         if not _flush_and_rehold(eff_hb_release):
                             break
                         if sleep_fn(0.05) is False:
@@ -1177,14 +1252,7 @@ def run_reel_loop(
                         outcome = "stopped"
                         break
     finally:
-        set_left_hold(
-            adapter,
-            False,
-            allow_background=allow_background,
-            immediate=cap_exec is not None,
-        )
-        if cap_exec is not None:
-            cap_exec.shutdown(wait=not hung_capture, cancel_futures=True)
+        set_left_hold(adapter, False, allow_background=allow_background)
 
     return ReelResult(
         outcome=outcome,

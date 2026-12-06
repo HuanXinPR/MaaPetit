@@ -464,62 +464,6 @@ def segment_open_ocean(bgr: np.ndarray) -> np.ndarray:
         keep_closed[hud_wc > 0] = 0
         return cv2.bitwise_or(base_oc, keep_closed)
 
-    def _extend_sunlit_teal_shelf(base_ocean: np.ndarray) -> np.ndarray:
-        """Geodesically extend bright sunlit open ocean (median V >= 150) into adjacent smooth
-        turquoise/cyan-teal nearshore water (v0.1.13 e777b5c), stopping before surf foam & textured reefs."""
-        if int(np.count_nonzero(base_ocean)) < 12000:
-            return base_ocean
-        if float(np.median(vv[base_ocean > 0])) < 150.0:
-            return base_ocean
-        white_foam = ((ss <= 52.0) & (vv >= 168.0)).astype(np.uint8) * 255
-        white_foam = cv2.morphologyEx(
-            white_foam, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-        )
-        not_foam = white_foam == 0
-        rg_ratio_s = r / np.maximum(g, 1.0)
-        shelf = (
-            (hh >= 78.0)
-            & (hh <= 97.0)
-            & (ss >= 145.0)
-            & (vv >= 118.0)
-            & (vv <= 235.0)
-            & (r_ratio <= 0.42)
-            & (rg_ratio_s <= 0.37)
-            & (bg_diff >= -32.0)
-            & (bg_diff <= 22.0)
-            & not_foam
-        ).astype(np.uint8) * 255
-        shelf = cv2.morphologyEx(
-            shelf, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-        )
-        if int(np.count_nonzero(shelf)) < 4000:
-            return base_ocean
-        merged = _fast_morph_close(cv2.bitwise_or(base_ocean, shelf), 21)
-        merged[~not_foam] = 0
-        merged_anchor = cv2.bitwise_or(base_ocean, merged)
-        num_s, lbl_s, _, _ = cv2.connectedComponentsWithStats(merged_anchor)
-        ext = np.zeros_like(base_ocean)
-        for s_lbl in range(1, num_s):
-            cm = lbl_s == s_lbl
-            if np.any(base_ocean[cm] > 0):
-                ext[cm] = 255
-        added = (ext > 0) & (base_ocean == 0)
-        if int(np.count_nonzero(added)) < 4000:
-            return base_ocean
-        vv_f = vv.astype(np.float32)
-        vv_hf_s = np.abs(vv_f - cv2.GaussianBlur(vv_f, (0, 0), 2.0))
-        if float(np.median(vv_hf_s[added])) > 1.45 or float(np.median(vv_f[added])) < 128.0:
-            return base_ocean
-        inv_s = cv2.bitwise_not(ext)
-        nh_s, lh_s, sh_s, _ = cv2.connectedComponentsWithStats(inv_s)
-        for h_lbl in range(1, nh_s):
-            if sh_s[h_lbl, cv2.CC_STAT_AREA] <= 28000:
-                hx, hy, hbw, hbh, _ = sh_s[h_lbl]
-                if hx > 0 and hy > 0 and hx + hbw < fw and hy + hbh < fh:
-                    if float(np.mean(~not_foam[lh_s == h_lbl])) < 0.30:
-                        ext[lh_s == h_lbl] = 255
-        return ext
-
     strict_area = int(np.count_nonzero(ocean))
     # 1723980：明亮晴海（med_v > 125）早退；暗夜/阴天（<= 125）允许 muted_seed 找回远海雾霾深水。
     strict_med_v = float(np.median(vv[strict_seed])) if strict_area >= 20000 else 0.0
@@ -553,8 +497,8 @@ def segment_open_ocean(bgr: np.ndarray) -> np.ndarray:
                     if touch_lbls.size > 0:
                         lut = np.zeros(n_se, dtype=np.uint8)
                         lut[touch_lbls] = 255
-                        return _apply_warm_cyan_ext(_extend_sunlit_teal_shelf(cv2.bitwise_or(ocean, lut[lbl_se])))
-        return _apply_warm_cyan_ext(_extend_sunlit_teal_shelf(ocean))
+                        return _apply_warm_cyan_ext(cv2.bitwise_or(ocean, lut[lbl_se]))
+        return _apply_warm_cyan_ext(ocean)
 
     muted_seed = (
         (hh >= 93)
@@ -569,7 +513,7 @@ def segment_open_ocean(bgr: np.ndarray) -> np.ndarray:
         r_cap_m = min(0.44, float(np.median(r_ratio[muted_seed])) + 0.09)
         muted_ocean = _extract_ocean(muted_seed, s_min_m, r_cap_m)
         if int(np.count_nonzero(muted_ocean)) >= max(20000, strict_area * 2):
-            return _apply_warm_cyan_ext(_extend_sunlit_teal_shelf(cv2.bitwise_or(ocean, muted_ocean)))
+            return _apply_warm_cyan_ext(cv2.bitwise_or(ocean, muted_ocean))
         if strict_area == 0:
             ocean = muted_ocean
             strict_area = int(np.count_nonzero(ocean))
@@ -763,6 +707,9 @@ def segment_open_ocean(bgr: np.ndarray) -> np.ndarray:
                 ocean = cv2.morphologyEx(
                     ocean, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (31, 31))
                 )
+        # 优先执行 R5–R8 实机验证的 _apply_warm_cyan_ext；仅当仍为 0 像素时才由 teal_seed 兜底，
+        # 防止无雪晴海（0723/0809/午后海滩）被 teal_seed 抢先吞入浅滩偏移巡逻边界。
+        ocean = _apply_warm_cyan_ext(ocean)
         if not np.any(ocean):
             # v0.1.13 (5282224 + e777b5c)：热带浅蓝海/晴晨青绿海兜底（要求光学平滑且紧贴暖沙与白浪花）。
             teal_seed = (
@@ -836,7 +783,8 @@ def segment_open_ocean(bgr: np.ndarray) -> np.ndarray:
                             if tx > 0 and ty > 0 and tx + tbw < fw and ty + tbh < fh:
                                 teal_ocean[lh_t == lbl] = 255
                     ocean = teal_ocean
-    return _apply_warm_cyan_ext(_extend_sunlit_teal_shelf(ocean))
+        return ocean
+    return _apply_warm_cyan_ext(ocean)
 
 
 def segment_coastal_shore_water(
@@ -1976,35 +1924,6 @@ def detect_fish_shadows(
     bg_h = np.where(den > 0.05, _fast_gaussian_sigma(hh * w_f, sigma=30.0) / denom, 98.0)
     bg_b = np.where(den > 0.05, _fast_gaussian_sigma(b * w_f, sigma=30.0) / denom, b)
 
-    # v0.1.13 (5282224)：荧光/亮青碎浪带围合检测，用于剔除浪窝伪暗坑与浪边岸石误报。
-    glow_surf_mask = (
-        (hh >= 92.0)
-        & (hh <= 122.0)
-        & (ss >= 120.0)
-        & (vv >= max(ocean_v_med + 42.0, 135.0))
-        & (bg_diff >= 22.0)
-    )
-    has_glow_surf = ocean_v_med >= 70.0 and int(np.count_nonzero(glow_surf_mask)) >= 300
-    glow_ray_thetas = np.linspace(0.0, 2.0 * np.pi, 16, endpoint=False, dtype=np.float32)
-    glow_ray_rs = np.arange(8.0, 61.0, 4.0, dtype=np.float32)
-    glow_ray_dx = np.outer(np.cos(glow_ray_thetas), glow_ray_rs)
-    glow_ray_dy = np.outer(np.sin(glow_ray_thetas), glow_ray_rs)
-
-    def _glow_surf_enclosure(
-        cx_f: float, cy_f: float, bx: int, by: int, bbw: int, bbh: int
-    ) -> tuple[float, int]:
-        if not has_glow_surf:
-            return 0.0, 0
-        ex0, ey0 = max(0, bx - 24), max(0, by - 24)
-        ex1, ey1 = min(w, bx + bbw + 24), min(h, by + bbh + 24)
-        near_ratio = float(np.mean(glow_surf_mask[ey0:ey1, ex0:ex1]))
-        if near_ratio < 0.025:
-            return near_ratio, 0
-        rxs_g = np.clip(np.round(cx_f + glow_ray_dx).astype(int), 0, w - 1)
-        rys_g = np.clip(np.round(cy_f + glow_ray_dy).astype(int), 0, h - 1)
-        dirs = int(np.count_nonzero(np.any(glow_surf_mask[rys_g, rxs_g], axis=1)))
-        return near_ratio, dirs
-
     g_drop = bg_g - g
     g_rel_drop = g_drop / np.maximum(bg_g, 1.0)
     v_drop = bg_v - vv
@@ -2106,14 +2025,6 @@ def detect_fish_shadows(
             continue
         if shore_d < 18.0 and med_dh < 4.2:
             continue
-        if has_glow_surf:
-            body_v_med = float(np.median(vv[y + ys, x + xs]))
-            near_glow, glow_dirs = _glow_surf_enclosure(cx, cy, int(x), int(y), int(bw), int(bh))
-            if near_glow >= 0.025 and glow_dirs >= 4:
-                if body_v_med >= ocean_v_med + 2.0 or (
-                    body_v_med >= ocean_v_med - 4.0 and float(np.median(ss[y + ys, x + xs])) < 216.0
-                ):
-                    continue
         dist = float(np.hypot(cx - px0, cy - py0))
         candidates.append(
             FishShadow(
@@ -2133,7 +2044,7 @@ def detect_fish_shadows(
     search_day[:105, :] = False
     if max_y < h:
         search_day[max_y:, :] = False
-    min_day_bg = np.minimum(2.0, (bg_b - bg_g) + 4.0)
+    min_day_bg = np.minimum(2.0, (bg_b - bg_g) + 5.0)
     day_px = (
         search_day
         & (v_drop >= 16.0 * dark_scale)
@@ -2175,12 +2086,6 @@ def detect_fish_shadows(
             rys = np.clip(np.round(cy + pad_r * ring_sin).astype(int), 0, h - 1)
             if float(np.mean(ocean[rys, rxs] > 0)) < 0.58:
                 continue
-            if has_glow_surf:
-                near_glow_d, glow_dirs_d = _glow_surf_enclosure(
-                    cx, cy, int(x), int(y), int(bw), int(bh)
-                )
-                if near_glow_d >= 0.03 and glow_dirs_d >= 4:
-                    continue
             ring_v_p25 = float(np.percentile(vv[rys, rxs], 25))
             ring_g_p25 = float(np.percentile(g[rys, rxs], 25))
             dv25 = ring_v_p25 - body_v
@@ -2225,24 +2130,12 @@ def detect_fish_shadows(
     gb_diff = g - b
     gold_px = (
         search_gold
-        & (
-            (
-                (hh >= 10.0)
-                & (hh <= 56.0)
-                & (ss >= 22.0)
-                & (vv >= np.maximum(bg_v + 28.0, 115.0))
-                & (rb_diff >= 8.0)
-                & (gb_diff >= 12.0)
-            )
-            | (
-                (hh >= 45.0)
-                & (hh <= 67.0)
-                & (ss >= 32.0)
-                & (vv >= np.maximum(bg_v + 65.0, 200.0))
-                & (rb_diff >= 1.5)
-                & (gb_diff >= 28.0)
-            )
-        )
+        & (hh >= 10.0)
+        & (hh <= 56.0)
+        & (ss >= 22.0)
+        & (vv >= np.maximum(bg_v + 28.0, 115.0))
+        & (rb_diff >= 8.0)
+        & (gb_diff >= 12.0)
     ).astype(np.uint8) * 255
 
     if int(np.count_nonzero(gold_px)) >= 36:
@@ -2264,10 +2157,7 @@ def detect_fish_shadows(
             cy = y + float(np.mean(ys))
             peak_gold = float(np.percentile(rb_diff[y + ys, x + xs], 90))
             peak_gb = float(np.percentile(gb_diff[y + ys, x + xs], 90))
-            peak_v = float(np.percentile(vv[y + ys, x + xs], 90))
-            ok_classic = peak_gold >= 22.0 and peak_gb >= 28.0
-            ok_bright_chartreuse = peak_v >= 210.0 and peak_gold >= 2.5 and peak_gb >= 32.0
-            if not (ok_classic or ok_bright_chartreuse):
+            if peak_gold < 22.0 or peak_gb < 28.0:
                 continue
             pad_r = max(30, int(max(bw, bh) * 0.58) + 14)
             rxs = np.clip(np.round(cx + pad_r * ring_cos).astype(int), 0, w - 1)

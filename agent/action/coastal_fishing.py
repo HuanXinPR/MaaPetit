@@ -321,6 +321,7 @@ class CoastalFishingAction(CustomAction):
         harvest_counts: Counter[str],
         cast_idx: int,
         drop_xy: tuple[int, int] | None = None,
+        detect_reticle=None,
     ) -> tuple[str, int]:
         """Confirm cast, wait for golden hook bite, reel in, and dismiss catch dialogue.
 
@@ -473,6 +474,7 @@ class CoastalFishingAction(CustomAction):
                 is_stopped=lambda: runtime.stopped,
                 now_fn=task_time.monotonic,
                 detect_dialogue=detector.detect,
+                detect_reticle=detect_reticle,
                 reel_timeout=reel_timeout,
                 allow_background=runtime.allow_background,
                 red_line_bounds=COAST_RED_LINE_ROI,
@@ -1383,6 +1385,11 @@ class CoastalFishingAction(CustomAction):
                                 harvest_counts=harvest_counts,
                                 cast_idx=casts,
                                 drop_xy=aim_res.drop_xy,
+                                detect_reticle=(
+                                    coastal_vision.detect_cast_reticle
+                                    if getattr(coastal_vision, "reticle_ready", False)
+                                    else None
+                                ),
                             )
                             eats += eat_inc
                             if outcome == "stopped" or runtime.stopped:
