@@ -1,6 +1,6 @@
 """Deterministic shared coastal patrol helpers (bridge glide, obstacle bypass, loop closure).
 
-供 `coastal_fishing.py` 与 `coastal_pickup.py` 共用的纯确定性视觉控制与跨区回海辅助：
+供 `coastal_fishing.py`、`coastal_pickup.py` 与 `river_fishing.py` 共用的纯确定性视觉控制与跨区回海辅助：
 - 过桥盲走保持（Bridge Glide）+ 抗入海口 90° 内拐锁 + 掉头防乒乓保护窗口。
 - 两阶向内陆平移上桥 / 绕障机动（仅 2 阶绕行均卡死才计入 `true_turnarounds`）。
 - 环岛闭环起点 ORB 回访检测与 `patrol_mode`（`single_pass` / `one_way`）交棒判定。
@@ -229,6 +229,46 @@ def tap_jump_key(adapter, jump_binding) -> None:
         adapter._up(jump_binding)
 
 
+def should_patrol_sprint(
+    *,
+    walking: bool,
+    err_x: float | None,
+    ocean_ratio: float,
+    has_fish_candidate: bool = False,
+    fish_confirm_streak: int = 0,
+    pier_seen_streak: int = 0,
+    want_pier_bypass: bool = False,
+    fast_wall_streak: int = 0,
+    near_coast_end: bool = False,
+    near_pier: bool = False,
+    now: float = 0.0,
+    sprint_unlock_at: float = 0.0,
+    stall_ticks: int = 0,
+    glide_action: str = "normal",
+    currently_sprinting: bool = False,
+) -> bool:
+    """判定海岸巡逻当前帧是否应开启无体力消耗疾跑（含 135/155px 转向滞回）。"""
+    if (
+        (not walking)
+        or has_fish_candidate
+        or fish_confirm_streak > 0
+        or pier_seen_streak > 0
+        or want_pier_bypass
+        or fast_wall_streak > 0
+        or near_coast_end
+        or near_pier
+        or now < sprint_unlock_at
+        or stall_ticks > 0
+        or glide_action == "glide"
+        or float(ocean_ratio) < 0.14
+    ):
+        return False
+    if err_x is None:
+        return True
+    err_limit = 155.0 if currently_sprinting else 135.0
+    return abs(float(err_x)) <= err_limit
+
+
 def ensure_patrol_sprint(
     runtime,
     adapter,
@@ -242,6 +282,9 @@ def ensure_patrol_sprint(
     """按右下角金色冲刺光晕自动切换奔跑/步行（优先键盘绑定或 `VK_LSHIFT`，避开鼠标右键副作用，含 1.8s 节流）。"""
     if runtime.stopped or frame is None or (now - last_toggle_at) < min_interval_s:
         return last_toggle_at
+    fg_fn = getattr(adapter, "foreground", None)
+    if not callable(fg_fn):
+        return last_toggle_at
     from game_keys import Binding
     from navigation.beacon_nav import VK_LSHIFT, _is_sprinting
 
@@ -252,7 +295,7 @@ def ensure_patrol_sprint(
     use_binding = sprint_b is not None and getattr(sprint_b, "kind", "") == "key"
     vk = int(getattr(sprint_b, "code", VK_LSHIFT)) if use_binding else VK_LSHIFT
 
-    if not adapter.foreground():
+    if not fg_fn():
         bg_ok = getattr(adapter, "allow_background_input", None)
         click_bg = getattr(adapter, "click_window_key", None)
         if callable(bg_ok) and bg_ok() and callable(click_bg):
@@ -493,6 +536,10 @@ def try_bypass_wooden_pier(
     max_strafe_s: float = 6.0,
     margin_strafe_s: float = 0.65,
     max_fwd_s: float = 3.5,
+    max_escalations: int = 2,
+    escalation_back_s: float = 0.40,
+    escalation_strafe_s: float = 1.20,
+    max_total_strafe_s: float = 8.0,
     label: str = "",
 ) -> tuple[bool, bool]:
     """闭环绕过艾莎莎尼木栈桥/坡道（严禁旋转镜头破坏平行朝向），返回 `(bypassed, walking_now)`。
@@ -594,64 +641,181 @@ def try_bypass_wooden_pier(
     if runtime.stopped:
         return (False, False)
 
-    if not cleared_pier:
-        chk = runtime.capture()
-        chk_w = segment_fn(chk)
-        chk_l = land_fn(chk)
-        chk_s = sand_fn(chk, chk_w, chk_l)
-        still_pier = _is_pier(chk) or _in_canopy(chk)
-        if (
+    def _check_strafe_still_blocked(chk_frame) -> tuple[bool, bool]:
+        chk_w = segment_fn(chk_frame)
+        chk_l = land_fn(chk_frame)
+        chk_s = sand_fn(chk_frame, chk_w, chk_l)
+        still_pier = _is_pier(chk_frame) or _in_canopy(chk_frame)
+        ah_w_c = ahead_corridor_water_ratio(chk_w)
+        ah_s_c = ahead_corridor_water_ratio(chk_s)
+        blocked = (
             (t_strafe + 1e-6) < min_strafe_s
             or stalled_strafe
             or still_pier
-            or ahead_corridor_water_ratio(chk_w) > 0.25
-            or (hit_cliff and ahead_corridor_water_ratio(chk_s) < 0.25)
+            or ah_w_c > 0.25
+            or (hit_cliff and ah_s_c < 0.25)
+        )
+        return (blocked, still_pier)
+
+    def _run_fwd_pass() -> tuple[float, bool]:
+        f_t0 = task_time.monotonic()
+        f_ref = runtime.capture()
+        f_mot_at = f_t0
+        f_low_streak = 0
+        blocked_early = False
+        if fwd_b is not None and not runtime.stopped:
+            adapter._down(fwd_b)
+            try:
+                while not runtime.stopped:
+                    now_f = task_time.monotonic()
+                    el_f = now_f - f_t0
+                    if el_f >= max_fwd_s:
+                        break
+                    runtime.sleep(min(0.18, max(0.02, max_fwd_s - el_f)))
+                    if runtime.stopped:
+                        break
+                    now_f = task_time.monotonic()
+                    cur_f = runtime.capture()
+                    fw_mask = segment_fn(cur_f)
+                    if ahead_corridor_water_ratio(fw_mask) > 0.30 or _in_canopy(cur_f):
+                        if (now_f - f_t0) < 0.60:
+                            blocked_early = True
+                        break
+                    if (now_f - f_mot_at) >= 0.45:
+                        fm = float(motion_fn(f_ref, cur_f, ocean_side=ocean_side, ocean_mask=fw_mask))
+                        f_ref = cur_f
+                        f_mot_at = now_f
+                        if fm < 1.0:
+                            f_low_streak += 1
+                            if f_low_streak >= 2:
+                                if (now_f - f_t0) < 1.0:
+                                    blocked_early = True
+                                break
+                        else:
+                            f_low_streak = 0
+            finally:
+                adapter._up(fwd_b)
+        return (max(0.0, task_time.monotonic() - f_t0), blocked_early)
+
+    def _run_escalation_strafe(attempt_idx: int) -> bool:
+        nonlocal t_strafe, cleared_pier, stalled_strafe, hit_cliff, last_jump_at
+        rem_budget = max(0.0, float(max_total_strafe_s) - t_strafe)
+        seg_limit = min(float(escalation_strafe_s), rem_budget)
+        if hit_cliff or seg_limit < 0.20 or runtime.stopped:
+            return False
+        if back_b is not None and escalation_back_s > 0.0 and not runtime.stopped:
+            adapter._down(back_b)
+            try:
+                adapter.wait(float(escalation_back_s), restore=False)
+            finally:
+                adapter._up(back_b)
+        if runtime.stopped:
+            return False
+        now_j = task_time.monotonic()
+        if attempt_idx >= 2 and auto_jump and jump_b is not None and (now_j - last_jump_at) >= JUMP_COOLDOWN_S:
+            tap_jump_key(adapter, jump_b)
+            last_jump_at = now_j
+        if runtime.stopped:
+            return False
+
+        seg_t0 = task_time.monotonic()
+        seg_ref = runtime.capture()
+        seg_mot_at = seg_t0
+        seg_low_streak = 0
+        stalled_strafe = False
+        adapter._down(inland_b)
+        try:
+            while not runtime.stopped:
+                now_e = task_time.monotonic()
+                el_e = now_e - seg_t0
+                if el_e >= seg_limit:
+                    break
+                runtime.sleep(min(0.20, max(0.02, seg_limit - el_e)))
+                if runtime.stopped:
+                    break
+                now_e = task_time.monotonic()
+                cur_e = runtime.capture()
+                ew = segment_fn(cur_e)
+                el = land_fn(cur_e)
+                es = sand_fn(cur_e, ew, el)
+                if auto_jump and jump_check_fn is not None and jump_b is not None:
+                    if (now_e - last_jump_at) >= JUMP_COOLDOWN_S and jump_check_fn(cur_e):
+                        tap_jump_key(adapter, jump_b)
+                        last_jump_at = now_e
+                if ahead_corridor_water_ratio(el) >= 0.45:
+                    hit_cliff = True
+                    break
+                if (not cleared_pier) and (not _is_pier(cur_e)) and ahead_corridor_water_ratio(es) >= 0.40 and ahead_corridor_water_ratio(ew) <= 0.18:
+                    cleared_pier = True
+                    extra_margin = min(0.35, float(margin_strafe_s), max(0.0, float(max_total_strafe_s) - (t_strafe + (now_e - seg_t0))))
+                    if extra_margin > 0.02 and not runtime.stopped:
+                        adapter.wait(extra_margin, restore=False)
+                    break
+                if (now_e - seg_mot_at) >= 0.45:
+                    em = float(motion_fn(seg_ref, cur_e, ocean_side=ocean_side, ocean_mask=ew))
+                    seg_ref = cur_e
+                    seg_mot_at = now_e
+                    if em < 1.0:
+                        seg_low_streak += 1
+                        if seg_low_streak >= 2:
+                            stalled_strafe = True
+                            break
+                    else:
+                        seg_low_streak = 0
+        finally:
+            adapter._up(inland_b)
+        t_strafe += max(0.0, task_time.monotonic() - seg_t0)
+        return not runtime.stopped
+
+    escalations_used = 0
+    max_esc = max(0, int(max_escalations))
+    if not cleared_pier:
+        strafe_blocked, _ = _check_strafe_still_blocked(runtime.capture())
+        # 若起步即顶到内陆草坡/悬崖（hit_cliff）或真卡墙（stalled_strafe），不再盲目加深平移，立即返回掉头。
+        while (
+            strafe_blocked
+            and (not hit_cliff)
+            and (not stalled_strafe)
+            and (not runtime.stopped)
+            and escalations_used < max_esc
+            and (t_strafe + 1e-6) >= min_strafe_s
         ):
+            next_idx = escalations_used + 1
+            if not _run_escalation_strafe(next_idx):
+                break
+            escalations_used = next_idx
+            if cleared_pier:
+                strafe_blocked = False
+                break
+            strafe_blocked, _ = _check_strafe_still_blocked(runtime.capture())
+        if runtime.stopped:
+            return (False, False)
+        if strafe_blocked:
             runtime.log(
                 f"{prefix}闭环绕过木栈桥未脱离坡道（平移 {t_strafe:.1f}s/{min_strafe_s:.1f}s，stalled={stalled_strafe}，cliff={hit_cliff}），准备立即 180° 掉头。",
                 detail=True,
             )
             return (False, False)
 
-    fwd_t0 = task_time.monotonic()
-    fwd_ref = runtime.capture()
-    fwd_mot_at = fwd_t0
-    fwd_low_streak = 0
-    fwd_blocked_early = False
-    if fwd_b is not None and not runtime.stopped:
-        adapter._down(fwd_b)
-        try:
-            while not runtime.stopped:
-                now_f = task_time.monotonic()
-                el_f = now_f - fwd_t0
-                if el_f >= max_fwd_s:
-                    break
-                runtime.sleep(min(0.18, max(0.02, max_fwd_s - el_f)))
-                if runtime.stopped:
-                    break
-                now_f = task_time.monotonic()
-                cur_f = runtime.capture()
-                fw_mask = segment_fn(cur_f)
-                if ahead_corridor_water_ratio(fw_mask) > 0.30 or _in_canopy(cur_f):
-                    if (now_f - fwd_t0) < 0.60:
-                        fwd_blocked_early = True
-                    break
-                if (now_f - fwd_mot_at) >= 0.45:
-                    fm = float(motion_fn(fwd_ref, cur_f, ocean_side=ocean_side, ocean_mask=fw_mask))
-                    fwd_ref = cur_f
-                    fwd_mot_at = now_f
-                    if fm < 1.0:
-                        fwd_low_streak += 1
-                        if fwd_low_streak >= 2:
-                            if (now_f - fwd_t0) < 1.0:
-                                fwd_blocked_early = True
-                            break
-                    else:
-                        fwd_low_streak = 0
-        finally:
-            adapter._up(fwd_b)
+    t_fwd, fwd_blocked_early = _run_fwd_pass()
+    while (
+        fwd_blocked_early
+        and (not hit_cliff)
+        and (not runtime.stopped)
+        and escalations_used < max_esc
+    ):
+        next_idx = escalations_used + 1
+        runtime.log(
+            f"{prefix}绕桥直行受阻（平移 {t_strafe:.1f}s / 直行 {t_fwd:.1f}s），执行第 {next_idx}/{max_esc} 次原地加深绕行（后退 {escalation_back_s:.1f}s + 内陆平移 +{escalation_strafe_s:.1f}s）。",
+            detail=True,
+        )
+        if not _run_escalation_strafe(next_idx):
+            break
+        escalations_used = next_idx
+        if hit_cliff or runtime.stopped:
+            break
+        t_fwd, fwd_blocked_early = _run_fwd_pass()
 
-    t_fwd = max(0.0, task_time.monotonic() - fwd_t0)
     if runtime.stopped or fwd_blocked_early:
         if not runtime.stopped:
             runtime.log(
@@ -755,10 +919,11 @@ def try_bypass_wooden_pier(
     state.stable_ahead_x = None
     state.lost_coast_ticks = 0
     state.clean_walk_time = 0.0
+    esc_note = f"（含 {escalations_used} 次加深绕行）" if escalations_used > 0 else ""
     extra_note = f"（桥尾补直行 {extra_fwd_s:.1f}s）" if extra_fwd_s > 0.0 else ""
     re_note = f"，并向海回贴 {t_reapproach:.1f}s{extra_note}" if t_reapproach > 0.0 else ""
     runtime.log(
-        f"{prefix}识别到木栈桥/坡道，已闭环向内陆平移 {t_strafe:.1f}s 绕过端头并直行 {t_fwd:.1f}s 通过{re_note}。"
+        f"{prefix}识别到木栈桥/坡道，已闭环向内陆平移 {t_strafe:.1f}s 绕过端头并直行 {t_fwd:.1f}s 通过{esc_note}{re_note}。"
     )
     return (True, False)
 
@@ -1219,7 +1384,10 @@ def navigate_return_to_coast(
             return False
         if detect_pier_ramp_or_dock(frm)[0]:
             return False
-        oc = segment_open_ocean(frm)
+        try:
+            oc = segment_open_ocean(frm, include_teal_shelf=False)
+        except TypeError:
+            oc = segment_open_ocean(frm)
         if int(np.count_nonzero(oc)) < 70_000:
             return False
         return bool(is_coastal_beach_scene(frm, ocean_mask=oc))
@@ -1310,35 +1478,50 @@ def track_first_house_slot(runtime) -> str | None:
 
     if not open_map(runtime):
         return None
-    frame = runtime.capture()
-    if runtime.click_text("房屋", roi=MAP_TABS_ROI, post_delay=0.45, frame=frame) is None:
-        _close_map_with_verify(runtime)
-        return None
-    frame = runtime.capture()
-    target_name = None
-    for sx in MAP_PORTRAIT_XS:
-        if runtime.stopped:
+    map_closed = False
+    raised = False
+    try:
+        frame = runtime.capture()
+        if runtime.click_text("房屋", roi=MAP_TABS_ROI, post_delay=0.45, frame=frame) is None:
+            map_closed = _close_map_with_verify(runtime)
             return None
-        if not _slot_has_portrait(frame, sx):
-            continue
-        runtime.click(sx, MAP_PORTRAIT_Y, post_delay=0.45)
-        check = runtime.capture()
-        ocr_hits = runtime.ocr(roi=MAP_SELECTED_NAME_ROI, frame=check)
-        names = ["".join(str(getattr(h, "text", "")).split()) for h in ocr_hits if str(getattr(h, "text", "")).strip()]
-        cand_name = names[0] if names else "家园"
-        if any(skip in cand_name for skip in _COASTAL_SKIP_NAMES):
-            continue
-        if runtime.find_text(_TRACK_START_LABELS + _TRACK_ACTIVE_LABELS, roi=MAP_TRACK_BTN_ROI, frame=check) is None:
-            continue
-        target_name = cand_name
-        break
-    if not target_name:
-        _close_map_with_verify(runtime)
-        return None
-    if not _click_track_and_close(runtime, "房屋"):
-        return None
-    if not runtime.stopped:
-        hud_f = runtime.capture()
-        if any(_is_already_tracking_on_hud(runtime, hud_f, skip) for skip in _COASTAL_SKIP_NAMES):
+        frame = runtime.capture()
+        target_name = None
+        for sx in MAP_PORTRAIT_XS:
+            if runtime.stopped:
+                return None
+            if not _slot_has_portrait(frame, sx):
+                continue
+            runtime.click(sx, MAP_PORTRAIT_Y, post_delay=0.45)
+            check = runtime.capture()
+            ocr_hits = runtime.ocr(roi=MAP_SELECTED_NAME_ROI, frame=check)
+            names = ["".join(str(getattr(h, "text", "")).split()) for h in ocr_hits if str(getattr(h, "text", "")).strip()]
+            cand_name = names[0] if names else "家园"
+            if any(skip in cand_name for skip in _COASTAL_SKIP_NAMES):
+                continue
+            if runtime.find_text(_TRACK_START_LABELS + _TRACK_ACTIVE_LABELS, roi=MAP_TRACK_BTN_ROI, frame=check) is None:
+                continue
+            target_name = cand_name
+            break
+        if not target_name:
+            map_closed = _close_map_with_verify(runtime)
             return None
-    return target_name
+        ok_track = _click_track_and_close(runtime, "房屋")
+        map_closed = True
+        if not ok_track:
+            return None
+        if not runtime.stopped:
+            hud_f = runtime.capture()
+            if any(_is_already_tracking_on_hud(runtime, hud_f, skip) for skip in _COASTAL_SKIP_NAMES):
+                return None
+        return target_name
+    except BaseException:
+        raised = True
+        raise
+    finally:
+        if not map_closed and not runtime.stopped:
+            try:
+                _close_map_with_verify(runtime)
+            except Exception:
+                if not raised:
+                    raise

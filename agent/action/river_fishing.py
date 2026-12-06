@@ -220,7 +220,7 @@ def _auto_find_inland_river(
     """
     import numpy as np
     from coastal_patrol import tap_jump_key, track_first_house_slot
-    from coastal_vision import detect_ocean_side, segment_open_ocean
+    from coastal_vision import detect_ocean_side
     from navigation.beacon_nav import BeaconNavigator
     from navigation.map_river_nav import navigate_to_nearest_river_anchor
     from navigation.models import GameWindowClosed, NavigationError
@@ -237,13 +237,21 @@ def _auto_find_inland_river(
 
     max_map_river_px = 0
     nav_res = None
+    nav_arrived = False
     try:
         nav_res, max_map_river_px = navigate_to_nearest_river_anchor(runtime, timeout_s=75.0)
-        if nav_res is None and not runtime.stopped:
-            runtime.log(
-                f"【河流巡逻钓鱼】大地图未定位到可用河岸锚点（map_river_px={max_map_river_px}），"
-                "改试追踪地图「房屋」首槽前往岛屿中腹……"
-            )
+        nav_arrived = nav_res is not None and bool(getattr(nav_res, "arrived", False))
+        if not nav_arrived and not runtime.stopped:
+            if nav_res is None:
+                runtime.log(
+                    f"【河流巡逻钓鱼】大地图未定位到可用河岸锚点（map_river_px={max_map_river_px}），"
+                    "改试追踪地图「房屋」首槽前往岛屿中腹……"
+                )
+            else:
+                runtime.log(
+                    f"【河流巡逻钓鱼】前往大地图河岸锚点「{nav_res.candidate.name}」超时未到达，"
+                    "改试追踪地图「房屋」首槽前往岛屿中腹……"
+                )
             house_name = track_first_house_slot(runtime)
             if house_name and not runtime.stopped:
                 BeaconNavigator(runtime).navigate_to(house_name, timeout_s=65.0)
@@ -258,7 +266,7 @@ def _auto_find_inland_river(
         return (None, max_map_river_px)
     pitch_down_fn()
     if (side := _scan_for_river_side(runtime, segment_fn, side_fn, relative_camera_fn, beach_check_fn=beach_check_fn)) is not None:
-        if nav_res is not None:
+        if nav_arrived and nav_res is not None:
             runtime.log(
                 f"【河流巡逻钓鱼】已通过大地图锚点「{nav_res.candidate.name}」抵达河边并识别到内陆河面。"
             )
@@ -266,7 +274,7 @@ def _auto_find_inland_river(
 
     # 2. 锚点附近若仍被房屋/树冠略微遮挡，仅做最多 12s 受控补步推进（遇海滩立刻转向背海）。
     frame0 = runtime.capture()
-    ocean_side = detect_ocean_side(frame0, ocean_mask=segment_open_ocean(frame0))
+    ocean_side = detect_ocean_side(frame0)
     if ocean_side is not None:
         turn_dx = -540 if ocean_side == "right" else 540
         relative_camera_fn(runtime.controller, turn_dx, 0)
@@ -298,7 +306,7 @@ def _auto_find_inland_river(
                 if beach_check_fn(curr_f):
                     # 遇海滩立即停步掉头背海，避免往海岸/海里乱撞（右海向左负转、左海向右正转）。
                     adapter._up(fwd_b)
-                    b_side = detect_ocean_side(curr_f, ocean_mask=segment_open_ocean(curr_f))
+                    b_side = detect_ocean_side(curr_f)
                     relative_camera_fn(runtime.controller, -540 if b_side == "right" else 540, 0)
                     runtime.sleep(0.14)
                     prev_f = runtime.capture()
@@ -498,7 +506,7 @@ class RiverFishingAction(CustomAction):
         helper = CoastalFishingAction.__new__(CoastalFishingAction)
         adapter = runtime._foreground_input()
         fwd_b, jump_b = adapter.bindings.get("forward"), adapter.bindings.get("jump")
-        casts = catches = eats = turnarounds = true_turnarounds = stuck_spin_turns = stall_ticks = lost_ticks = fish_streak = fish_miss_grace = retract_attempts = 0
+        casts = catches = eats = exhausted_recoveries = turnarounds = true_turnarounds = stuck_spin_turns = stall_ticks = lost_ticks = fish_streak = fish_miss_grace = retract_attempts = 0
         last_true_turn_wt: float | None = None
         harvest_counts: Counter[str] = Counter()
         walking = place_warned = clamped_retry_used = mid_auto_find_used = False
@@ -892,24 +900,34 @@ class RiverFishingAction(CustomAction):
                         if aim_res.status == "stopped" or runtime.stopped:
                             return False
                         if aim_res.status == "stamina":
-                            cont, ate_ok, _ = helper._try_fallback_eat(
+                            cont, ate_ok, exhausted_recoveries = helper._try_fallback_eat(
                                 runtime, food_vision, aim_res.frame, auto_eat=config.auto_eat,
-                                exhausted_recoveries=0, reason="抛竿瞄准提示体力不足",
+                                exhausted_recoveries=exhausted_recoveries, reason="抛竿瞄准提示体力不足",
                             )
-                            eats += 1 if ate_ok else 0
+                            if ate_ok:
+                                eats += 1
+                                exhausted_recoveries = 0
                             if not cont:
                                 break
                         elif aim_res.status in ("hit_cast", "fallback_cast"):
                             clamped_retry_used = False
                             casts += 1
-                            # 传入 drop_xy=None 跳过 coastal_fishing.py:333-348 硬编码的
-                            # segment_open_ocean 7.5s 跑鱼检测，避免白天碧绿河面误判提前收竿。
+                            stamina_state = [exhausted_recoveries]
+                            # 传入 drop_xy=None 跳过 coastal_fishing.py 硬编码的
+                            # segment_open_ocean 跑鱼检测，避免白天碧绿河面误判提前收竿。
                             outcome, eat_inc = helper._finish_cast_and_reel(
                                 runtime, adapter, fishing_vision, detector, food_vision,
                                 bite_timeout=config.bite_timeout, reel_timeout=config.reel_timeout,
                                 auto_eat=config.auto_eat, record_harvest=config.record_harvest,
                                 harvest_counts=harvest_counts, cast_idx=casts, drop_xy=None,
+                                detect_reticle=(
+                                    coastal_vision.detect_cast_reticle
+                                    if coastal_vision.reticle_ready
+                                    else None
+                                ),
+                                stamina_state=stamina_state,
                             )
+                            exhausted_recoveries = stamina_state[0]
                             eats += eat_inc
                             if outcome == "stopped" or runtime.stopped:
                                 return False
@@ -917,6 +935,7 @@ class RiverFishingAction(CustomAction):
                                 break
                             if outcome == "caught":
                                 catches += 1
+                                exhausted_recoveries = 0
                             else:
                                 skip_fish_until = task_time.monotonic() + (0.45 if outcome == "escaped" else 1.8)
                         else:
@@ -946,7 +965,10 @@ class RiverFishingAction(CustomAction):
                                         runtime.sleep(0.15)
                                         if fishing_vision.is_tool_visible(runtime.capture()):
                                             break
-                            if getattr(aim_res, "reason", "") == "clamped" and not clamped_retry_used:
+                            if (
+                                getattr(aim_res, "cancel_reason", None) == "out_of_range"
+                                or getattr(aim_res, "reason", "") == "clamped"
+                            ) and not clamped_retry_used:
                                 # 触达最大抛竿半径时先回正视角并朝河岸轻靠一小步重试 1 次（兼容无 reason 字段的 AimResult）。
                                 clamped_retry_used = True
                                 if verify_yaw:

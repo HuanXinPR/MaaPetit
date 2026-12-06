@@ -853,9 +853,12 @@ def detect_river_fish_shadows(
     is_green_river = med_h < 68.0
     yolo_ready = False
     if use_yolo:
-        from fish_onnx import is_fish_onnx_available
+        try:
+            from fish_onnx import is_fish_onnx_available
 
-        yolo_ready = is_fish_onnx_available()
+            yolo_ready = bool(is_fish_onnx_available())
+        except ImportError:
+            yolo_ready = False
 
     min_ds = 12.0 if is_green_river else 6.0
     search1 = (ds >= min_ds) & (hud == 0)
@@ -1048,20 +1051,24 @@ def detect_river_fish_shadows(
     # 分支 4（可选互补）：内置 cv2.dnn 推理鱼影 ONNX（模型缺失时零开销返回 []），
     # 显著提升冬季绿河/暖光黄昏/鱼群/贴岸大鱼召回率并抑制踏脚石阴影误报。
     if use_yolo:
-        from fish_onnx import detect_fish_onnx, merge_fish_shadows
-
-        yolo_hits = detect_fish_onnx(
-            work_bgr,
-            water_mask=water,
-            conf=0.38,
-            min_y=95,
-            max_y=max_y,
-            margin_x=32,
-            water_pad_px=15,
-            min_box_water_ratio=0.22,
-            player_xy=player_xy,
-        )
-        candidates = merge_fish_shadows(candidates, yolo_hits, dist_px=42.0)
+        try:
+            from fish_onnx import detect_fish_onnx, merge_fish_shadows
+        except ImportError:
+            detect_fish_onnx = None
+            merge_fish_shadows = None
+        if detect_fish_onnx is not None and merge_fish_shadows is not None:
+            yolo_hits = detect_fish_onnx(
+                work_bgr,
+                water_mask=water,
+                conf=0.38,
+                min_y=95,
+                max_y=max_y,
+                margin_x=32,
+                water_pad_px=15,
+                min_box_water_ratio=0.22,
+                player_xy=player_xy,
+            )
+            candidates = merge_fish_shadows(candidates, yolo_hits, dist_px=42.0)
 
     candidates.sort(key=lambda c: c.dist_to_player - min(c.area_px, 1800) * 0.04)
     return candidates

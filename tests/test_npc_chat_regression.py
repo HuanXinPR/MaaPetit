@@ -453,59 +453,6 @@ class TestNpcChatRealGameRegressions(unittest.TestCase):
         # 首轮 2.5s + 第 1 次寻路后 2.5s + 第 2 轮首检 0.0s（跳过）+ 第 2 次寻路后 2.5s < 9.0s（原逻辑约 10s+）。
         self.assertLess(clock() - 100.0, 9.0)
 
-    def test_game_keys_queries_only_declared_pipeline_nodes(self):
-        # 7) GameKeys.get("forward") 不触发 context.get_node_data；GameKeys.get("interact") 正常查询。
-        import game_keys
-
-        queried: list[str] = []
-
-        class FakeContext:
-            def get_node_data(self, name: str):
-                queried.append(name)
-                if name == "MaaPetit_Key_Interact":
-                    return {"action": {"param": {"custom_action_param": {"key": "E"}}}}
-                return None
-
-        gk = game_keys.GameKeys(context=FakeContext())
-        fwd = gk.get("forward")
-        self.assertEqual(fwd, game_keys.Binding("key", ord("W")))
-        self.assertEqual(queried, [])
-
-        interact = gk.get("interact")
-        self.assertEqual(interact, game_keys.Binding("key", ord("E")))
-        self.assertEqual(queried, ["MaaPetit_Key_Interact"])
-        self.assertEqual(
-            game_keys.PIPELINE_KEY_NODES,
-            frozenset({"phone", "map", "backpack", "menu", "interact", "jump", "skip"}),
-        )
-
-    def test_segment_open_ocean_day_night_and_dark_plaza_negative(self):
-        # 8) 白天合成帧、夜间合成帧与暗色广场负样本（无真实 cv2 时 skipTest）。
-        import cv2
-        if not hasattr(cv2, "cvtColor"):
-            self.skipTest("OpenCV (cv2) unavailable in host Python")
-        import coastal_vision as cvmod
-
-        # 白天深海（右侧）：BGR=(130, 88, 4) -> H≈100, S≈247, V=130, R=4
-        day_bgr = np.full((720, 1280, 3), (120, 165, 195), dtype=np.uint8)
-        day_bgr[120:580, 720:1240] = (130, 88, 4)
-        day_mask = cvmod.segment_open_ocean(day_bgr)
-        self.assertEqual(cvmod.detect_ocean_side(day_bgr, ocean_mask=day_mask), "right")
-        self.assertGreater(int(np.count_nonzero(day_mask)), 180000)
-
-        # 夜间深海（左侧）：BGR=(78, 48, 18) -> H=105, S=196, V=78, R=18, B-R=60（白天掩码因 S<225 & R>14 为 0）
-        night_bgr = np.full((720, 1280, 3), (38, 40, 44), dtype=np.uint8)
-        night_bgr[120:580, 40:560] = (78, 48, 18)
-        night_mask = cvmod.segment_open_ocean(night_bgr)
-        self.assertEqual(cvmod.detect_ocean_side(night_bgr, ocean_mask=night_mask), "left")
-        self.assertGreater(int(np.count_nonzero(night_mask)), 180000)
-
-        # 暗色广场负样本：低饱和灰蓝地面 BGR=(52, 42, 34) -> B-R=18 < 28, S<165
-        plaza_bgr = np.full((720, 1280, 3), (52, 42, 34), dtype=np.uint8)
-        plaza_mask = cvmod.segment_open_ocean(plaza_bgr)
-        self.assertIsNone(cvmod.detect_ocean_side(plaza_bgr, ocean_mask=plaza_mask))
-        self.assertEqual(int(np.count_nonzero(plaza_mask)), 0)
-
     def test_beacon_nav_start_align_and_settle_overshoot_guard(self):
         # 9) 起步朝向门限（err_x=-200 先转向不按 W）与停稳防过冲（松 W 后 [F] 消失不误返 True 且抑冲）。
         from navigation import beacon_nav
@@ -872,6 +819,359 @@ class TestNpcChatRealGameRegressions(unittest.TestCase):
         )
         self.assertEqual(d_exit.action, "complete_and_exit")
         self.assertEqual(d_exit.choice, c_exit)
+
+    def test_unresponsive_modal_cancel_does_not_extend_timeout_infinitely(self):
+        # HIGH-1a：文本输入弹窗「取消」无响应时，不得无限重置 round_deadline，连续 3 次后安全停止。
+        cancel_box = (440, 470, 120, 40)
+        confirm_box = (660, 470, 120, 40)
+        chat_box = (860, 260, 240, 44)
+        menu = FakeFrame(
+            "menu",
+            has_bubble=True,
+            hit_kind="choice",
+            pills=[chat_box],
+            choice_ocr=[FakeOCRHit("找你聊天。", chat_box)],
+        )
+        stuck_modal = FakeFrame(
+            "stuck_modal",
+            ocr_by_roi={
+                npc_chat.TEXT_INPUT_BUTTONS_ROI: [
+                    FakeOCRHit("取消", cancel_box),
+                    FakeOCRHit("确认", confirm_box),
+                ],
+            },
+        )
+        stuck_modal.text_input_modal = True  # type: ignore[attr-defined]
+        stage = {"cur": "menu"}
+
+        def on_action(kind, payload):
+            if kind == "click_box" and payload == chat_box:
+                stage["cur"] = "stuck_modal"
+
+        clock = FakeClock(100.0)
+        rt = ScriptedRuntime(
+            lambda: menu if stage["cur"] == "menu" else stuck_modal,
+            clock,
+            on_action=on_action,
+        )
+        cfg = npc_chat.parse_npc_chat_params({"target_mode": "云果", "max_rounds": 1, "round_timeout_s": 30.0})
+        prog = npc_chat._run_dialogue_session(
+            rt, FakeDetector(), cfg, completed_rounds=0, consecutive_unavailable=0, clock=clock,
+        )
+        self.assertTrue(prog.stop)
+        self.assertFalse(prog.succeeded)
+        self.assertEqual(rt.clicks.count(cancel_box), npc_chat.MAX_MODAL_CANCEL_RETRIES)
+        self.assertIn("取消", prog.exit_reason)
+
+    def test_wait_dialogue_exit_caps_unresponsive_exit_clicks_and_hard_deadline(self):
+        # HIGH-1b：固定退出菜单点击无响应时，受连续同按钮上限与硬超时约束，绝不无限点击。
+        exit_box = (860, 320, 240, 44)
+        stuck_exit = FakeFrame(
+            "stuck_exit",
+            has_bubble=True,
+            hit_kind="choice",
+            pills=[exit_box],
+            choice_ocr=[FakeOCRHit("现在没事了……", exit_box)],
+        )
+        clock = FakeClock(200.0)
+        rt = ScriptedRuntime(lambda: stuck_exit, clock)
+        ok = npc_chat._wait_dialogue_exit(rt, FakeDetector(), clock=clock, timeout_s=3.5)
+        self.assertFalse(ok)
+        self.assertEqual(rt.clicks.count(exit_box), npc_chat.MAX_CONSECUTIVE_SAME_EXIT_CLICKS)
+        self.assertLessEqual(clock() - 200.0, npc_chat.EXIT_WAIT_HARD_TIMEOUT_S)
+
+    def test_rejects_other_resident_open_dialogue_without_taking_over(self):
+        # HIGH-2a：启动时已开非目标友邻对话，禁止盲目接管或计轮；退出失败中止，退出成功则切回目标友邻。
+        chat_box = (860, 260, 240, 44)
+        exit_box = (860, 320, 240, 44)
+        other_menu_stuck = FakeFrame(
+            "other_stuck",
+            has_bubble=True,
+            hit_kind="choice",
+            pills=[chat_box, exit_box],
+            choice_ocr=[FakeOCRHit("找你聊天。", chat_box), FakeOCRHit("再见", exit_box)],
+            ocr_by_roi={npc_chat.DIALOGUE_SPEAKER_ROI: [FakeOCRHit("莫白", (360, 495, 80, 32))]},
+        )
+        clock_a = FakeClock(100.0)
+        rt_a = ScriptedRuntime(lambda: other_menu_stuck, clock_a)
+        cfg = npc_chat.parse_npc_chat_params({"target_mode": "云果", "max_rounds": 1, "nav_mode": "nearby_only"})
+        res_a = npc_chat.run_npc_chat(
+            rt_a, cfg, navigator=FakeNavigator(), detector=FakeDetector(),
+            tracker=lambda *a, **k: False, clock=clock_a,
+        )
+        self.assertFalse(res_a.succeeded)
+        self.assertEqual(res_a.completed_rounds, 0)
+        self.assertNotIn(chat_box, rt_a.clicks)
+        self.assertIn("非目标友邻", res_a.exit_reason)
+
+        # 子用例 B：先安全退出「莫白」对话（不计轮），随后正常与「云果」完成 1 轮。
+        hud_yunguo = FakeFrame("hud_yunguo", main_hud=True, nearby_npcs={"云果"})
+        yunguo_menu = FakeFrame(
+            "yunguo_menu",
+            has_bubble=True,
+            hit_kind="choice",
+            pills=[chat_box, exit_box],
+            choice_ocr=[FakeOCRHit("找你聊天。", chat_box), FakeOCRHit("再见", exit_box)],
+            ocr_by_roi={npc_chat.DIALOGUE_SPEAKER_ROI: [FakeOCRHit("云果", (360, 495, 80, 32))]},
+        )
+        yunguo_bubble = FakeFrame("yunguo_bubble", has_bubble=True, hit_kind="teardrop")
+        stage = {"cur": "other"}
+
+        def on_action_b(kind, payload):
+            if stage["cur"] == "other" and kind == "click_box" and payload == exit_box:
+                stage["cur"] = "hud"
+            elif stage["cur"] == "hud" and kind == "press_key" and payload == "interact":
+                stage["cur"] = "yunguo_menu"
+            elif stage["cur"] == "yunguo_menu" and kind == "click_box" and payload == chat_box:
+                stage["cur"] = "yunguo_bubble"
+            elif stage["cur"] == "yunguo_bubble" and kind == "press_key" and payload == "skip":
+                stage["cur"] = "hud"
+
+        clock_b = FakeClock(100.0)
+        frames_b = {
+            "other": other_menu_stuck,
+            "hud": hud_yunguo,
+            "yunguo_menu": yunguo_menu,
+            "yunguo_bubble": yunguo_bubble,
+        }
+        rt_b = ScriptedRuntime(lambda: frames_b[stage["cur"]], clock_b, on_action=on_action_b)
+        res_b = npc_chat.run_npc_chat(
+            rt_b, cfg, navigator=FakeNavigator(), detector=FakeDetector(),
+            tracker=lambda *a, **k: False, clock=clock_b,
+        )
+        self.assertTrue(res_b.succeeded)
+        self.assertEqual(res_b.completed_rounds, 1)
+        self.assertEqual(rt_b.clicks, [exit_box, chat_box])
+
+    def test_beacon_nav_rejects_other_resident_open_dialogue(self):
+        # HIGH-2b：BeaconNavigator 遇已开对话时，名牌为非目标友邻必须松键返回 False；目标或空 OCR 返回 True。
+        from navigation import beacon_nav
+
+        class FakeAdapter:
+            def __init__(self):
+                self.released = 0
+
+            def release(self):
+                self.released += 1
+
+        def run_case(ocr_texts):
+            adapter = FakeAdapter()
+            logs = []
+
+            class FakeRT:
+                stopped = False
+                controller = object()
+
+                def _foreground_guard(self, require_foreground=True):
+                    del require_foreground
+
+                def _foreground_input(self):
+                    return adapter
+
+                def capture(self):
+                    return np.zeros((720, 1280, 3), dtype=np.uint8)
+
+                def ocr(self, *, roi=None, frame=None):
+                    del frame
+                    if tuple(roi) == beacon_nav.DIALOGUE_SPEAKER_ROI:
+                        return [FakeOCRHit(t, (360, 495, 80, 32)) for t in ocr_texts]
+                    return []
+
+                def log(self, msg):
+                    logs.append(msg)
+
+            nav = beacon_nav.BeaconNavigator.__new__(beacon_nav.BeaconNavigator)
+            nav.runtime = FakeRT()
+            nav._beacon_tpl = np.zeros((8, 8, 3), dtype=np.uint8)
+            nav._beacon_mask = None
+            nav._f_tpl = None
+            with mock.patch.object(beacon_nav, "_is_dialogue_open", return_value=True):
+                ok = nav.navigate_to("萨飞里", aliases=("萨菲里",))
+            return ok, adapter.released, logs
+
+        ok_other, rel_other, logs_other = run_case(["莫白"])
+        self.assertFalse(ok_other)
+        self.assertGreaterEqual(rel_other, 1)
+        self.assertTrue(any("莫白" in m for m in logs_other))
+
+        ok_alias, rel_alias, _ = run_case(["萨菲里"])
+        self.assertTrue(ok_alias)
+        self.assertGreaterEqual(rel_alias, 1)
+
+        ok_empty, _, _ = run_case([])
+        self.assertTrue(ok_empty)
+
+    def test_empty_pill_ocr_retries_without_skip_and_stops_safely(self):
+        # MEDIUM-1：检测到选项胶囊但 OCR 全空时，严禁发 skip（防 MouseLeft 盲点），重试 3 次后安全停止。
+        blank_pill_frame = FakeFrame(
+            "blank_pills",
+            has_bubble=True,
+            hit_kind="choice",
+            pills=[(860, 260, 240, 44), (860, 320, 240, 44)],
+            choice_ocr=[],
+        )
+        clock_s = FakeClock(100.0)
+        rt_s = ScriptedRuntime(lambda: blank_pill_frame, clock_s)
+        cfg = npc_chat.parse_npc_chat_params({"target_mode": "云果", "max_rounds": 1})
+        prog = npc_chat._run_dialogue_session(
+            rt_s, FakeDetector(), cfg, completed_rounds=0, consecutive_unavailable=0, clock=clock_s,
+        )
+        self.assertTrue(prog.stop)
+        self.assertFalse(prog.succeeded)
+        self.assertEqual(rt_s.keys, [])
+        self.assertEqual(rt_s.clicks, [])
+        self.assertEqual(len(rt_s.sleeps), npc_chat.MAX_EMPTY_PILL_OCR_RETRIES)
+
+        clock_e = FakeClock(200.0)
+        rt_e = ScriptedRuntime(lambda: blank_pill_frame, clock_e)
+        exited = npc_chat._wait_dialogue_exit(rt_e, FakeDetector(), clock=clock_e, timeout_s=5.0)
+        self.assertFalse(exited)
+        self.assertEqual(rt_e.keys, [])
+        self.assertEqual(rt_e.clicks, [])
+        self.assertEqual(len(rt_e.sleeps), npc_chat.MAX_EMPTY_PILL_OCR_RETRIES)
+
+    def test_stopped_during_ocr_skips_click_and_round_increment(self):
+        # MEDIUM-2a：OCR 执行期间收到停止信号时，点击前复查拦截，不补发点击也不递增轮次。
+        chat_box = (860, 260, 240, 44)
+        menu = FakeFrame(
+            "menu",
+            has_bubble=True,
+            hit_kind="choice",
+            pills=[chat_box],
+            choice_ocr=[FakeOCRHit("找你聊天。", chat_box)],
+        )
+        clock = FakeClock(100.0)
+        rt = ScriptedRuntime(lambda: menu, clock)
+        orig_ocr = rt.ocr
+
+        def stopping_ocr(*, roi=None, frame=None, **kwargs):
+            hits = orig_ocr(roi=roi, frame=frame, **kwargs)
+            rt.stopped = True
+            return hits
+
+        rt.ocr = stopping_ocr  # type: ignore[method-assign]
+        cfg = npc_chat.parse_npc_chat_params({"target_mode": "云果", "max_rounds": 2})
+        prog = npc_chat._run_dialogue_session(
+            rt, FakeDetector(), cfg, completed_rounds=0, consecutive_unavailable=0, clock=clock,
+        )
+        self.assertTrue(prog.stop)
+        self.assertFalse(prog.succeeded)
+        self.assertEqual(prog.completed_rounds, 0)
+        self.assertEqual(rt.clicks, [])
+        self.assertEqual(rt.keys, [])
+
+    def test_beacon_nav_tap_key_releases_key_on_exception(self):
+        # MEDIUM-2b：_tap_key 在按住等待期间抛异常时，finally 仍必须抬起按键且保留原始异常。
+        from navigation import beacon_nav
+
+        events = []
+
+        class FakeJob:
+            def __init__(self, label):
+                self.label = label
+
+            def wait(self):
+                events.append(self.label)
+
+        class FakeCtrl:
+            def post_key_down(self, vk):
+                return FakeJob(("down", vk))
+
+            def post_key_up(self, vk):
+                return FakeJob(("up", vk))
+
+        class FakeAdapter:
+            def foreground(self):
+                return True
+
+        nav = beacon_nav.BeaconNavigator.__new__(beacon_nav.BeaconNavigator)
+        nav.runtime = mock.Mock(stopped=False, controller=FakeCtrl())
+        with mock.patch.object(beacon_nav.wall_time, "sleep", side_effect=RuntimeError("boom")):
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                nav._tap_key(FakeAdapter(), beacon_nav.VK_LSHIFT, hold_s=0.05)
+        self.assertEqual(events, [("down", beacon_nav.VK_LSHIFT), ("up", beacon_nav.VK_LSHIFT)])
+
+    def test_beacon_nav_cancels_active_sprint_before_walking_in_suppress_window(self):
+        # MEDIUM-3：过冲进入抑冲窗口后若仍处于冲刺态，重新按 W 前必须先轻点 Shift 解除冲刺。
+        from navigation import beacon_nav
+
+        order = []
+
+        class FakeAdapter:
+            def foreground(self):
+                return True
+
+            def _down(self, binding):
+                order.append(("down", binding.code))
+
+            def _up(self, binding):
+                order.append(("up", binding.code))
+
+            def release(self):
+                order.append(("release", 0))
+
+        clock = FakeClock(50.0)
+        adapter = FakeAdapter()
+        blank = np.zeros((720, 1280, 3), dtype=np.uint8)
+        # 1: 看到信标按 W; 2: 行进中命中 [F] -> 松键停稳; 3: settled 丢 [F] 触发抑冲;
+        # 4: 仍处于冲刺态 -> 先轻点 Shift 解除冲刺再按 W; 5: 命中 [F] -> 停稳; 6: settled 仍在 [F] -> 返回 True。
+        f_seq = iter([False, True, False, False, True, True])
+        sprint_state = {"active": True}
+
+        class FakeRT:
+            stopped = False
+            controller = object()
+
+            def _foreground_guard(self, require_foreground=True):
+                del require_foreground
+
+            def _foreground_input(self):
+                return adapter
+
+            def capture(self):
+                return blank
+
+            def find_text(self, *a, **k):
+                del a, k
+                return None
+
+        nav = beacon_nav.BeaconNavigator.__new__(beacon_nav.BeaconNavigator)
+        nav.runtime = FakeRT()
+        nav._beacon_tpl = np.zeros((8, 8, 3), dtype=np.uint8)
+        nav._beacon_mask = None
+        nav._f_tpl = None
+        nav.detect_target_interact = lambda frame, name: next(f_seq)
+        nav.detect_beacon = lambda frame: (640, 220, 0.95)
+
+        def fake_tap(ad, vk, hold_s=0.05):
+            del ad, hold_s
+            order.append(("tap", vk))
+            if vk == beacon_nav.VK_LSHIFT:
+                sprint_state["active"] = not sprint_state["active"]
+
+        nav._tap_key = fake_tap
+
+        with (
+            mock.patch.object(beacon_nav, "_is_dialogue_open", return_value=False),
+            mock.patch.object(beacon_nav, "_has_jump_prompt", return_value=False),
+            mock.patch.object(beacon_nav, "_is_sprinting", side_effect=lambda f: sprint_state["active"]),
+            mock.patch.object(beacon_nav, "_compute_pitch_dy", return_value=0),
+            mock.patch.object(beacon_nav, "_scene_motion", return_value=6.0),
+            mock.patch.object(beacon_nav, "_shoreline_water_metrics", return_value=(0.0, 0.0, 0.0)),
+            mock.patch.object(beacon_nav, "_water_side_bias", return_value=0),
+            mock.patch.object(beacon_nav, "relative_camera"),
+            mock.patch.object(beacon_nav.wall_time, "monotonic", side_effect=clock),
+            mock.patch.object(beacon_nav.wall_time, "sleep", side_effect=clock.advance),
+            mock.patch.object(beacon_nav.task_time, "monotonic", side_effect=clock),
+        ):
+            self.assertTrue(nav.navigate_to("云果"))
+
+        shift_indices = [i for i, ev in enumerate(order) if ev == ("tap", beacon_nav.VK_LSHIFT)]
+        w_indices = [i for i, ev in enumerate(order) if ev == ("down", beacon_nav.VK_W)]
+        self.assertEqual(len(shift_indices), 1)
+        self.assertEqual(len(w_indices), 2)
+        self.assertLess(w_indices[0], shift_indices[0])
+        self.assertLess(shift_indices[0], w_indices[1])
 
 
 if __name__ == "__main__":

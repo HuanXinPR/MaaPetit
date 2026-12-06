@@ -354,95 +354,110 @@ def select_and_track_nearest_river_anchor(
         runtime.log("【河流巡逻钓鱼】未能打开大地图（M），跳过大地图选点寻河。")
         return (None, 0)
 
-    # 拉远大地图视野（最多点 2 次 '-'），覆盖更多岛屿河道。
-    for _ in range(2):
-        if runtime.stopped:
-            return (None, 0)
-        runtime.click(MAP_ZOOM_OUT_PT[0], MAP_ZOOM_OUT_PT[1], post_delay=0.35)
+    map_closed = False
+    raised = False
+    try:
+        # 拉远大地图视野（最多点 2 次 '-'），覆盖更多岛屿河道。
+        for _ in range(2):
+            if runtime.stopped:
+                return (None, 0)
+            runtime.click(MAP_ZOOM_OUT_PT[0], MAP_ZOOM_OUT_PT[1], post_delay=0.35)
 
-    best: RiverAnchorCandidate | None = None
-    max_river_px = 0
-    current_tab: str | None = None
-    current_slot_x: int | None = None
+        best: RiverAnchorCandidate | None = None
+        max_river_px = 0
+        current_tab: str | None = None
+        current_slot_x: int | None = None
 
-    for cat in categories:
-        if runtime.stopped:
-            return (None, max_river_px)
-        tab_frame = runtime.capture()
-        if runtime.click_text(cat, roi=MAP_TABS_ROI, post_delay=0.45, frame=tab_frame) is None:
-            continue
-        current_tab = cat
-        current_slot_x = None
-        base_frame = runtime.capture()
-        slots = [sx for sx in MAP_PORTRAIT_XS if _slot_has_portrait(base_frame, sx)][:max_slots_per_tab]
-        prev_frame = base_frame
-
-        for idx, sx in enumerate(slots):
+        for cat in categories:
             if runtime.stopped:
                 return (None, max_river_px)
-            runtime.click(sx, MAP_PORTRAIT_Y, post_delay=0.42)
-            current_slot_x = sx
-            curr_frame = runtime.capture()
-            name = _read_selected_slot_name(runtime, curr_frame, f"{cat}#{idx + 1}")
-            if any(skip in name for skip in _COASTAL_SKIP_NAMES):
-                prev_frame = curr_frame
+            tab_frame = runtime.capture()
+            if runtime.click_text(cat, roi=MAP_TABS_ROI, post_delay=0.45, frame=tab_frame) is None:
                 continue
-            # 校验槽位确实存在「寻找/追踪」或「取消寻找/取消追踪」按钮，跳过自家房屋等无按钮槽位（如 OCR 仅 "i"）。
-            if runtime.find_text(_TRACK_START_LABELS + _TRACK_ACTIVE_LABELS, roi=MAP_TRACK_BTN_ROI, frame=curr_frame) is None:
-                runtime.log(f"【河流巡逻钓鱼】跳过无追踪按钮的大地图槽位：{cat}#{idx + 1}。", detail=True)
+            current_tab = cat
+            current_slot_x = None
+            base_frame = runtime.capture()
+            slots = [sx for sx in MAP_PORTRAIT_XS if _slot_has_portrait(base_frame, sx)][:max_slots_per_tab]
+            prev_frame = base_frame
+
+            for idx, sx in enumerate(slots):
+                if runtime.stopped:
+                    return (None, max_river_px)
+                runtime.click(sx, MAP_PORTRAIT_Y, post_delay=0.42)
+                current_slot_x = sx
+                curr_frame = runtime.capture()
+                name = _read_selected_slot_name(runtime, curr_frame, f"{cat}#{idx + 1}")
+                if any(skip in name for skip in _COASTAL_SKIP_NAMES):
+                    prev_frame = curr_frame
+                    continue
+                # 校验槽位确实存在「寻找/追踪」或「取消寻找/取消追踪」按钮，跳过自家房屋等无按钮槽位（如 OCR 仅 "i"）。
+                if runtime.find_text(_TRACK_START_LABELS + _TRACK_ACTIVE_LABELS, roi=MAP_TRACK_BTN_ROI, frame=curr_frame) is None:
+                    runtime.log(f"【河流巡逻钓鱼】跳过无追踪按钮的大地图槽位：{cat}#{idx + 1}。", detail=True)
+                    prev_frame = curr_frame
+                    continue
+
+                rmask = segment_map_inland_river(curr_frame)
+                rpx = int(np.count_nonzero(rmask > 0))
+                max_river_px = max(max_river_px, rpx)
+                if rpx >= 1200:
+                    txy = locate_selected_map_target(prev_frame, curr_frame)
+                    scored = score_map_target_to_river(rmask, txy) if txy is not None else None
+                    if scored is not None:
+                        dist_px, delta_xy, dir_cn = scored
+                        cand = RiverAnchorCandidate(
+                            category=cat,
+                            slot_x=sx,
+                            name=name,
+                            dist_px=dist_px,
+                            river_px=rpx,
+                            delta_xy=delta_xy,
+                            direction_cn=dir_cn,
+                        )
+                        if best is None or cand.dist_px < best.dist_px:
+                            best = cand
+                        if cand.dist_px <= close_enough_px and rpx >= 2500:
+                            break
                 prev_frame = curr_frame
-                continue
 
-            rmask = segment_map_inland_river(curr_frame)
-            rpx = int(np.count_nonzero(rmask > 0))
-            max_river_px = max(max_river_px, rpx)
-            if rpx >= 1200:
-                txy = locate_selected_map_target(prev_frame, curr_frame)
-                scored = score_map_target_to_river(rmask, txy) if txy is not None else None
-                if scored is not None:
-                    dist_px, delta_xy, dir_cn = scored
-                    cand = RiverAnchorCandidate(
-                        category=cat,
-                        slot_x=sx,
-                        name=name,
-                        dist_px=dist_px,
-                        river_px=rpx,
-                        delta_xy=delta_xy,
-                        direction_cn=dir_cn,
-                    )
-                    if best is None or cand.dist_px < best.dist_px:
-                        best = cand
-                    if cand.dist_px <= close_enough_px and rpx >= 2500:
-                        break
-            prev_frame = curr_frame
+            if best is not None and best.dist_px <= close_enough_px and best.river_px >= 2500:
+                break
 
-        if best is not None and best.dist_px <= close_enough_px and best.river_px >= 2500:
-            break
-
-    if best is None:
-        _close_map_with_verify(runtime)
-        return (None, max_river_px)
-
-    if runtime.stopped:
-        return (None, max_river_px)
-    if current_tab != best.category:
-        if runtime.click_text(best.category, roi=MAP_TABS_ROI, post_delay=0.45) is None:
-            _close_map_with_verify(runtime)
+        if best is None:
+            map_closed = _close_map_with_verify(runtime)
             return (None, max_river_px)
-    if runtime.stopped:
-        return (None, max_river_px)
-    if current_tab != best.category or current_slot_x != best.slot_x:
-        runtime.click(best.slot_x, MAP_PORTRAIT_Y, post_delay=0.45)
-    if runtime.stopped:
-        return (None, max_river_px)
 
-    runtime.log(
-        f"【河流巡逻钓鱼】大地图定位到最近河岸锚点：{best.category}「{best.name}」"
-        f"（距内陆河 {best.dist_px:.0f}px，河在{best.direction_cn}侧，河道像素 {best.river_px}）。"
-    )
-    if not _click_track_and_close(runtime, best.category):
-        return (None, max_river_px)
-    return (best, max_river_px)
+        if runtime.stopped:
+            return (None, max_river_px)
+        if current_tab != best.category:
+            if runtime.click_text(best.category, roi=MAP_TABS_ROI, post_delay=0.45) is None:
+                map_closed = _close_map_with_verify(runtime)
+                return (None, max_river_px)
+        if runtime.stopped:
+            return (None, max_river_px)
+        if current_tab != best.category or current_slot_x != best.slot_x:
+            runtime.click(best.slot_x, MAP_PORTRAIT_Y, post_delay=0.45)
+        if runtime.stopped:
+            return (None, max_river_px)
+
+        runtime.log(
+            f"【河流巡逻钓鱼】大地图定位到最近河岸锚点：{best.category}「{best.name}」"
+            f"（距内陆河 {best.dist_px:.0f}px，河在{best.direction_cn}侧，河道像素 {best.river_px}）。"
+        )
+        ok_track = _click_track_and_close(runtime, best.category)
+        map_closed = True
+        if not ok_track:
+            return (None, max_river_px)
+        return (best, max_river_px)
+    except BaseException:
+        raised = True
+        raise
+    finally:
+        if not map_closed and not runtime.stopped:
+            try:
+                _close_map_with_verify(runtime)
+            except Exception:
+                if not raised:
+                    raise
 
 
 def navigate_to_nearest_river_anchor(

@@ -372,7 +372,7 @@ class TestMonthlyCardAndBlockingPopupRecovery(unittest.TestCase):
         self.assertEqual(rt.clicked_boxes, [cancel_box])
 
     def test_dismiss_blocking_popup_rejects_modal_forbid_keywords_even_with_safe_prompt(self) -> None:
-        for forbid_kw in ("确认购买", "星琼", "消耗"):
+        for forbid_kw in ("确认购买", "充值", "消耗"):
             class _RoiOCRRuntime(_FakeRuntime):
                 def __init__(self, kw: str) -> None:
                     super().__init__(frames=["hud_rod"], ocr_by_frame={})

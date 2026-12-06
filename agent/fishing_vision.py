@@ -10,6 +10,7 @@ from collections.abc import Callable, Iterable
 import ctypes
 import ctypes.wintypes
 from dataclasses import dataclass
+import inspect
 import math
 import os
 from pathlib import Path
@@ -42,7 +43,7 @@ BLOCKING_OVERLAY_TITLE_KEYWORDS = (
     "获得物品",
     "恭喜获得",
 )
-BLOCKING_OVERLAY_FORBID_KEYWORDS = ("购买", "续费", "充值", "星琼", "消耗", "前往", "退出游戏", "确定退出")
+BLOCKING_OVERLAY_FORBID_KEYWORDS = ("购买", "续费", "充值", "消耗", "前往", "退出游戏", "确定退出")
 
 CENTER_TOAST_ROI = (260, 110, 760, 250)
 BLOCKING_PROMPT_ROI = (360, 620, 560, 95)
@@ -144,7 +145,9 @@ BITE_SQ_THRESHOLD = 0.70
 TOOL_TAB_CC_THRESHOLD = 0.75
 TOOL_TAB_SQ_THRESHOLD = 0.75
 ROD_ACTION_CC_THRESHOLD = 0.62
-CAST_ROD_ACTION_CC_THRESHOLD = 0.50
+# 实拍 108 帧（1280x720）核验：19 帧抛线右移钓竿图标 (1203,648) 因略暗得分 0.545..0.613，
+# 其余 89 帧非抛线/待机/地图得分均 <= 0.381；收紧至 0.52 兼顾全召回与 +0.139 误报余量。
+CAST_ROD_ACTION_CC_THRESHOLD = 0.52
 WHEEL_ROD_CC_THRESHOLD = 0.62
 VK_TAB = 0x09
 
@@ -162,6 +165,7 @@ RED_RELEASE_S = round(RED_TAP_INTERVAL_S - RED_TAP_PULSE_S, 4)
 # HDR-only anti-snap safety heartbeat (disabled on SDR hosts per 5b66671 to avoid idle re-cast).
 HDR_HEARTBEAT_HOLD_S = 0.48
 HDR_HEARTBEAT_RELEASE_S = 0.045
+_REEL_ILLUM_REFRESH_S = 2.0
 _RED_EVENT_DEBOUNCE_S = 0.35
 
 
@@ -373,14 +377,29 @@ class FishingVision:
         hb = crop_half[:, :, 0].astype(np.int16)
         hg = crop_half[:, :, 1].astype(np.int16)
         hr = crop_half[:, :, 2].astype(np.int16)
+        # 严格亮金预筛：避免日间/日落暖色沙滩大面积命中；0.72× 最小真咬钩图标仍有 25+ 半分辨率亮金像素。
         gold_half = (
-            (hr >= 158)
-            & (hg >= 115)
-            & ((hr - hb) >= 48)
-            & ((hg - hb) >= 22)
+            (hr >= 200)
+            & (hg >= 150)
+            & ((hr - hb) >= 65)
+            & ((hg - hb) >= 35)
         ).astype(np.uint8) * 255
-        if int(cv2.countNonZero(gold_half)) < 4:
-            return None
+        dim_only_mode = False
+        min_blob_px = 8
+        if int(cv2.countNonZero(gold_half)) < 8:
+            # 画面无大面积亮暖沙滩（暗夜/冷海场景）：允许孤立小范围暗金预筛，兼顾 0.72x@0.82x 渐入咬钩。
+            dim_half = (
+                (hr >= 158)
+                & (hg >= 115)
+                & ((hr - hb) >= 48)
+                & ((hg - hb) >= 22)
+            ).astype(np.uint8) * 255
+            dim_cnt = int(cv2.countNonZero(dim_half))
+            if dim_cnt < 4 or dim_cnt > int(hw_c * hh_c * 0.04):
+                return None
+            gold_half = dim_half
+            dim_only_mode = True
+            min_blob_px = 4
 
         gold_dil = cv2.dilate(
             gold_half,
@@ -392,15 +411,14 @@ class FishingVision:
         for lbl in range(1, num_g):
             gx, gy, gw, gh, _ = stats_g[lbl]
             raw_px = int(cv2.countNonZero(gold_half[gy : gy + gh, gx : gx + gw]))
-            if raw_px < 4:
+            if raw_px < min_blob_px:
                 continue
             x0 = max(0, int(int(gx) * sx) - pad)
             y0 = max(0, int(int(gy) * sy) - pad)
             x1 = min(cw, int(int(gx + gw) * sx) + 1 + pad)
             y1 = min(ch, int(int(gy + gh) * sy) + 1 + pad)
             boxes.append((x0, y0, x1, y1))
-        if not boxes:
-            # 总亮金像素 >= 4 但分散在多个 <4 px 碎片时保留全部非空连通域，避免小/渐入图标被漏裁。
+        if not boxes and dim_only_mode:
             for lbl in range(1, num_g):
                 gx, gy, gw, gh, _ = stats_g[lbl]
                 if int(cv2.countNonZero(gold_half[gy : gy + gh, gx : gx + gw])) <= 0:
@@ -429,14 +447,19 @@ class FishingVision:
 
         total_area = sum((b[2] - b[0]) * (b[3] - b[1]) for b in merged)
         best: BiteHit | None = None
-        if total_area <= int(cw * ch * 0.20) and len(merged) <= 10:
+        area_cap = 0.08 if dim_only_mode else 0.20
+        box_cap = 4 if dim_only_mode else 10
+        if total_area <= int(cw * ch * area_cap) and len(merged) <= box_cap:
             for x0, y0, x1, y1 in merged:
                 best = self._match_bite_in_crop(crop[y0:y1, x0:x1], rx + x0, ry + y0, best)
             return best
+        if dim_only_mode:
+            return None
 
-        # 2. 暖色高亮大面积铺屏时降级为 0.5x 由粗到精金字塔匹配；未命中时回退全分辨率保召回。
+        # 2. 暖色高亮大面积铺屏时降级为 0.5x 由粗到精金字塔匹配，仅在接近阈值的候选峰周围小 ROI 局部精搜
+        # （真咬钩图标 0.5x 峰值实测 >= 0.816，远高于 threshold - 0.14 = 0.64；禁止无条件全图全分辨率回退）。
         peaks: list[tuple[float, int, int]] = []
-        coarse_thresh = BITE_CC_THRESHOLD - 0.16
+        coarse_thresh = BITE_CC_THRESHOLD - 0.14
         for _, tpl_h in self._bite_templates_half:
             th, tw = tpl_h.shape[:2]
             if hh_c < th or hw_c < tw:
@@ -458,7 +481,8 @@ class FishingVision:
             x1 = min(cw, px + self._max_bite_dim + pad)
             y1 = min(ch, py + self._max_bite_dim + pad)
             best = self._match_bite_in_crop(crop[y0:y1, x0:x1], rx + x0, ry + y0, best)
-        if best is None:
+        if best is None and not self._bite_templates_half:
+            # 仅当 0.5x 金字塔模板未就绪时回退全分辨率，正常运行时禁止无条件全图精搜。
             best = self._match_bite_in_crop(crop, rx, ry, None)
         return best
 
@@ -517,13 +541,15 @@ class FishingVision:
         return self.rod_action_score(frame, roi=ROD_ACTION_ACTIVE_ROI) >= ROD_ACTION_CC_THRESHOLD
 
     def is_line_cast_icon_visible(self, frame: np.ndarray) -> bool:
-        """Return True when the fishing line is currently cast out (Tab hidden, rod icon shifted right)."""
+        """Return True when the fishing line is currently cast out (Tab hidden, rod icon shifted right).
+
+        `CAST_ROD_ACTION_ROI` strictly encloses `ROD_ACTION_ACTIVE_ROI`, so a single pass at
+        `CAST_ROD_ACTION_CC_THRESHOLD` (0.52) avoids duplicate template matching while recalling
+        slightly dimmed in-water rod silhouettes (0.545..0.613 in live captures).
+        """
         if self.tool_tab_ready and self.is_tool_visible(frame):
             return False
-        return (
-            self.rod_action_score(frame, roi=CAST_ROD_ACTION_ROI) >= CAST_ROD_ACTION_CC_THRESHOLD
-            or self.rod_action_score(frame, roi=ROD_ACTION_ACTIVE_ROI) >= ROD_ACTION_CC_THRESHOLD
-        )
+        return self.rod_action_score(frame, roi=CAST_ROD_ACTION_ROI) >= CAST_ROD_ACTION_CC_THRESHOLD
 
     def find_wheel_rod_slot(self, frame: np.ndarray) -> tuple[int, int] | None:
         """Locate the fishing rod icon inside an open Tab radial tool wheel (1280x720)."""
@@ -568,11 +594,13 @@ class FishingVision:
     def detect_red_line(
         frame: np.ndarray,
         region: tuple[int, int, int, int] | None = None,
+        illuminant_est=None,
     ) -> tuple[int, int, int, int] | None:
         """Detect the taut thin red fishing line (anti-snap signal) and return its 1280x720 segment.
 
         Ported & scaled 2/3 from `mywen35-beep/XXB` (`FishingVision.HasRedLine`, GPL-3.0),
-        extended to accept an optional per-round search region (`RoundLineLock`).
+        extended to accept an optional per-round search region (`RoundLineLock`) and optional
+        cached `illuminant_est` (`IlluminantEstimate`) to avoid per-frame illuminant estimation.
         """
         rx, ry, rw, rh = region if region is not None else RED_LINE_ROI
         fh, fw = frame.shape[:2]
@@ -583,17 +611,20 @@ class FishingVision:
         roi = frame[ry : ry + rh, rx : rx + rw]
         hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
 
-        from illuminant import estimate_scene_illuminant
+        if illuminant_est is None:
+            from illuminant import estimate_scene_illuminant
+
+            illuminant_est = estimate_scene_illuminant(frame)
 
         # 融合 f905094 抗锯齿粉红召回与 0bf2e37 强日落/纯红抑制：
         # - 常规时段（含亮青蓝海面）：保留 H∈[150, 179], S>=65, V>=105，避免细红线与青水抗锯齿混色偏粉后漏检；
-        # - 强日落时段：收紧至 H∈[165, 179], S>=120, V>=180，过滤粉紫晚霞浪花；
+        # - 强日落时段：收紧至 H∈[165, 179], S>=120, V>=165（16:56 实测 37px 早退且保留 V∈[165,179] 偏暗冷混红线）；
         # - pure [0, 2] + warm [3, 8] 覆盖纯亮红与偏暖红危险线。
-        is_sunset = estimate_scene_illuminant(frame).is_strong_sunset
+        is_sunset = bool(getattr(illuminant_est, "is_strong_sunset", False))
         if is_sunset:
             mask_high = cv2.inRange(
                 hsv,
-                np.array([165, 120, 180], dtype=np.uint8),
+                np.array([165, 120, 165], dtype=np.uint8),
                 np.array([179, 255, 255], dtype=np.uint8),
             )
             mask_pure = cv2.inRange(hsv, np.array([0, 130, 165], dtype=np.uint8), np.array([2, 255, 255], dtype=np.uint8))
@@ -720,9 +751,10 @@ class FishingVision:
         cls,
         frame: np.ndarray,
         region: tuple[int, int, int, int] | None = None,
+        illuminant_est=None,
     ) -> bool:
         """Boolean wrapper around `detect_red_line`."""
-        return cls.detect_red_line(frame, region=region) is not None
+        return cls.detect_red_line(frame, region=region, illuminant_est=illuminant_est) is not None
 
 
 def set_left_hold(
@@ -953,6 +985,16 @@ def run_reel_loop(
     reel_start = now_fn()
     reel_deadline = reel_start + reel_timeout
     line_lock = RoundLineLock(bounds=red_line_bounds)
+    # 兼容仅声明 (frame, region=None) 的单测/外部桩对象；支持 illuminant_est 时在循环内按 ~2s 低频缓存复用。
+    try:
+        _red_params = inspect.signature(vision.detect_red_line).parameters
+        _pass_illum = "illuminant_est" in _red_params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in _red_params.values()
+        )
+    except (TypeError, ValueError):
+        _pass_illum = False
+    cached_illum = None
+    cached_illum_at = -1e9
     tab_visible_streak = 0
     red_active = False
     red_clear_streak = 0
@@ -1017,6 +1059,9 @@ def run_reel_loop(
                     return False
             if now_fn() >= reel_deadline:
                 return False
+        if is_stopped():
+            outcome = "stopped"
+            return False
         if not _can_drive() or not _hold(True):
             outcome = "focus_lost"
             return False
@@ -1120,10 +1165,13 @@ def run_reel_loop(
                     tab_visible_streak = 0
 
             # 5b66671: 收线过程中绝不会出现抛竿瞄准准星；一旦出现说明误从空闲起手瞄准，立即松手结束。
-            if detect_reticle is not None and elapsed >= 0.40 and detect_reticle(frame) is not None:
-                _hold(False)
-                outcome = "caught"
-                break
+            reticle_checked = False
+            if detect_reticle is not None and elapsed >= 0.40:
+                reticle_checked = True
+                if detect_reticle(frame) is not None:
+                    _hold(False)
+                    outcome = "caught"
+                    break
 
             # 刚看到空闲 HUD 时冻结微松重按，再持键确认 1 帧避免从空闲状态误起手二次抛竿。
             if tab_visible_streak > 0:
@@ -1145,12 +1193,14 @@ def run_reel_loop(
                     use_hdr_heartbeat
                     and hold_started_at is not None
                     and (now - hold_started_at) >= eff_hb_hold
+                    and not reticle_checked
                     and detect_reticle is not None
-                    and detect_reticle(frame) is not None
                 ):
-                    _hold(False)
-                    outcome = "caught"
-                    break
+                    reticle_checked = True
+                    if detect_reticle(frame) is not None:
+                        _hold(False)
+                        outcome = "caught"
+                        break
                 hb_res = _maybe_flush_heartbeat(now, check_idle=True)
                 if hb_res is False:
                     break
@@ -1179,14 +1229,32 @@ def run_reel_loop(
             # Priority 4: 稳态低占空比红线缓钓（f905094）：见到红线立即松手卸力，
             # 同步 capture_frame() 期间全程保持松键，仅按 ~45ms 点按 / ~115ms 休息稳步泄压；
             # 仍保留 line_lock 丢失后回退全 ROI 的第 2/3 回合防丢线能力。
+            if _pass_illum and (cached_illum is None or (now - cached_illum_at) >= _REEL_ILLUM_REFRESH_S):
+                from illuminant import estimate_scene_illuminant
+
+                cached_illum = estimate_scene_illuminant(frame)
+                cached_illum_at = now
+
             if line_lock.region is not None:
-                red_seg = vision.detect_red_line(frame, region=line_lock.region)
+                red_seg = (
+                    vision.detect_red_line(frame, region=line_lock.region, illuminant_est=cached_illum)
+                    if _pass_illum
+                    else vision.detect_red_line(frame, region=line_lock.region)
+                )
                 if red_seg is None:
-                    red_seg = vision.detect_red_line(frame, region=red_line_bounds)
+                    red_seg = (
+                        vision.detect_red_line(frame, region=red_line_bounds, illuminant_est=cached_illum)
+                        if _pass_illum
+                        else vision.detect_red_line(frame, region=red_line_bounds)
+                    )
                     if red_seg is not None:
                         line_lock.reset()
             else:
-                red_seg = vision.detect_red_line(frame, region=red_line_bounds)
+                red_seg = (
+                    vision.detect_red_line(frame, region=red_line_bounds, illuminant_est=cached_illum)
+                    if _pass_illum
+                    else vision.detect_red_line(frame, region=red_line_bounds)
+                )
             if red_seg is not None:
                 line_lock.observe(red_seg)
                 red_clear_streak = 0
@@ -1239,7 +1307,7 @@ def run_reel_loop(
                 if use_hdr_heartbeat:
                     held_s = (now - hold_started_at) if hold_started_at is not None else 0.0
                     if held_s >= eff_hb_hold:
-                        if detect_reticle is not None and detect_reticle(frame) is not None:
+                        if not reticle_checked and detect_reticle is not None and detect_reticle(frame) is not None:
                             _hold(False)
                             outcome = "caught"
                             break
@@ -1709,17 +1777,22 @@ def ensure_fishing_rod_equipped(
         if runtime.stopped:
             return False
         adapter.check()
-        # 重试前先重新截图确认是否已切换为钓竿；确认未持竿后再按 Esc 关闭可能遮挡轮盘的手机/弹窗。
+        # 重试前先重新截图确认是否已切换为钓竿；仅在 Tab 工具栏不可见时按 Esc 关闭可能遮挡轮盘的
+        # 手机/弹窗，避免工具栏本就可见时误按 Esc 反而打开手机界面。
         if _attempt > 0:
-            if vision.is_fishing_rod_equipped(runtime.capture()):
+            retry_frame = runtime.capture()
+            if retry_frame is not None and vision.is_fishing_rod_equipped(retry_frame):
                 return True
             if runtime.stopped:
                 return False
-            runtime.press_key(27, post_delay=0.40)
-            if runtime.stopped:
-                return False
-            if vision.is_fishing_rod_equipped(runtime.capture()):
-                return True
+            is_tool_vis_fn = getattr(vision, "is_tool_visible", None)
+            if not (retry_frame is not None and callable(is_tool_vis_fn) and is_tool_vis_fn(retry_frame)):
+                runtime.press_key(27, post_delay=0.40)
+                if runtime.stopped:
+                    return False
+                after_esc = runtime.capture()
+                if after_esc is not None and vision.is_fishing_rod_equipped(after_esc):
+                    return True
 
         # Hold tool-ring key to open radial tool wheel, always releasing safely in finally.
         tab_held = False

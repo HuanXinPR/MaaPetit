@@ -17,6 +17,7 @@
 *.py[cod]
 /.build/
 /artifacts/
+/archives/
 /.venv/
 /venv/
 /client/src-tauri/gen/schemas/

@@ -63,6 +63,7 @@ OVEREAT_CONFIRM_KEYWORDS = (
 )
 
 EAT_SETTLE_TIMEOUT_S = 3.6
+OVEREAT_TOAST_COOLDOWN_S = 1.2
 EAT_POLL_INTERVAL_S = 0.45
 
 Z_KEY_CC_THRESHOLD = 0.80
@@ -175,14 +176,50 @@ def perform_safe_eat(
             return False
         return True
 
+    def _after_overeat_dismiss() -> tuple[bool, int, np.ndarray | None] | None:
+        """Verify HUD after cancelling '还不是很饿' and suppress repeat `Z` while a stale toast fades."""
+        nonlocal latest
+        latest = runtime.capture()
+        if latest is None:
+            return (False, 0, None)
+        hud_ok = food_vision.is_hud_visible(latest)
+        st_after = food_vision.inspect(latest)
+        if _is_recovered(latest, st_after, hud_visible=hud_ok):
+            return (True, 0, latest)
+        if hud_ok and not st_after.hunger_zero:
+            # 游戏已明确提示「还不是很饿」且饥饿值非 0；若仅剩旧低体力吐司处于淡出期，
+            # 短暂等待其消退后直接返回，绝不再按一次 Z 反复触发确认框。
+            fade_step_s = max(0.15, min(0.4, float(poll_interval_s)))
+            max_polls = max(1, int(round(OVEREAT_TOAST_COOLDOWN_S / fade_step_s)))
+            fade_deadline = task_time.monotonic() + OVEREAT_TOAST_COOLDOWN_S
+            for _ in range(max_polls):
+                if runtime.stopped:
+                    return (False, 0, latest)
+                rem = fade_deadline - task_time.monotonic()
+                if rem <= 0:
+                    break
+                runtime.sleep(min(fade_step_s, rem))
+                if runtime.stopped:
+                    return (False, 0, latest)
+                polled = runtime.capture()
+                if polled is None:
+                    return (False, 0, None)
+                latest = polled
+                polled_hud = food_vision.is_hud_visible(latest)
+                polled_st = food_vision.inspect(latest)
+                if _is_recovered(latest, polled_st, hud_visible=polled_hud):
+                    return (True, 0, latest)
+                if not polled_hud or polled_st.hunger_zero:
+                    break
+            return (False, 0, latest)
+        return None
+
     # Step 0: If an overeat confirmation dialog is already blocking the screen, cancel it first.
     if latest is not None and not food_vision.is_hud_visible(latest):
         if dismiss_overeat_confirm(runtime, latest):
-            latest = runtime.capture()
-            if latest is not None:
-                st_after = food_vision.inspect(latest)
-                if _is_recovered(latest, st_after):
-                    return (True, 0, latest)
+            settled = _after_overeat_dismiss()
+            if settled is not None:
+                return settled
 
     for _attempt in range(1, max(1, int(max_attempts)) + 1):
         if runtime.stopped:
@@ -212,11 +249,9 @@ def perform_safe_eat(
             if not hud_up:
                 if dismiss_overeat_confirm(runtime, latest):
                     saw_modal = True
-                    latest = runtime.capture()
-                    if latest is not None:
-                        st_after = food_vision.inspect(latest)
-                        if _is_recovered(latest, st_after):
-                            return (True, 0, latest)
+                    settled = _after_overeat_dismiss()
+                    if settled is not None:
+                        return settled
                     break
             if task_time.monotonic() >= deadline:
                 break
@@ -224,11 +259,9 @@ def perform_safe_eat(
             continue
         # Final check before retrying Z: make sure no confirmation dialog is sitting on screen.
         if latest is not None and dismiss_overeat_confirm(runtime, latest):
-            latest = runtime.capture()
-            if latest is not None:
-                st_after = food_vision.inspect(latest)
-                if _is_recovered(latest, st_after):
-                    return (True, 0, latest)
+            settled = _after_overeat_dismiss()
+            if settled is not None:
+                return settled
         # Re-check slot before sending a second Z in case food just ran out.
         if latest is not None:
             st_retry = food_vision.inspect(latest)

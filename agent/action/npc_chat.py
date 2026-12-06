@@ -13,13 +13,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import re
 import time as wall_time
 from typing import Callable, Literal, Sequence
 
 from maa.custom_action import CustomAction
 
 from client_config import parse_custom_param
-from daily.catalog import resident_name_candidates
+from daily.catalog import RESIDENT_NAME_ALIASES, STAR_EXPRESS_NPCS, resident_name_candidates
 from navigation.models import GameWindowClosed, NavigationError
 from registration import agent_action
 from task_control import TaskStopped
@@ -27,6 +28,8 @@ from task_control import TaskStopped
 
 # 覆盖 `daily/exploration.py:40` 与 `beacon_nav.py:50` 下边界（y=60..520）的 1280×720 右侧选项列 ROI。
 CHOICE_ROI = (800, 60, 440, 460)
+# 对话气泡左上肩部说话人名牌胶囊 ROI（y=488..540 位于气泡正文 y=535 上沿之上，与 CHOICE_ROI 无重叠）。
+DIALOGUE_SPEAKER_ROI = (330, 488, 250, 52)
 # 大世界 `[F] 友邻` 交互胶囊在 1280×720 下的经验位置（仅作 `interact_f.png` 模板漏检时的兜底）。
 INTERACT_PILL_X_MIN, INTERACT_PILL_X_MAX = 840, 930
 INTERACT_PILL_Y_MIN, INTERACT_PILL_Y_MAX = 330, 530
@@ -36,6 +39,22 @@ TEXT_INPUT_HEADER_ROI = (530, 145, 220, 95)
 TEXT_INPUT_BUTTONS_ROI = (380, 450, 520, 85)
 TEXT_INPUT_MODAL_CREAM_RATIO = 0.55
 MAX_MODAL_CANCEL_RETRIES = 3
+MAX_EXIT_CLICK_ATTEMPTS = 4
+MAX_CONSECUTIVE_SAME_EXIT_CLICKS = 3
+EXIT_WAIT_HARD_TIMEOUT_S = 10.0
+MAX_EMPTY_PILL_OCR_RETRIES = 3
+
+_CJK_SPEAKER_RE = re.compile(r"^[\u4e00-\u9fff]{2,5}$")
+_SPEAKER_SENTENCE_PUNCT = frozenset("。！？!?，,、；;…")
+_NON_SPEAKER_LABELS = frozenset({
+    "请输入", "取消", "确认", "确定", "跳过", "继续", "对话", "提示", "自动", "历史", "关闭", "返回",
+})
+_KNOWN_RESIDENT_NAMES: tuple[str, ...] = tuple(dict.fromkeys((
+    *STAR_EXPRESS_NPCS,
+    "幻雪", "巴彦", "艾莎莎尼", "莫白", "格连", "墨尔斯", "西薇", "阿莱", "谷多曼",
+    *RESIDENT_NAME_ALIASES.keys(),
+    *(alias for aliases in RESIDENT_NAME_ALIASES.values() for alias in aliases),
+)))
 
 # 一级对话菜单中继入口（公测文案会随机轮换，如「找你有点事。」「有点事找你。」，不计作完成轮次）。
 SUBMENU_CHOICE_KEYWORDS: tuple[str, ...] = (
@@ -616,11 +635,44 @@ def _name_matches_interact_text(text: str, candidate: str) -> bool:
     target = _compact_text(candidate)
     if not compact or not target:
         return False
-    if target in compact:
+    if target.casefold() in compact.casefold():
         return True
     if len(target) >= 3:
         return target[:2] in compact or target[-2:] in compact
     return False
+
+
+def _check_dialogue_speaker(
+    runtime,
+    frame,
+    candidates: Sequence[str],
+) -> tuple[Literal["match", "other", "unknown"], str]:
+    """校验当前已开对话气泡名牌：仅在明确识别出非目标友邻时返回 `other`，OCR 为空/无名牌返回 `unknown`。"""
+    ocr_fn = getattr(runtime, "ocr", None)
+    if not callable(ocr_fn) or not candidates:
+        return ("unknown", "")
+    hits = ocr_fn(roi=DIALOGUE_SPEAKER_ROI, frame=frame)
+    texts = [str(getattr(h, "text", "")).strip() for h in (hits or ()) if str(getattr(h, "text", "")).strip()]
+    if not texts:
+        return ("unknown", "")
+    for text in texts:
+        for cand in candidates:
+            if _name_matches_interact_text(text, cand):
+                return ("match", text)
+    target_set = {_compact_text(c) for c in candidates if _compact_text(c)}
+    for text in texts:
+        compact = _compact_text(text)
+        for known in _KNOWN_RESIDENT_NAMES:
+            if known not in target_set and known in compact:
+                return ("other", known)
+    for text in texts:
+        compact = _compact_text(text)
+        if any(ch in _SPEAKER_SENTENCE_PUNCT for ch in compact):
+            continue
+        cleaned = compact.strip("[]【】()（）·:：-—「」『』")
+        if cleaned not in _NON_SPEAKER_LABELS and _CJK_SPEAKER_RE.match(cleaned):
+            return ("other", cleaned)
+    return ("unknown", "")
 
 
 def _match_nearby_interact(navigator, frame, candidates: Sequence[str], *, runtime=None, detector=None) -> str | None:
@@ -655,20 +707,39 @@ def _try_open_nearby_dialogue(
     *,
     wait_s: float,
     clock: Callable[[], float],
-) -> Literal["in_dialogue", "not_found", "stopped"]:
+) -> Literal["in_dialogue", "not_found", "wrong_dialogue", "stopped"]:
     deadline = clock() + max(0.0, wait_s)
     interact_attempts = 0
     last_interact_at = -1e9
     hud_before_interact = False
     modal_cancel_attempts = 0
+    wrong_speaker_exits = 0
     while True:
         if runtime.stopped:
             return "stopped"
         frame = runtime.capture()
         state = _inspect_frame(runtime, detector, frame, allow_choice_ocr=True)
+        if runtime.stopped:
+            return "stopped"
         if state.in_dialogue:
+            speaker_status, speaker = _check_dialogue_speaker(runtime, frame, candidates)
+            if runtime.stopped:
+                return "stopped"
+            if speaker_status == "other":
+                runtime.log(
+                    f"【自动找友邻聊天】检测到当前对话为非目标友邻「{speaker}」（目标「{candidates[0]}」），拒绝接管。"
+                )
+                if wrong_speaker_exits < 1 and _wait_dialogue_exit(runtime, detector, clock=clock):
+                    if runtime.stopped:
+                        return "stopped"
+                    wrong_speaker_exits += 1
+                    deadline = max(deadline, clock() + max(0.0, wait_s))
+                    continue
+                return "stopped" if runtime.stopped else "wrong_dialogue"
             return "in_dialogue"
         cancel_box = _find_text_input_cancel_box(runtime, frame)
+        if runtime.stopped:
+            return "stopped"
         if cancel_box is not None and modal_cancel_attempts < MAX_MODAL_CANCEL_RETRIES:
             modal_cancel_attempts += 1
             runtime.click_box(cancel_box, post_delay=CHOICE_CLICK_DELAY_S)
@@ -676,6 +747,8 @@ def _try_open_nearby_dialogue(
             deadline = max(deadline, clock() + 1.8)
             continue
         matched = _match_nearby_interact(navigator, frame, candidates, runtime=runtime, detector=detector)
+        if runtime.stopped:
+            return "stopped"
         if matched is not None:
             if interact_attempts > 0 and (clock() - last_interact_at) < INTERACT_RETRY_COOLDOWN_S:
                 runtime.sleep(POLL_INTERVAL_S)
@@ -710,36 +783,70 @@ def _wait_dialogue_exit(
     timeout_s: float = EXIT_WAIT_TIMEOUT_S,
 ) -> bool:
     """等待对话完全退回大世界；若从二级菜单退回一级菜单（如出现「晚点再聊。」），自动补点退出。"""
-    deadline = clock() + timeout_s
+    start_at = clock()
+    base_timeout = max(0.0, timeout_s)
+    deadline = start_at + base_timeout
+    hard_deadline = start_at + max(base_timeout, min(EXIT_WAIT_HARD_TIMEOUT_S, base_timeout * 3.0))
     absent_frames = 0
     last_exit_click_at = -1e9
-    while clock() < deadline:
+    exit_clicks = 0
+    last_click_key: tuple[str, tuple[int, int, int, int]] | None = None
+    same_click_streak = 0
+    empty_pill_ocr_retries = 0
+    while clock() < deadline and clock() < hard_deadline:
         if runtime.stopped:
             return False
         frame = runtime.capture()
         state = _inspect_frame(runtime, detector, frame, allow_choice_ocr=True)
+        if runtime.stopped:
+            return False
         if state.in_dialogue:
             absent_frames = 0
+            if state.pills and not state.choices:
+                # 看到选项胶囊却 OCR 全空时禁止发 skip（MouseLeft 可能盲点未知选项），短暂重试后退出。
+                empty_pill_ocr_retries += 1
+                if empty_pill_ocr_retries > MAX_EMPTY_PILL_OCR_RETRIES:
+                    return False
+                runtime.sleep(POLL_INTERVAL_S)
+                continue
+            empty_pill_ocr_retries = 0
             exit_choice = next((c for c in state.choices if _is_exit_text(c.text)), None)
             now = clock()
             if exit_choice is not None and (now - last_exit_click_at) >= CHOICE_CLICK_DELAY_S:
+                click_key = ("exit", exit_choice.box)
+                next_streak = same_click_streak + 1 if click_key == last_click_key else 1
+                if exit_clicks >= MAX_EXIT_CLICK_ATTEMPTS or next_streak > MAX_CONSECUTIVE_SAME_EXIT_CLICKS:
+                    return False
+                exit_clicks += 1
+                last_click_key = click_key
+                same_click_streak = next_streak
                 last_exit_click_at = now
                 runtime.click_box(exit_choice.box, post_delay=CHOICE_CLICK_DELAY_S)
-                deadline = max(deadline, clock() + 1.5)
+                deadline = min(hard_deadline, max(deadline, clock() + 1.5))
                 continue
-            if not state.choices and not state.waiting_dots and (state.has_bubble or state.hit is not None):
+            if not state.choices and not state.pills and not state.waiting_dots and (state.has_bubble or state.hit is not None):
                 runtime.press_key("skip", post_delay=SKIP_POST_DELAY_S)
                 continue
             runtime.sleep(WAITING_DOTS_SLEEP_S if state.waiting_dots else POLL_INTERVAL_S)
             continue
+        empty_pill_ocr_retries = 0
         cancel_box = _find_text_input_cancel_box(runtime, frame)
+        if runtime.stopped:
+            return False
         if cancel_box is not None:
             absent_frames = 0
             now = clock()
             if (now - last_exit_click_at) >= CHOICE_CLICK_DELAY_S:
+                click_key = ("cancel", cancel_box)
+                next_streak = same_click_streak + 1 if click_key == last_click_key else 1
+                if exit_clicks >= MAX_EXIT_CLICK_ATTEMPTS or next_streak > MAX_CONSECUTIVE_SAME_EXIT_CLICKS:
+                    return False
+                exit_clicks += 1
+                last_click_key = click_key
+                same_click_streak = next_streak
                 last_exit_click_at = now
                 runtime.click_box(cancel_box, post_delay=CHOICE_CLICK_DELAY_S)
-                deadline = max(deadline, clock() + 1.5)
+                deadline = min(hard_deadline, max(deadline, clock() + 1.5))
             else:
                 runtime.sleep(POLL_INTERVAL_S)
             continue
@@ -846,25 +953,38 @@ def _run_dialogue_session(
     last_reply_at = -1e9
     last_none_log_at = -1e9
     no_dialogue_frames = 0
-    round_deadline = clock() + config.round_timeout_s
+    consecutive_modal_cancels = 0
+    empty_pill_ocr_retries = 0
+    start_now = clock()
+    round_deadline = start_now + config.round_timeout_s
+    round_hard_deadline = start_now + config.round_timeout_s * 2.0
+
+    def _stopped_progress() -> _SessionProgress:
+        prog.stop = True
+        prog.exit_reason = "收到手动停止信号"
+        prog.succeeded = config.max_rounds == 0 and prog.completed_rounds > 0
+        return prog
 
     while True:
         if runtime.stopped:
-            prog.stop = True
-            prog.exit_reason = "收到手动停止信号"
-            prog.succeeded = config.max_rounds == 0 and prog.completed_rounds > 0
-            return prog
-        if clock() >= round_deadline:
+            return _stopped_progress()
+        now_tick = clock()
+        if now_tick >= round_deadline or now_tick >= round_hard_deadline:
             prog.stop = True
             prog.exit_reason = f"单轮对话超过 {config.round_timeout_s:.0f} 秒未完成，已安全停止"
             return prog
 
         frame = runtime.capture()
         state = _inspect_frame(runtime, detector, frame, allow_choice_ocr=True)
+        # OCR 耗时期间可能触发手动停止，动作派发前先复查避免补发点击或误增轮次。
+        if runtime.stopped:
+            return _stopped_progress()
 
         # 三圆点等待动画期间视为仍在对话中，不按 skip、不计消失帧。
         if state.waiting_dots and not state.choices:
             no_dialogue_frames = 0
+            consecutive_modal_cancels = 0
+            empty_pill_ocr_retries = 0
             if chat_option_clicked:
                 progressed_after_choice = True
             runtime.sleep(WAITING_DOTS_SLEEP_S)
@@ -872,6 +992,8 @@ def _run_dialogue_session(
 
         if state.choices:
             no_dialogue_frames = 0
+            consecutive_modal_cancels = 0
+            empty_pill_ocr_retries = 0
             # 若当前轮已完成，总轮数将变为 completed_rounds + 1。
             next_needed = (
                 config.max_rounds == 0
@@ -904,7 +1026,9 @@ def _run_dialogue_session(
                 submenu_clicked = True
                 submenu_entered = True
                 last_choice_click_at = clock()
-                round_deadline = clock() + config.round_timeout_s
+                if decision.action == "complete_and_enter_submenu":
+                    round_hard_deadline = last_choice_click_at + config.round_timeout_s * 2.0
+                round_deadline = min(round_hard_deadline, last_choice_click_at + config.round_timeout_s)
                 runtime.click_box(decision.choice.box, post_delay=CHOICE_CLICK_DELAY_S)
                 continue
 
@@ -921,7 +1045,9 @@ def _run_dialogue_session(
                 submenu_entered = False
                 progressed_after_choice = False
                 last_choice_click_at = clock()
-                round_deadline = clock() + config.round_timeout_s
+                if decision.action == "complete_and_click_chat":
+                    round_hard_deadline = last_choice_click_at + config.round_timeout_s * 2.0
+                round_deadline = min(round_hard_deadline, last_choice_click_at + config.round_timeout_s)
                 runtime.click_box(decision.choice.box, post_delay=CHOICE_CLICK_DELAY_S)
                 continue
 
@@ -986,8 +1112,11 @@ def _run_dialogue_session(
 
         # 自由文本输入弹窗（「请输入」+「取消」/「确认」）：直接点「取消」跳过，并记住刚触发弹窗的回复文案。
         cancel_box = _find_text_input_cancel_box(runtime, frame)
+        if runtime.stopped:
+            return _stopped_progress()
         if cancel_box is not None:
             no_dialogue_frames = 0
+            empty_pill_ocr_retries = 0
             if chat_option_clicked:
                 progressed_after_choice = True
             submenu_clicked = False
@@ -997,8 +1126,15 @@ def _run_dialogue_session(
                 session_avoided.add(last_reply_key)
                 learned = last_reply_key
             if (now - last_choice_click_at) >= CHOICE_CLICK_DELAY_S:
+                if consecutive_modal_cancels >= MAX_MODAL_CANCEL_RETRIES:
+                    prog.stop = True
+                    prog.succeeded = False
+                    prog.exit_reason = f"连续 {MAX_MODAL_CANCEL_RETRIES} 次点击文本输入弹窗「取消」未关闭，已安全停止"
+                    runtime.log(f"【自动找友邻聊天】{prog.exit_reason}。")
+                    return prog
+                consecutive_modal_cancels += 1
                 last_choice_click_at = now
-                round_deadline = now + config.round_timeout_s
+                # 不重置 round_deadline，防止无响应弹窗无限续命。
                 runtime.click_box(cancel_box, post_delay=CHOICE_CLICK_DELAY_S)
                 if learned:
                     runtime.log(f"【自动找友邻聊天】检测到文本输入弹窗，点击「取消」跳过（后续将避开选项「{learned}」）。")
@@ -1008,9 +1144,25 @@ def _run_dialogue_session(
                 runtime.sleep(POLL_INTERVAL_S)
             continue
 
+        # 检测到选项胶囊但 OCR 全空：严禁发 skip（MouseLeft 绑定会盲点未知选项），重试 OCR 仍全空则安全退出。
+        if state.pills:
+            no_dialogue_frames = 0
+            consecutive_modal_cancels = 0
+            empty_pill_ocr_retries += 1
+            if empty_pill_ocr_retries > MAX_EMPTY_PILL_OCR_RETRIES:
+                prog.stop = True
+                prog.succeeded = False
+                prog.exit_reason = f"检测到对话选项胶囊但连续 {MAX_EMPTY_PILL_OCR_RETRIES} 次 OCR 为空，为防误点已安全停止"
+                runtime.log(f"【自动找友邻聊天】{prog.exit_reason}。")
+                return prog
+            runtime.sleep(POLL_INTERVAL_S)
+            continue
+
         # 无选项胶囊：仍在米白气泡中则按 skip 推进（兼容 F / Space / MouseLeft）。
         if state.has_bubble or state.hit is not None:
             no_dialogue_frames = 0
+            consecutive_modal_cancels = 0
+            empty_pill_ocr_retries = 0
             if chat_option_clicked:
                 progressed_after_choice = True
             submenu_clicked = False
@@ -1019,6 +1171,8 @@ def _run_dialogue_session(
 
         # 仅在确认无气泡/选项/三圆点后才检查主界面 HUD，避免对话正文提到「地图/手机」误判退出。
         no_dialogue_frames = DIALOGUE_EXIT_CONFIRM_FRAMES if _is_main_hud_safe(runtime, frame) else no_dialogue_frames + 1
+        if runtime.stopped:
+            return prog
         if no_dialogue_frames >= DIALOGUE_EXIT_CONFIRM_FRAMES:
             if chat_option_clicked:
                 prog.completed_rounds += 1
@@ -1073,6 +1227,10 @@ def run_npc_chat(
                 exit_reason = "收到手动停止信号"
                 succeeded = config.max_rounds == 0 and completed_rounds > 0
                 break
+            if probe == "wrong_dialogue":
+                exit_reason = f"当前处于非目标友邻对话中且未能安全退出，已中止（目标「{config.target_name}」）"
+                succeeded = False
+                break
 
             if probe == "not_found":
                 if config.nav_mode == "nearby_only":
@@ -1084,13 +1242,47 @@ def run_npc_chat(
                     )
                     break
 
-                # 开地图寻路前再补检一帧，防止慢淡入/转场完成的对话被误切去开地图。
-                if not _inspect_frame(runtime, detector, runtime.capture(), allow_choice_ocr=False).in_dialogue:
+                def _recheck_dialogue_compatible() -> Literal["none", "ok", "wrong", "stopped"]:
+                    recheck_frame = runtime.capture()
+                    if not _inspect_frame(runtime, detector, recheck_frame, allow_choice_ocr=False).in_dialogue:
+                        return "stopped" if runtime.stopped else "none"
+                    status, speaker = _check_dialogue_speaker(runtime, recheck_frame, config.target_candidates)
+                    if runtime.stopped:
+                        return "stopped"
+                    if status == "other":
+                        runtime.log(
+                            f"【自动找友邻聊天】检测到当前对话为非目标友邻「{speaker}」（目标「{config.target_name}」），拒绝接管。"
+                        )
+                        if _wait_dialogue_exit(runtime, detector, clock=clock):
+                            return "stopped" if runtime.stopped else "none"
+                        return "stopped" if runtime.stopped else "wrong"
+                    return "ok"
+
+                # 开地图寻路前再补检一帧，防止慢淡入/转场完成的对话被误切去开地图；非目标友邻拒绝接管。
+                pre_nav = _recheck_dialogue_compatible()
+                if pre_nav == "stopped":
+                    exit_reason = "收到手动停止信号"
+                    succeeded = config.max_rounds == 0 and completed_rounds > 0
+                    break
+                if pre_nav == "wrong":
+                    exit_reason = f"当前处于非目标友邻对话中且未能安全退出，已中止（目标「{config.target_name}」）"
+                    succeeded = False
+                    break
+                if pre_nav == "none":
                     nav_attempts += 1
                     runtime.log(f"【自动找友邻聊天】附近未见「{config.target_name}」，启动地图信标寻路（第 {nav_attempts} 次）……")
                     if not _track_and_navigate(runtime, navigator, tracker, config):
-                        # 寻路返回 False（如 open_map 对话保护）时补检是否已进对话，命中则不计失败。
-                        if not _inspect_frame(runtime, detector, runtime.capture(), allow_choice_ocr=False).in_dialogue:
+                        # 寻路返回 False（如 open_map 对话保护）时补检是否已进目标对话，命中则不计失败。
+                        post_fail = _recheck_dialogue_compatible()
+                        if post_fail == "stopped":
+                            exit_reason = "收到手动停止信号"
+                            succeeded = config.max_rounds == 0 and completed_rounds > 0
+                            break
+                        if post_fail == "wrong":
+                            exit_reason = f"当前处于非目标友邻对话中且未能安全退出，已中止（目标「{config.target_name}」）"
+                            succeeded = False
+                            break
+                        if post_fail == "none":
                             consecutive_nav_failures += 1
                             if consecutive_nav_failures >= MAX_CONSECUTIVE_NAV_FAILURES:
                                 exit_reason = _indoor_nav_hint(config.target_name)
@@ -1105,6 +1297,10 @@ def run_npc_chat(
                         if opened == "stopped":
                             exit_reason = "收到手动停止信号"
                             succeeded = config.max_rounds == 0 and completed_rounds > 0
+                            break
+                        if opened == "wrong_dialogue":
+                            exit_reason = f"当前处于非目标友邻对话中且未能安全退出，已中止（目标「{config.target_name}」）"
+                            succeeded = False
                             break
                         if opened == "not_found":
                             consecutive_nav_failures += 1

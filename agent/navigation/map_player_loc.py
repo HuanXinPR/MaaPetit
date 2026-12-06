@@ -10,7 +10,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import datetime as _dt
+import json
 import math
+from pathlib import Path
+from typing import Sequence
 
 import cv2
 import numpy as np
@@ -31,6 +35,9 @@ MAP_NAME_TO_FEET_DY: float = 32.0
 MAP_ZOOM_OUT_PT: tuple[int, int] = (47, 439)
 # 3D 主画面角色头顶昵称 OCR 区域（1280x720: x=540..740, y=240..390）。
 OVERHEAD_NAME_ROI: tuple[int, int, int, int] = (540, 240, 200, 150)
+# 南海岸全景拼接裁切视口（1280x720: 避开左上星球名、右上负荷/关闭、左侧缩放条、底部友邻头像栏）。
+PANO_VIEWPORT_ROI: tuple[int, int, int, int] = (90, 72, 1120, 398)
+PANO_SCHEMA_VERSION: int = 1
 
 _MAP_UI_EXCLUDE_TOKENS: tuple[str, ...] = (
     "星海星", "区域负荷", "区域", "负荷", "友邻", "设施", "房屋", "返回", "主页",
@@ -1179,3 +1186,910 @@ class MapPositionTracker:
         """更新最近一次真正掉头的地图坐标。"""
         if curr_xy is not None:
             self.last_turn_xy = (float(curr_xy[0]), float(curr_xy[1]))
+
+    def probe_key_moment(
+        self,
+        runtime,
+        adapter,
+        *,
+        now: float,
+        pano_cache: "SouthCoastPanoramaCache | None" = None,
+        target_t: float | None = None,
+        reason: str = "",
+        build_pano_if_missing: bool = True,
+    ) -> tuple[bool, float | None, tuple[float, float] | None]:
+        """关键时刻低开销开图定位：优先匹配本地南海岸全景缓存，玩家离屏时最多执行 1 次定向拖拽。
+
+        返回 ``(ok, t_beach, last_xy)``；``finally`` 中必定按先 ``VK_M`` 后 OCR 复核关闭按钮的安全路径退图。
+        """
+        if self.disabled_star_sea or now < self.disabled_until or runtime.stopped:
+            return (False, None, self.last_xy)
+
+        from navigation.beacon_nav import MAP_CLOSE_PT, VK_M, _is_map_open
+        from navigation.models import GameWindowClosed
+        from river_vision import is_map_overlay_frame
+
+        def _map_visible(img: np.ndarray) -> bool:
+            if _is_map_open(runtime, img):
+                return True
+            try:
+                return bool(is_map_overlay_frame(img))
+            except Exception:
+                return False
+
+        cache = pano_cache if pano_cache is not None else getattr(self, "_pano_cache", None)
+        if cache is None:
+            cache = SouthCoastPanoramaCache()
+            cache.load()
+            self._pano_cache = cache
+
+        adapter.release()
+        need_close = False
+        try:
+            pre_frame = runtime.capture()
+            if is_star_sea_island(pre_frame):
+                self.disabled_star_sea = True
+                self.last_probe_at = now
+                return (False, None, self.last_xy)
+
+            map_frame = pre_frame
+            if _is_map_open(runtime, pre_frame):
+                need_close = True
+            else:
+                if not self.player_name_probed:
+                    self.player_name_probed = True
+                    self.player_name = _extract_overhead_player_name(runtime, pre_frame)
+                runtime.press_key(VK_M, post_delay=0.60)
+                if runtime.stopped:
+                    return (False, None, self.last_xy)
+                map_frame = runtime.capture()
+                is_open = _map_visible(map_frame)
+                for _ in range(4):
+                    if is_open or runtime.stopped:
+                        break
+                    runtime.sleep(0.28)
+                    if runtime.stopped:
+                        return (False, None, self.last_xy)
+                    map_frame = runtime.capture()
+                    is_open = _map_visible(map_frame)
+                if not is_open:
+                    self.last_probe_at = now
+                    self.disabled_until = now + self.star_sea_cooldown_s
+                    return (False, None, self.last_xy)
+                runtime.sleep(0.20)
+                if not runtime.stopped:
+                    settled = runtime.capture()
+                    if _map_visible(settled):
+                        map_frame = settled
+                if not _is_map_open(runtime, map_frame):
+                    if bool(is_map_overlay_frame(map_frame)):
+                        need_close = True
+                    self.last_probe_at = now
+                    self.disabled_until = now + self.star_sea_cooldown_s
+                    return (False, None, self.last_xy)
+                need_close = True
+
+            # M 地图以固定默认中心打开：若本地尚无南海岸全景缓存，一次性拖扫拼接并落盘。
+            if build_pano_if_missing and (not cache.ready) and not runtime.stopped:
+                cache.build_from_open_map(runtime, map_frame, is_map_visible_fn=_map_visible)
+                if not runtime.stopped:
+                    latest = runtime.capture()
+                    if _map_visible(latest):
+                        map_frame = latest
+
+            def _eval_frame(fr: np.ndarray) -> tuple[MapCoastInfo, tuple[float, float] | None, str | None, float | None, float | None]:
+                ci = analyze_south_coast_map(fr)
+                n_raw = self._find_player_name_raw(runtime, fr, coast_info=ci)
+                a_raw = detect_map_player_arrow(fr)
+                mode: str | None = None
+                pt_raw: tuple[float, float] | None = None
+                if n_raw is None and (not self.player_name or len(self.player_name.strip()) < 2):
+                    disc = self._discover_player_name_on_map(runtime, fr, coast_info=ci, arrow_xy=a_raw)
+                    if disc is not None:
+                        self.player_name, n_raw = disc
+                        self.player_name_probed = True
+                if n_raw is not None:
+                    mode, pt_raw = "name", n_raw
+                elif a_raw is not None:
+                    mode, pt_raw = "arrow", a_raw
+
+                vp_x: float | None = None
+                t_val: float | None = None
+                if cache.ready:
+                    m_ok, mx, _my, _conf = cache.match_viewport(fr)
+                    if m_ok:
+                        vp_x = mx
+                        if pt_raw is not None:
+                            t_val = cache.frame_x_to_t(pt_raw[0], mx)
+                if pt_raw is not None:
+                    feet_pt = (
+                        (pt_raw[0], pt_raw[1] + MAP_NAME_TO_FEET_DY) if mode == "name" else pt_raw
+                    )
+                    ci = analyze_south_coast_map(fr, player_xy=feet_pt)
+                    if t_val is None and ci.is_south_coast_visible and ci.t_beach is not None:
+                        t_val = float(ci.t_beach)
+                return (ci, pt_raw, mode, vp_x, t_val)
+
+            ci, pt_raw, mode, vp_x, t_val = _eval_frame(map_frame)
+
+            # 单帧未命中玩家或未下移到南海岸：最多执行 1 次定向拖拽。
+            swipe_fn = getattr(runtime, "swipe", None)
+            if pt_raw is None and callable(swipe_fn) and not runtime.stopped:
+                drag_coords: tuple[int, int, int, int] | None = None
+                off_side = cache.detect_offscreen_player_side(runtime, map_frame, player_name=self.player_name)
+                if off_side == "west":
+                    drag_coords = (260, 290, 980, 290)
+                elif off_side == "east":
+                    drag_coords = (980, 290, 260, 290)
+                elif cache.ready and vp_x is not None and target_t is not None:
+                    drag_coords = cache.suggested_single_drag_for_t(vp_x, target_t)
+                elif not ci.is_south_coast_visible:
+                    drag_coords = (640, 480, 640, 110)
+                if drag_coords is not None:
+                    x1, y1, x2, y2 = drag_coords
+                    swipe_fn(x1, y1, x2, y2, duration_ms=340, post_delay=0.30)
+                    if not runtime.stopped:
+                        after_f = runtime.capture()
+                        if _map_visible(after_f):
+                            ci2, pt2, mode2, _vp2, t2 = _eval_frame(after_f)
+                            if pt2 is not None or (t2 is not None and t_val is None):
+                                map_frame, ci, pt_raw, mode, t_val = after_f, ci2, pt2, mode2, t2
+
+            self.last_probe_at = now
+            self.last_coast_info = ci
+            self.last_frame = map_frame.copy()
+            if pt_raw is not None:
+                if self.ref_frame is None or self._coord_mode != (mode or "name"):
+                    self.ref_frame = map_frame.copy()
+                    out_xy = pt_raw
+                else:
+                    out_xy = self._compensate_bg_shift(map_frame, pt_raw[0], pt_raw[1])
+                self._coord_mode = mode or "name"
+                self.last_xy = out_xy
+                if ci.near_west_end and not ci.is_near_pier:
+                    self.visited_west_end = True
+                if ci.near_east_end and not ci.is_near_pier:
+                    self.visited_east_end = True
+                tag = f"[{reason}]" if reason else ""
+                if t_val is not None:
+                    runtime.log(
+                        f"M 地图关键点定位{tag}(mode={mode}): 滩位 t={t_val:.2f} | ({out_xy[0]:.0f},{out_xy[1]:.0f})px。",
+                        detail=True,
+                    )
+                return (True, t_val, out_xy)
+            return (False, t_val, self.last_xy)
+        except (TaskStopped, GameWindowClosed):
+            raise
+        except Exception as err:
+            self.last_probe_at = now
+            self.disabled_until = now + self.star_sea_cooldown_s
+            runtime.log(f"M 地图关键点定位异常已降级（{err}）。", detail=True)
+            return (False, None, self.last_xy)
+        finally:
+            if need_close and not runtime.stopped:
+                try:
+                    runtime.press_key(VK_M, post_delay=0.38)
+                    chk = runtime.capture() if not runtime.stopped else None
+                    if chk is not None and _map_visible(chk):
+                        for _ in range(2):
+                            if runtime.stopped or (not _is_map_open(runtime, chk)):
+                                break
+                            runtime.click(MAP_CLOSE_PT[0], MAP_CLOSE_PT[1], post_delay=0.32)
+                            if runtime.stopped:
+                                break
+                            chk = runtime.capture()
+                            if not _map_visible(chk):
+                                break
+                except (TaskStopped, GameWindowClosed):
+                    raise
+                except Exception:
+                    pass
+
+
+def _default_pano_cache_dir() -> Path:
+    return Path(__file__).resolve().parent.parent.parent / "cache"
+
+
+def _detect_pano_coast_bounds(pano_bgr: np.ndarray) -> tuple[float, float, float | None]:
+    """从拼接后的南海岸全景图中估算沙滩西端、东端及木栈桥中心 X 坐标。"""
+    ph, pw = pano_bgr.shape[:2]
+    if ph <= 0 or pw <= 0:
+        return (0.0, 1.0, None)
+    hsv = cv2.cvtColor(pano_bgr, cv2.COLOR_BGR2HSV)
+    hh, ss, vv = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    # 覆盖晴天/黄昏暖黄沙滩（H∈[10,36], S>=70, V>=125）与冷夜蓝灰沙滩（高亮度低绿）
+    sand = (hh >= 10) & (hh <= 38) & (ss >= 65) & (vv >= 120)
+    col_counts = np.sum(sand, axis=0)
+    min_col = max(3, int(round(ph * 0.06)))
+    xs = np.flatnonzero(col_counts >= min_col)
+    if xs.size < max(10, int(round(pw * 0.12))):
+        return (float(pw) * 0.08, float(pw) * 0.92, None)
+    west_x = float(xs[0])
+    east_x = float(xs[-1])
+    if (east_x - west_x) < max(20.0, float(pw) * 0.15):
+        return (float(pw) * 0.08, float(pw) * 0.92, None)
+    # 尝试识别南海岸中段红棕木栈桥（H∈[0,16], S>=90, V∈[50,175] 的窄垂直/伸海柱）
+    mid0 = int(west_x + (east_x - west_x) * 0.22)
+    mid1 = int(west_x + (east_x - west_x) * 0.78)
+    pier_x: float | None = None
+    if mid1 > mid0 + 8:
+        wood = (
+            ((hh[:, mid0:mid1] <= 16) | (hh[:, mid0:mid1] >= 170))
+            & (ss[:, mid0:mid1] >= 90)
+            & (vv[:, mid0:mid1] >= 45)
+            & (vv[:, mid0:mid1] <= 170)
+        )
+        w_cols = np.sum(wood, axis=0)
+        pk = int(np.argmax(w_cols))
+        if int(w_cols[pk]) >= max(4, int(round(ph * 0.05))):
+            pier_x = float(mid0 + pk)
+    return (west_x, east_x, pier_x)
+
+
+class SouthCoastPanoramaCache:
+    """固定默认中心 `M` 地图的南海岸一次性拼接全景缓存与毫秒级单帧定位器。"""
+
+    def __init__(
+        self,
+        cache_dir: Path | str | None = None,
+        *,
+        viewport_roi: tuple[int, int, int, int] = PANO_VIEWPORT_ROI,
+        scale: float = 0.5,
+    ) -> None:
+        self.cache_dir = Path(cache_dir) if cache_dir is not None else _default_pano_cache_dir()
+        self.png_path = self.cache_dir / "south_coast_pano.png"
+        self.meta_path = self.cache_dir / "south_coast_pano.json"
+        self.viewport_roi = tuple(int(v) for v in viewport_roi)
+        self.scale = float(max(0.2, min(1.0, scale)))
+        self.pano_bgr: np.ndarray | None = None
+        self.pano_gray: np.ndarray | None = None
+        self.meta: dict = {}
+
+    @property
+    def ready(self) -> bool:
+        return (
+            self.pano_gray is not None
+            and self.pano_gray.size > 0
+            and float(self.meta.get("east_x", 0.0)) > float(self.meta.get("west_x", 0.0)) + 10.0
+        )
+
+    def crop_map_strip(self, bgr: np.ndarray) -> np.ndarray:
+        """归一化至 1280×720 并裁出避开固定 UI 的纯地图视口。"""
+        h, w = bgr.shape[:2]
+        img = bgr if (w == 1280 and h == 720) else cv2.resize(bgr, (1280, 720), interpolation=cv2.INTER_AREA)
+        rx, ry, rw, rh = self.viewport_roi
+        x0 = max(0, min(1279, rx))
+        y0 = max(0, min(719, ry))
+        x1 = max(x0 + 1, min(1280, x0 + rw))
+        y1 = max(y0 + 1, min(720, y0 + rh))
+        return img[y0:y1, x0:x1]
+
+    @staticmethod
+    def estimate_tile_shift(
+        prev_gray: np.ndarray,
+        curr_gray: np.ndarray,
+    ) -> tuple[bool, float, float, float]:
+        """估算 ``curr_gray`` 相对 ``prev_gray`` 的背景平移量 ``(dx, dy)``。
+
+        当镜头向右平移 ``+S`` 像素时，同一地图景物在 ``curr`` 中向左移动 ``dx = -S``。
+        先复用 ``_estimate_raw_bg_shift``，失配时退回中央块 ``matchTemplate``。
+        """
+        ok, dx, dy, conf = _estimate_raw_bg_shift(prev_gray, curr_gray)
+        if ok:
+            return (True, float(dx), float(dy), float(conf))
+        ph, pw = prev_gray.shape[:2]
+        ch, cw = curr_gray.shape[:2]
+        if min(ph, pw, ch, cw) < 40:
+            return (False, 0.0, 0.0, 0.0)
+        # 裁取 curr 中央 48%×64% 作为模板在 prev 上匹配，可容忍高达 ~50% 视口宽度的横向拖拽。
+        tx0, tx1 = int(cw * 0.26), int(cw * 0.74)
+        ty0, ty1 = int(ch * 0.18), int(ch * 0.82)
+        tpl = curr_gray[ty0:ty1, tx0:tx1]
+        if tpl.shape[0] >= ph or tpl.shape[1] >= pw or tpl.size == 0:
+            return (False, 0.0, 0.0, 0.0)
+        res = cv2.matchTemplate(prev_gray, tpl, cv2.TM_CCOEFF_NORMED)
+        _, max_val, _, max_loc = cv2.minMaxLoc(res)
+        if float(max_val) < 0.48:
+            return (False, 0.0, 0.0, float(max_val))
+        # tpl 在 curr 中位于 (tx0, ty0)，在 prev 中匹配到 max_loc=(px, py) -> bg_dx = tx0 - px
+        return (True, float(tx0 - max_loc[0]), float(ty0 - max_loc[1]), float(max_val))
+
+    def stitch_tiles(
+        self,
+        frames: Sequence[np.ndarray],
+        *,
+        shifts: Sequence[tuple[float, float]] | None = None,
+        zoom: str = "default",
+    ) -> tuple[np.ndarray, dict]:
+        """将多张有序地图截图按实际背景位移拼接为南海岸全景图并生成元数据。"""
+        if not frames:
+            raise ValueError("frames must be non-empty")
+        strips: list[np.ndarray] = []
+        grays: list[np.ndarray] = []
+        for fr in frames:
+            st = self.crop_map_strip(fr)
+            tw = max(16, int(round(st.shape[1] * self.scale)))
+            th = max(16, int(round(st.shape[0] * self.scale)))
+            st_s = cv2.resize(st, (tw, th), interpolation=cv2.INTER_AREA) if self.scale < 0.999 else st.copy()
+            strips.append(st_s)
+            grays.append(cv2.cvtColor(st_s, cv2.COLOR_BGR2GRAY))
+
+        positions: list[tuple[float, float]] = [(0.0, 0.0)]
+        used_indices: list[int] = [0]
+        cur_x, cur_y = 0.0, 0.0
+        for idx in range(1, len(strips)):
+            if shifts is not None and (idx - 1) < len(shifts):
+                bg_dx, bg_dy = float(shifts[idx - 1][0]) * self.scale, float(shifts[idx - 1][1]) * self.scale
+                ok_s = True
+            else:
+                ok_s, bg_dx, bg_dy, _ = self.estimate_tile_shift(grays[used_indices[-1]], grays[idx])
+            if not ok_s:
+                continue
+            step_x = -bg_dx
+            step_y = -bg_dy
+            if math.hypot(step_x, step_y) < 2.0:
+                continue
+            cur_x += step_x
+            cur_y += step_y
+            # 防极端异常位移撑爆画布
+            if abs(cur_x) > 3600.0 or abs(cur_y) > 900.0:
+                continue
+            positions.append((cur_x, cur_y))
+            used_indices.append(idx)
+
+        tw, th = strips[0].shape[1], strips[0].shape[0]
+        min_x = min(px for px, _ in positions)
+        min_y = min(py for _, py in positions)
+        max_x = max(px for px, _ in positions) + tw
+        max_y = max(py for _, py in positions) + th
+        cw = max(tw, min(4096, int(math.ceil(max_x - min_x))))
+        ch = max(th, min(1400, int(math.ceil(max_y - min_y))))
+
+        acc = np.zeros((ch, cw, 3), dtype=np.float32)
+        wt = np.zeros((ch, cw, 1), dtype=np.float32)
+        # 中心优先平滑权重，减轻拼接接缝与边缘暗角
+        wy = np.hanning(th + 2)[1:-1].astype(np.float32)
+        wx = np.hanning(tw + 2)[1:-1].astype(np.float32)
+        tile_w = np.maximum(0.08, np.outer(wy, wx))[:, :, None]
+
+        for s_idx, (px, py) in zip(used_indices, positions):
+            ox = int(round(px - min_x))
+            oy = int(round(py - min_y))
+            x0, y0 = max(0, ox), max(0, oy)
+            x1, y1 = min(cw, ox + tw), min(ch, oy + th)
+            if x1 <= x0 or y1 <= y0:
+                continue
+            sx0, sy0 = x0 - ox, y0 - oy
+            sx1, sy1 = sx0 + (x1 - x0), sy0 + (y1 - y0)
+            patch = strips[s_idx][sy0:sy1, sx0:sx1].astype(np.float32)
+            pw_m = tile_w[sy0:sy1, sx0:sx1]
+            acc[y0:y1, x0:x1] += patch * pw_m
+            wt[y0:y1, x0:x1] += pw_m
+
+        pano = np.where(wt > 1e-4, acc / np.maximum(wt, 1e-4), 0.0).clip(0, 255).astype(np.uint8)
+        west_x, east_x, pier_x = _detect_pano_coast_bounds(pano)
+        meta = {
+            "version": PANO_SCHEMA_VERSION,
+            "coord_frame": "north_up_pano_px",
+            "origin_px": [round(float(-min_x), 2), round(float(-min_y), 2)],
+            "viewport_roi": list(self.viewport_roi),
+            "scale": self.scale,
+            "tile_w": int(tw),
+            "tile_h": int(th),
+            "canvas_w": int(cw),
+            "canvas_h": int(ch),
+            "west_x": round(float(west_x), 2),
+            "east_x": round(float(east_x), 2),
+            "pier_x": round(float(pier_x), 2) if pier_x is not None else None,
+            "walkable_bounds": [round(float(west_x), 2), 0.0, round(float(east_x), 2), float(ch)],
+            "landmarks": {
+                "west_end": [round(float(west_x), 2), round(float(ch) * 0.5, 2)],
+                "east_end": [round(float(east_x), 2), round(float(ch) * 0.5, 2)],
+                **(
+                    {"south_pier": [round(float(pier_x), 2), round(float(ch) * 0.5, 2)]}
+                    if pier_x is not None
+                    else {}
+                ),
+            },
+            # 预留给后续方案 3（M 地图 2D 可行走栅格 + A* 全局路点规划）复用同一全景坐标系。
+            "traversable_grid_path": None,
+            "grid_resolution_px": None,
+            "zoom": str(zoom),
+            "tile_count": len(used_indices),
+            "updated_at": _dt.datetime.now().isoformat(timespec="seconds"),
+        }
+        self.pano_bgr = pano
+        self.pano_gray = cv2.cvtColor(pano, cv2.COLOR_BGR2GRAY)
+        self.meta = meta
+        return (pano, meta)
+
+    def save(self, pano: np.ndarray | None = None, meta: dict | None = None) -> bool:
+        """持久化全景 PNG 与 JSON 元数据（UTF-8 无 BOM，兼容中文路径）。"""
+        img = self.pano_bgr if pano is None else pano
+        md = self.meta if meta is None else meta
+        if img is None or getattr(img, "size", 0) == 0 or not md:
+            return False
+        try:
+            ok, enc = cv2.imencode(".png", img)
+            if not ok or enc is None:
+                return False
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+            self.png_path.write_bytes(enc.tobytes())
+            self.meta_path.write_text(json.dumps(md, ensure_ascii=False, indent=2), encoding="utf-8")
+            self.pano_bgr = img
+            self.pano_gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img.copy()
+            self.meta = dict(md)
+            return True
+        except (OSError, cv2.error, ValueError):
+            return False
+
+    def load(self) -> bool:
+        """从本地磁盘加载已缓存的南海岸全景图与元数据。"""
+        if not self.png_path.is_file() or not self.meta_path.is_file():
+            return False
+        try:
+            md = json.loads(self.meta_path.read_text(encoding="utf-8"))
+            if int(md.get("version", 0)) != PANO_SCHEMA_VERSION:
+                return False
+            raw = np.frombuffer(self.png_path.read_bytes(), dtype=np.uint8)
+            img = cv2.imdecode(raw, cv2.IMREAD_COLOR)
+            if img is None or img.size == 0:
+                return False
+            roi = md.get("viewport_roi")
+            if isinstance(roi, list) and len(roi) == 4:
+                self.viewport_roi = tuple(int(v) for v in roi)
+            self.scale = float(md.get("scale", self.scale))
+            self.pano_bgr = img
+            self.pano_gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+            self.meta = md
+            return self.ready
+        except (OSError, cv2.error, ValueError, TypeError):
+            return False
+
+    def match_viewport(
+        self,
+        frame: np.ndarray,
+        *,
+        min_conf: float = 0.45,
+    ) -> tuple[bool, float, float, float]:
+        """在缓存全景图中单帧匹配当前地图视口，返回 ``(matched, vp_x, vp_y, confidence)``。"""
+        if not self.ready or self.pano_gray is None or frame is None or getattr(frame, "size", 0) == 0:
+            return (False, 0.0, 0.0, 0.0)
+        strip = self.crop_map_strip(frame)
+        tw = max(16, int(round(strip.shape[1] * self.scale)))
+        th = max(16, int(round(strip.shape[0] * self.scale)))
+        gray = cv2.cvtColor(
+            cv2.resize(strip, (tw, th), interpolation=cv2.INTER_AREA) if self.scale < 0.999 else strip,
+            cv2.COLOR_BGR2GRAY,
+        )
+        ph, pw = self.pano_gray.shape[:2]
+        # 若单帧裁切略大于全景高/宽，取中央子块匹配并反推左上角
+        ox, oy = 0, 0
+        tpl = gray
+        if gray.shape[0] > ph or gray.shape[1] > pw:
+            sub_h = min(ph, max(16, int(gray.shape[0] * 0.72)))
+            sub_w = min(pw, max(16, int(gray.shape[1] * 0.72)))
+            oy = (gray.shape[0] - sub_h) // 2
+            ox = (gray.shape[1] - sub_w) // 2
+            tpl = gray[oy : oy + sub_h, ox : ox + sub_w]
+        if tpl.shape[0] > ph or tpl.shape[1] > pw:
+            return (False, 0.0, 0.0, 0.0)
+        res = cv2.matchTemplate(self.pano_gray, tpl, cv2.TM_CCOEFF_NORMED)
+        _, max_val, _, max_loc = cv2.minMaxLoc(res)
+        conf = float(max_val)
+        if not math.isfinite(conf) or conf < float(min_conf):
+            return (False, 0.0, 0.0, conf if math.isfinite(conf) else 0.0)
+        return (True, float(max_loc[0] - ox), float(max_loc[1] - oy), conf)
+
+    def frame_xy_to_pano_xy(
+        self,
+        frame_x: float,
+        frame_y: float,
+        vp_x: float,
+        vp_y: float = 0.0,
+    ) -> tuple[float, float]:
+        """将 1280×720 地图帧内 2D 像素坐标换算到通用正北全景坐标系（供方案 1 与后续方案 3 A* 复用）。"""
+        px = float(vp_x) + (float(frame_x) - float(self.viewport_roi[0])) * self.scale
+        py = float(vp_y) + (float(frame_y) - float(self.viewport_roi[1])) * self.scale
+        return (px, py)
+
+    def pano_xy_to_frame_xy(
+        self,
+        pano_x: float,
+        pano_y: float,
+        vp_x: float,
+        vp_y: float = 0.0,
+    ) -> tuple[float, float]:
+        """将通用正北全景 2D 坐标反算为当前 1280×720 地图视口像素坐标。"""
+        inv_s = 1.0 / max(1e-4, self.scale)
+        fx = float(self.viewport_roi[0]) + (float(pano_x) - float(vp_x)) * inv_s
+        fy = float(self.viewport_roi[1]) + (float(pano_y) - float(vp_y)) * inv_s
+        return (fx, fy)
+
+    def pano_x_to_t(self, pano_x: float) -> float | None:
+        """将全景 X 坐标投影到南海岸归一化滩位 ``t ∈ [0.0, 1.0]``（0=西端，1=东端）。"""
+        if not self.ready:
+            return None
+        west_x = float(self.meta["west_x"])
+        east_x = float(self.meta["east_x"])
+        span = east_x - west_x
+        if span <= 10.0:
+            return None
+        return float(max(0.0, min(1.0, (float(pano_x) - west_x) / span)))
+
+    def t_to_pano_x(self, t: float) -> float | None:
+        """将归一化滩位 ``t ∈ [0.0, 1.0]`` 反算为全景 X 坐标。"""
+        if not self.ready:
+            return None
+        west_x = float(self.meta["west_x"])
+        east_x = float(self.meta["east_x"])
+        if east_x <= west_x + 10.0:
+            return None
+        tc = max(0.0, min(1.0, float(t)))
+        return float(west_x + tc * (east_x - west_x))
+
+    def frame_x_to_t(self, frame_x: float, vp_x: float) -> float | None:
+        """将 1280×720 地图帧内 X 坐标映射为归一化南海岸滩位 ``t ∈ [0.0, 1.0]``（0=西端，1=东端）。"""
+        pano_x, _ = self.frame_xy_to_pano_xy(frame_x, 0.0, vp_x, 0.0)
+        return self.pano_x_to_t(pano_x)
+
+    @property
+    def pier_t(self) -> float | None:
+        if not self.ready or self.meta.get("pier_x") is None:
+            return None
+        west_x = float(self.meta["west_x"])
+        east_x = float(self.meta["east_x"])
+        span = east_x - west_x
+        if span <= 10.0:
+            return None
+        return float(max(0.0, min(1.0, (float(self.meta["pier_x"]) - west_x) / span)))
+
+    def suggested_single_drag_for_t(
+        self,
+        vp_x: float,
+        target_t: float,
+    ) -> tuple[int, int, int, int] | None:
+        """若目标滩位 ``target_t`` 落在当前视口安全区外，返回单次水平拖拽 ``(x1, y1, x2, y2)``。"""
+        if not self.ready:
+            return None
+        west_x = float(self.meta["west_x"])
+        east_x = float(self.meta["east_x"])
+        tile_w = float(self.meta.get("tile_w", self.viewport_roi[2] * self.scale))
+        t_clamped = max(0.0, min(1.0, float(target_t)))
+        target_px = west_x + t_clamped * (east_x - west_x)
+        vp_center = float(vp_x) + tile_w * 0.5
+        delta_pano = target_px - vp_center
+        if abs(delta_pano) <= tile_w * 0.34:
+            return None
+        # 目标在右侧（delta_pano > 0）-> 鼠标向左拖（x2 < x1）；目标在左侧 -> 向右拖。
+        delta_screen = int(max(-760, min(760, round(delta_pano / max(0.2, self.scale)))))
+        if delta_screen > 0:
+            return (1020, 290, max(220, 1020 - delta_screen), 290)
+        return (260, 290, min(1060, 260 - delta_screen), 290)
+
+    @staticmethod
+    def detect_offscreen_player_side(
+        runtime,
+        map_frame: np.ndarray,
+        *,
+        player_name: str | None = None,
+    ) -> str | None:
+        """检测 `M` 地图左右边缘的离屏玩家方向指示标签（如左边缘 ``◀ 幻``），返回 ``'west'``/``'east'``。"""
+        target = "".join(str(player_name or "").split())
+        ocr_fn = getattr(runtime, "ocr", None)
+        if len(target) < 1 or not callable(ocr_fn) or map_frame is None or getattr(map_frame, "size", 0) == 0:
+            return None
+        lead = target[0]
+        h, w = map_frame.shape[:2]
+        sx = 1280.0 / float(max(1, w))
+        try:
+            hits = ocr_fn(roi=(0, 80, 1280, 410), frame=map_frame) or ()
+        except Exception:
+            return None
+        for hit in hits:
+            txt = "".join(str(getattr(hit, "text", "") or "").split())
+            if not txt or (lead not in txt and target not in txt):
+                continue
+            pt = _ocr_hit_center(hit)
+            if pt is None:
+                continue
+            cx = float(pt[0] * sx)
+            if cx <= 72.0:
+                return "west"
+            if cx >= 1208.0:
+                return "east"
+        return None
+
+    def build_from_open_map(
+        self,
+        runtime,
+        initial_frame: np.ndarray,
+        *,
+        is_map_visible_fn=None,
+        normalize_zoom: bool = False,
+    ) -> bool:
+        """在已打开的 `M` 地图上执行一次性下拉南海岸 + 西→东步进扫图，拼接并缓存到本地。"""
+        swipe_fn = getattr(runtime, "swipe", None)
+        if not callable(swipe_fn) or initial_frame is None or runtime.stopped:
+            return False
+
+        def _still_open(fr: np.ndarray) -> bool:
+            return True if is_map_visible_fn is None else bool(is_map_visible_fn(fr))
+
+        def _strip_mad(a: np.ndarray, b: np.ndarray) -> float:
+            ga = cv2.cvtColor(self.crop_map_strip(a), cv2.COLOR_BGR2GRAY)
+            gb = cv2.cvtColor(self.crop_map_strip(b), cv2.COLOR_BGR2GRAY)
+            return float(np.mean(cv2.absdiff(ga, gb)))
+
+        cur = initial_frame
+        if normalize_zoom:
+            click_fn = getattr(runtime, "click", None)
+            if callable(click_fn):
+                for _ in range(2):
+                    if runtime.stopped:
+                        return False
+                    click_fn(MAP_ZOOM_OUT_PT[0], MAP_ZOOM_OUT_PT[1], post_delay=0.22)
+                nxt = runtime.capture()
+                if _still_open(nxt):
+                    cur = nxt
+
+        # 1. 从默认中心下移至南海岸（最多 2 次上滑）
+        for _ in range(2):
+            if runtime.stopped:
+                return False
+            swipe_fn(640, 480, 640, 110, duration_ms=320, post_delay=0.28)
+            nxt = runtime.capture()
+            if not _still_open(nxt):
+                return False
+            if _strip_mad(cur, nxt) < 1.5:
+                cur = nxt
+                break
+            cur = nxt
+
+        # 2. 向右拖拽到达西尽头（最多 3 次）
+        for _ in range(3):
+            if runtime.stopped:
+                return False
+            swipe_fn(260, 290, 980, 290, duration_ms=320, post_delay=0.28)
+            nxt = runtime.capture()
+            if not _still_open(nxt):
+                return False
+            if _strip_mad(cur, nxt) < 1.5:
+                cur = nxt
+                break
+            cur = nxt
+
+        # 3. 从西尽头步进向左拖扫至东尽头（最多 5 步，保留重叠区）
+        tiles: list[np.ndarray] = [cur]
+        for _ in range(5):
+            if runtime.stopped:
+                break
+            swipe_fn(960, 290, 380, 290, duration_ms=320, post_delay=0.28)
+            nxt = runtime.capture()
+            if not _still_open(nxt):
+                break
+            if _strip_mad(cur, nxt) < 1.5:
+                break
+            tiles.append(nxt)
+            cur = nxt
+
+        if not tiles:
+            return False
+        pano, meta = self.stitch_tiles(tiles, zoom="min" if normalize_zoom else "default")
+        return self.save(pano, meta)
+
+
+@dataclass
+class CoastDeadReckoner:
+    """南海岸 1D 航位推算器（``t ∈ [0.0, 1.0]``，0=西尽头，1=东尽头）与关键时刻开图调度器。
+
+    方向约定与 ``coastal_patrol.is_heading_into_coast_end`` 完全一致：
+    - ``ocean_side == 'left'``：面朝西走（``t`` 减小，目标西尽头 ``0.0``）；
+    - ``ocean_side == 'right'``：面朝东走（``t`` 增大，目标东尽头 ``1.0``）。
+    """
+
+    walk_speed_t_per_s: float = 1.0 / 95.0
+    sprint_speed_t_per_s: float = 1.0 / 56.0
+    pier_t: float = 0.45
+    max_drift_s: float = 75.0
+    min_key_interval_s: float = 14.0
+    pre_landmark_interval_s: float = 18.0
+    lookahead_s: float = 8.0
+    t: float | None = None
+    last_anchor_at: float | None = None
+    last_anchor_t: float | None = None
+    last_probe_attempt_at: float = -1e9
+    _seg_dir: int = 0
+    _seg_walk_s: float = 0.0
+    _seg_sprint_s: float = 0.0
+    _seg_turned: bool = False
+    _pending_reason: str | None = None
+    _pre_fired: set[str] = field(default_factory=set)
+
+    @staticmethod
+    def direction_for_side(ocean_side: str | None) -> int:
+        if ocean_side == "left":
+            return -1
+        if ocean_side == "right":
+            return 1
+        return 0
+
+    def active_speed(self, *, sprinting: bool = False) -> float:
+        return float(self.sprint_speed_t_per_s if sprinting else self.walk_speed_t_per_s)
+
+    def step(
+        self,
+        dt_s: float,
+        ocean_side: str | None,
+        *,
+        walking: bool,
+        sprinting: bool = False,
+    ) -> float | None:
+        """按本帧行走/疾跑时长推进归一化滩位 ``t``。"""
+        dt = max(0.0, min(5.0, float(dt_s)))
+        if (not walking) or dt <= 0.0:
+            return self.t
+        d = self.direction_for_side(ocean_side)
+        if d == 0:
+            return self.t
+        if self._seg_dir == 0:
+            self._seg_dir = d
+        elif self._seg_dir != d:
+            self._seg_turned = True
+        if sprinting:
+            self._seg_sprint_s += dt
+        else:
+            self._seg_walk_s += dt
+        if self.t is not None:
+            self.t = float(max(0.0, min(1.0, self.t + d * dt * self.active_speed(sprinting=sprinting))))
+        return self.t
+
+    def on_turn_around(self, now: float) -> None:
+        """记录 180° 掉头：重置地标预检去重并排入 ``post_turn`` 关键时刻校验。"""
+        self._seg_turned = True
+        self._pre_fired.clear()
+        self._pending_reason = "post_turn"
+
+    def on_pier_bypassed(self, now: float, ocean_side: str | None = None) -> None:
+        """记录绕过木栈桥：推进约 0.04 跨桥偏移并排入 ``post_pier`` 关键时刻校验。"""
+        d = self.direction_for_side(ocean_side)
+        if self.t is not None and d != 0:
+            self.t = float(max(0.0, min(1.0, self.t + d * 0.04)))
+        self._seg_turned = True
+        self._pre_fired.discard("pre_pier")
+        self._pending_reason = "post_pier"
+
+    def mark_probe_attempted(self, now: float, *, reason: str = "") -> None:
+        """记录开图尝试时间戳（即使本次未定位成功也遵守节流，避免频繁开关地图）。"""
+        self.last_probe_attempt_at = float(now)
+        if reason in ("pre_end", "pre_pier"):
+            self._pre_fired.add(reason)
+        if reason in ("post_turn", "post_pier") and self._pending_reason == reason:
+            self._pending_reason = None
+
+    def sync_anchor(
+        self,
+        t_measured: float,
+        now: float,
+        *,
+        pier_t: float | None = None,
+        ocean_side: str | None = None,
+    ) -> None:
+        """用真实 `M` 地图滩位锚定 ``t``，并在同向无折返净行 >= 6s 时 EMA 自校准步速/疾跑速。"""
+        tm = float(max(0.0, min(1.0, t_measured)))
+        if pier_t is not None and 0.15 <= float(pier_t) <= 0.85:
+            self.pier_t = float(pier_t)
+        if self.last_anchor_t is not None and (not self._seg_turned) and self._seg_dir != 0:
+            total_s = self._seg_walk_s + self._seg_sprint_s
+            delta_t = (tm - self.last_anchor_t) * self._seg_dir
+            if total_s >= 6.0 and 0.03 <= delta_t <= 0.95:
+                obs_spd = delta_t / total_s
+                if 0.004 <= obs_spd <= 0.035:
+                    if self._seg_sprint_s >= total_s * 0.75:
+                        self.sprint_speed_t_per_s = float(
+                            max(0.008, min(0.035, 0.70 * self.sprint_speed_t_per_s + 0.30 * obs_spd))
+                        )
+                    elif self._seg_walk_s >= total_s * 0.75:
+                        self.walk_speed_t_per_s = float(
+                            max(0.004, min(0.025, 0.70 * self.walk_speed_t_per_s + 0.30 * obs_spd))
+                        )
+        self.t = tm
+        self.last_anchor_t = tm
+        self.last_anchor_at = float(now)
+        self.last_probe_attempt_at = float(now)
+        self._seg_dir = self.direction_for_side(ocean_side)
+        self._seg_walk_s = 0.0
+        self._seg_sprint_s = 0.0
+        self._seg_turned = False
+        self._pending_reason = None
+        if 0.18 <= tm <= 0.82:
+            self._pre_fired.discard("pre_end")
+        if abs(tm - self.pier_t) >= 0.16:
+            self._pre_fired.discard("pre_pier")
+
+    def time_to_ahead_end(self, ocean_side: str | None, *, sprinting: bool = False) -> float | None:
+        if self.t is None:
+            return None
+        d = self.direction_for_side(ocean_side)
+        if d == 0:
+            return None
+        dist_t = self.t if d < 0 else (1.0 - self.t)
+        return max(0.0, dist_t) / max(1e-4, self.active_speed(sprinting=sprinting))
+
+    def time_to_pier(self, ocean_side: str | None, *, sprinting: bool = False) -> float | None:
+        if self.t is None:
+            return None
+        d = self.direction_for_side(ocean_side)
+        if d == 0:
+            return None
+        signed = (self.pier_t - self.t) * d
+        if signed < 0.0:
+            return None
+        return signed / max(1e-4, self.active_speed(sprinting=sprinting))
+
+    def is_near_ahead_end(
+        self,
+        ocean_side: str | None,
+        *,
+        sprinting: bool = False,
+        horizon_s: float | None = None,
+        margin_t: float = 0.14,
+    ) -> bool:
+        """判断是否接近前方海岸尽头（用于降速退出疾跑及启用提前巨石掉头）。"""
+        if self.t is None:
+            return False
+        d = self.direction_for_side(ocean_side)
+        if d == 0:
+            return False
+        dist_t = self.t if d < 0 else (1.0 - self.t)
+        if dist_t <= float(margin_t):
+            return True
+        hz = self.lookahead_s if horizon_s is None else float(horizon_s)
+        eta = self.time_to_ahead_end(ocean_side, sprinting=sprinting)
+        return eta is not None and eta <= hz
+
+    def is_near_pier(
+        self,
+        ocean_side: str | None,
+        *,
+        sprinting: bool = False,
+        horizon_s: float | None = None,
+        margin_t: float = 0.09,
+    ) -> bool:
+        """判断是否即将抵达前方木栈桥（用于提前退出疾跑）。"""
+        if self.t is None:
+            return False
+        if abs(self.t - self.pier_t) <= float(margin_t):
+            return True
+        hz = self.lookahead_s if horizon_s is None else float(horizon_s)
+        eta = self.time_to_pier(ocean_side, sprinting=sprinting)
+        return eta is not None and eta <= hz
+
+    def should_probe_map(
+        self,
+        now: float,
+        ocean_side: str | None,
+        *,
+        sprinting: bool = False,
+    ) -> tuple[bool, str]:
+        """仅在关键时刻允许打开 `M` 地图：起步、绕桥/掉头后、地标前 ~8s、或最大漂移 75s。"""
+        now_f = float(now)
+        since_attempt = now_f - self.last_probe_attempt_at
+        if self.last_anchor_at is None:
+            if since_attempt >= self.min_key_interval_s:
+                return (True, "start")
+            return (False, "")
+        if self._pending_reason in ("post_pier", "post_turn"):
+            if since_attempt >= self.min_key_interval_s:
+                return (True, self._pending_reason)
+            return (False, "")
+        if since_attempt >= self.pre_landmark_interval_s:
+            eta_end = self.time_to_ahead_end(ocean_side, sprinting=sprinting)
+            if eta_end is not None and 0.5 <= eta_end <= self.lookahead_s and "pre_end" not in self._pre_fired:
+                return (True, "pre_end")
+            eta_pier = self.time_to_pier(ocean_side, sprinting=sprinting)
+            if eta_pier is not None and 0.5 <= eta_pier <= self.lookahead_s and "pre_pier" not in self._pre_fired:
+                return (True, "pre_pier")
+        if (now_f - self.last_anchor_at) >= self.max_drift_s and since_attempt >= self.min_key_interval_s:
+            return (True, "max_drift")
+        return (False, "")

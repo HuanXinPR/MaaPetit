@@ -192,13 +192,24 @@ class Runtime:
                         alt_vk = int(binding.code)
                 except Exception:
                     pass
-            self.controller.post_key_down(alt_vk).wait()
+            key_down_attempted = False
+            raised = False
             try:
+                key_down_attempted = True
+                self.controller.post_key_down(alt_vk).wait()
                 self.sleep(0.08)
                 succeeded = bool(self.controller.post_click(cx, cy).wait().succeeded)
                 self.sleep(0.03)
+            except BaseException:
+                raised = True
+                raise
             finally:
-                self.controller.post_key_up(alt_vk).wait()
+                if key_down_attempted:
+                    try:
+                        self.controller.post_key_up(alt_vk).wait()
+                    except Exception:
+                        if not raised:
+                            raise
         else:
             succeeded = bool(self.controller.post_click(cx, cy).wait().succeeded)
         if succeeded and post_delay > 0:
