@@ -112,7 +112,9 @@ NPC_GIFT_PREFERENCES: dict[str, dict[str, tuple[str, ...]]] = {
 }
 
 # Verified resident OCR variant aliases (bidirectional lookup).
-# Sources: STAR_EXPRESS_NPCS, NPC_GIFT_PREFERENCES, dsk1D2A/planet-plugin, Xeraikexier/XerPLANETBot.
+# Factual character-name / common OCR typo cross-check only; no external code copied.
+# Canonical names match STAR_EXPRESS_NPCS & NPC_GIFT_PREFERENCES above; typo variants
+# were cross-checked against public community name lists (dsk1D2A/planet-plugin, Xeraikexier/XerPLANETBot).
 RESIDENT_NAME_ALIASES: dict[str, tuple[str, ...]] = {
     "萨飞里": ("萨菲里",),
     "绵朵莉": ("棉朵莉",),
