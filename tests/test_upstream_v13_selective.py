@@ -847,6 +847,113 @@ class TestCodexReviewFixesV13(unittest.TestCase):
             )
         self.assertNotIn(0, ad_boom.buttons)
 
+    def test_aim_reticle_360_hex_micro_probe_locks_large_fish_head_in_all_directions(self) -> None:
+        from unittest import mock
+
+        blank = np.zeros((720, 1280, 3), dtype=np.uint8)
+        big_fish = cv_mod.FishShadow(
+            cx=640.0,
+            cy=360.0,
+            area_px=960,
+            peak_contrast=55.0,
+            box=(595, 330, 90, 60),
+            dist_to_player=300.0,
+        )
+        # 模拟大鱼头部实线锁定区位于质心左下方（旧版 >=3 仅扫右/上必误判 not_fish）。
+        for head_xy in ((678.0, 317.0), (583.0, 360.0), (602.0, 403.0), (678.0, 403.0)):
+            state = {"rx": 640.0, "ry": 360.0}
+
+            class _HeadCoastal:
+                def detect_cast_reticle(self, _f):
+                    d = float(np.hypot(state["rx"] - head_xy[0], state["ry"] - head_xy[1]))
+                    is_hit = d <= 22.0
+                    return cv_mod.CastReticle(
+                        state="hit" if is_hit else "miss",
+                        cx=int(round(state["rx"])),
+                        cy=int(round(state["ry"])),
+                        score=0.92,
+                        coverage=0.95 if is_hit else 0.55,
+                        transitions=2 if is_hit else 16,
+                        inner_bright=190 if is_hit else 30,
+                    )
+
+            class _RT:
+                stopped = False
+                controller = object()
+                logs: list[str] = []
+
+                def capture(self):
+                    return blank
+
+                def sleep(self, _s):
+                    pass
+
+                def log(self, msg, **_kw):
+                    self.logs.append(msg)
+
+                def find_text(self, *_a, **_kw):
+                    return None
+
+            ad = SimpleNamespace(release=lambda: None, check=lambda: None, click_mouse=lambda *_a, **_kw: None)
+            fv = SimpleNamespace(tool_tab_ready=True, is_tool_visible=lambda _f: True)
+
+            def _move(_c, dx, dy):
+                state["rx"] += dx / 3.2
+                state["ry"] += dy / 3.2
+
+            with (
+                mock.patch.object(fv_mod, "set_left_hold"),
+                mock.patch("navigation.controller.relative_camera", side_effect=_move),
+            ):
+                res = cv_mod.aim_and_cast_reticle(
+                    _RT(),
+                    ad,
+                    _HeadCoastal(),
+                    fv,
+                    mode="strict",
+                    initial_target=big_fish,
+                    ocean_side="right",
+                    water_segmenter=lambda _f: np.zeros((720, 1280), dtype=np.uint8),
+                    fish_detector=lambda _f, ocean_mask=None: [],
+                )
+            self.assertEqual(res.status, "hit_cast", f"failed to lock big fish head at {head_xy}: {res}")
+            self.assertEqual(res.reason, "hit")
+
+        # 真假目标（6 个方向全虚线）仍须干净返回 not_fish 并在日志附带 cov/tr/ib/面积 诊断。
+        logs_nf: list[str] = []
+
+        class _NeverHitCoastal:
+            def detect_cast_reticle(self, _f):
+                return cv_mod.CastReticle(
+                    state="miss", cx=640, cy=360, score=0.9, coverage=0.62, transitions=14, inner_bright=45
+                )
+
+        rt_nf = SimpleNamespace(
+            stopped=False,
+            controller=object(),
+            capture=lambda: blank,
+            sleep=lambda _s: None,
+            log=lambda msg, **_kw: logs_nf.append(msg),
+            find_text=lambda *_a, **_kw: None,
+        )
+        with (
+            mock.patch.object(fv_mod, "set_left_hold"),
+            mock.patch("navigation.controller.relative_camera"),
+        ):
+            res_nf = cv_mod.aim_and_cast_reticle(
+                rt_nf,
+                SimpleNamespace(release=lambda: None, check=lambda: None, click_mouse=lambda *_a, **_kw: None),
+                _NeverHitCoastal(),
+                SimpleNamespace(tool_tab_ready=True, is_tool_visible=lambda _f: True),
+                mode="strict",
+                initial_target=big_fish,
+                ocean_side="right",
+                water_segmenter=lambda _f: np.zeros((720, 1280), dtype=np.uint8),
+                fish_detector=lambda _f, ocean_mask=None: [],
+            )
+        self.assertEqual(res_nf.reason, "not_fish")
+        self.assertTrue(any("cov=0.62" in m and "面积=960" in m for m in logs_nf), logs_nf)
+
 
 if __name__ == "__main__":
     unittest.main()

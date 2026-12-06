@@ -39,12 +39,12 @@ _RED_COS = np.cos(_RED_THETAS)
 _RED_SIN = np.sin(_RED_THETAS)
 
 _MICRO_SWEEP_OFFSETS: tuple[tuple[int, int], ...] = (
-    (36, 0),
-    (0, -32),
-    (-36, 0),
-    (0, 32),
-    (52, -26),
-    (-52, 26),
+    (42, 0),      # 东（右）
+    (28, -32),    # 东北（右上斜向鱼头）
+    (-28, -32),   # 西北（左上斜向鱼头）
+    (-42, 0),     # 西（左）
+    (-28, 32),    # 西南（左下斜向鱼头）
+    (28, 32),     # 东南（右下斜向鱼头）
 )
 
 # Relative water-scan sweep for stationary fishing when no fish shadow is pre-localized.
@@ -3065,6 +3065,7 @@ def aim_and_cast_reticle(
 
     target_x = initial_target.cx if initial_target is not None else None
     target_y = initial_target.cy if initial_target is not None else None
+    target_area = int(getattr(initial_target, "area_px", 0)) if initial_target is not None else 0
     target_is_gold = bool(initial_target.is_gold) if initial_target is not None else False
     fish_vx = 0.0
     fish_vy = 0.0
@@ -3084,6 +3085,8 @@ def aim_and_cast_reticle(
     clamped_streak = 0
     missing_ret_streak = 0
     on_target_miss_steps = 0
+    micro_probe_active = False
+    probe_anchor: tuple[float, float] | None = None
     lead_nudges_done = 0
     sweep_step = 0
     sweeping = (not strict) and (target_x is None)
@@ -3283,7 +3286,11 @@ def aim_and_cast_reticle(
                     if target_x is not None and target_y is not None:
                         if quality_policy == "gold_priority" and not target_is_gold and fishes[0].is_gold:
                             target_x, target_y = fishes[0].cx, fishes[0].cy
+                            target_area = int(getattr(fishes[0], "area_px", 0))
                             target_is_gold = True
+                            micro_probe_active = False
+                            on_target_miss_steps = 0
+                            probe_anchor = None
                             fish_vx, fish_vy = 0.0, 0.0
                             vel_samples = 0
                             last_fish_at = now_t
@@ -3302,16 +3309,30 @@ def aim_and_cast_reticle(
                                         fish_vy = 0.50 * fish_vy + 0.50 * inst_vy
                                         vel_samples += 1
                                 target_x, target_y = nearest.cx, nearest.cy
+                                target_area = max(target_area, int(getattr(nearest, "area_px", 0)))
                                 target_is_gold = target_is_gold or nearest.is_gold
                                 last_fish_at = now_t
+                                if (
+                                    probe_anchor is not None
+                                    and math.hypot(target_x - probe_anchor[0], target_y - probe_anchor[1]) > 48.0
+                                ):
+                                    # 鱼影游出 exclude_xy 遮挡区并明显位移：退出原地微扫重新伺服追鱼。
+                                    micro_probe_active = False
+                                    on_target_miss_steps = 0
+                                    probe_anchor = None
                             elif ret.state == "red" or not strict:
                                 target_x, target_y = fishes[0].cx, fishes[0].cy
+                                target_area = int(getattr(fishes[0], "area_px", 0))
                                 target_is_gold = fishes[0].is_gold
+                                micro_probe_active = False
+                                on_target_miss_steps = 0
+                                probe_anchor = None
                                 fish_vx, fish_vy = 0.0, 0.0
                                 vel_samples = 0
                                 last_fish_at = now_t
                     else:
                         target_x, target_y = fishes[0].cx, fishes[0].cy
+                        target_area = int(getattr(fishes[0], "area_px", 0))
                         target_is_gold = fishes[0].is_gold
                         fish_vx, fish_vy = 0.0, 0.0
                         vel_samples = 0
@@ -3371,7 +3392,7 @@ def aim_and_cast_reticle(
                     if 0.35 <= obs_gy <= 12.0:
                         gain_y = 0.55 * gain_y + 0.45 * obs_gy
 
-                if math.hypot(sent_dx, sent_dy) >= 90.0 and math.hypot(drx, dry) < 6.0:
+                if not micro_probe_active and math.hypot(sent_dx, sent_dy) >= 90.0 and math.hypot(drx, dry) < 6.0:
                     clamped_streak += 1
                 else:
                     clamped_streak = 0
@@ -3410,14 +3431,22 @@ def aim_and_cast_reticle(
                 ey = aim_y - ret.cy
                 dist = math.hypot(target_x - ret.cx, target_y - ret.cy)
 
-                if dist <= 34.0 and ret.state == "miss":
-                    # Reticle covers the candidate yet stayed dashed (not solid).
-                    # Probe two small offsets for a swimming fish; if still dashed, it's not a real fish.
+                if (dist <= 34.0 and ret.state == "miss") or (
+                    micro_probe_active and ret.state in ("miss", "red")
+                ):
+                    # 落点到达鱼影质心后仍为虚线：沿绝对坐标 6 方向 360° 六边形环绕微扫鱼头/游动偏移，
+                    # 避免旧版 on_target_miss_steps>=3 仅试右/上两向且反复拉回质心而误弃大鱼。
+                    if not micro_probe_active:
+                        micro_probe_active = True
+                        probe_anchor = (float(target_x), float(target_y))
                     on_target_miss_steps += 1
-                    if on_target_miss_steps >= 3:
+                    if on_target_miss_steps > len(_MICRO_SWEEP_OFFSETS):
                         if strict:
+                            b_cov, b_tr, b_ib = best_ring_diag
                             runtime.log(
-                                "抛竿落点已移至目标处但虚线未变实线，判定并非真鱼影，取消抛竿继续巡逻。",
+                                f"抛竿落点已环绕目标 6 向微扫但虚线未变实线"
+                                f"（最佳 cov={b_cov:.2f}, tr={b_tr}, ib={b_ib}, 面积={target_area}），"
+                                "判定并非真鱼影，取消抛竿继续巡逻。",
                                 detail=True,
                             )
                             abort_logged = True
@@ -3426,11 +3455,18 @@ def aim_and_cast_reticle(
                         sweeping = True
                         target_x = None
                         target_y = None
+                        target_area = 0
                         on_target_miss_steps = 0
+                        micro_probe_active = False
+                        probe_anchor = None
                         continue
-                    off_x, off_y = _MICRO_SWEEP_OFFSETS[(on_target_miss_steps - 1) % len(_MICRO_SWEEP_OFFSETS)]
-                    dx = int(max(-280, min(280, round(off_x * gain_x))))
-                    dy = int(max(-220, min(220, round(off_y * gain_y))))
+                    off_x, off_y = _MICRO_SWEEP_OFFSETS[on_target_miss_steps - 1]
+                    probe_scale = 1.35 if target_area >= 450 else 1.0
+                    ax, ay = probe_anchor if probe_anchor is not None else (target_x, target_y)
+                    probe_tx = ax + off_x * probe_scale
+                    probe_ty = ay + off_y * probe_scale
+                    dx = int(max(-320, min(320, round((probe_tx - ret.cx) * gain_x * 0.90))))
+                    dy = int(max(-240, min(240, round((probe_ty - ret.cy) * gain_y * 0.90))))
                 else:
                     # 8611a7e：水面单步限幅（<=~85px，小于 ~115px 实线锁定直径）防跨帧跳过鱼影；红圈陆地仍快跨。
                     scale_boost = 1.05 if ret.state == "red" else 0.85
