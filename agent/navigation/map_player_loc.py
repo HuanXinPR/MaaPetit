@@ -393,7 +393,7 @@ def analyze_south_coast_map(
             and (t_beach is None or t_beach >= 0.10)
         )
         near_west_end = (px <= (float(x_west) + 55.0)) and (not is_near_pier)
-        near_east_end = (px >= (float(x_east) - 70.0)) and (not is_near_pier)
+        near_east_end = (px >= (float(x_east) - 85.0)) and (not is_near_pier)
 
     return MapCoastInfo(
         is_south_coast_visible=True,
@@ -665,10 +665,65 @@ class MapPositionTracker:
                     abs_y -= bg_dy * rsy
         return (float(abs_x), float(abs_y))
 
-    def _find_player_name_raw(self, runtime, map_frame: np.ndarray) -> tuple[float, float] | None:
+    def _find_player_name_raw(
+        self,
+        runtime,
+        map_frame: np.ndarray,
+        *,
+        coast_info: MapCoastInfo | None = None,
+    ) -> tuple[float, float] | None:
         """在 `M` 地图全宽 OCR 视口内查找缓存的玩家昵称（长度 >= 2），返回未做背景补偿的 1280×720 坐标。"""
-        if not self.player_name or len(self.player_name.strip()) < 2:
+        target = (self.player_name or "").strip()
+        if len(target) < 2 or map_frame is None or getattr(map_frame, "size", 0) == 0:
             return None
+        h, w = map_frame.shape[:2]
+        sx = 1280.0 / float(max(1, w))
+        sy = 720.0 / float(max(1, h))
+
+        ci = coast_info
+        if ci is None:
+            try:
+                ci = analyze_south_coast_map(map_frame)
+            except Exception:
+                ci = None
+        south_visible = bool(ci is not None and ci.is_south_coast_visible)
+
+        def _accept_hit(hit_obj) -> tuple[float, float] | None:
+            pt = _ocr_hit_center(hit_obj)
+            if pt is None:
+                return None
+            cx, cy = float(pt[0] * sx), float(pt[1] * sy)
+            # 与 _discover_player_name_on_map 对齐：屏蔽左上星球名、左下友邻胶囊（(26, 533)）与左侧固定图标栏（(26, 145)/(25, 125)）。
+            if (cx < 240.0 and cy < 68.0) or (cx < 490.0 and cy > 480.0) or (cx < 58.0 and cy >= 112.0):
+                return None
+            # 未滑出南海岸时额外屏蔽左侧栏全高，滑图后完整保留真西尽头 (18, 91)/(39, 92)/(81, 91)。
+            if (not south_visible) and cx < 58.0:
+                return None
+            return (cx, cy)
+
+        # 优先使用 runtime.ocr 遍历全部候选，避免 find_text 命中首个被 UI 屏蔽的误词后漏掉真昵称。
+        target_compact = "".join(target.split())
+        ocr_fn = getattr(runtime, "ocr", None)
+        ocr_hits = None
+        if callable(ocr_fn):
+            try:
+                ocr_hits = ocr_fn(roi=MAP_OCR_ROI, frame=map_frame) or ()
+            except Exception:
+                ocr_hits = None
+        if ocr_hits:
+            saw_geom = False
+            for hit in ocr_hits:
+                if _ocr_hit_center(hit) is not None:
+                    saw_geom = True
+                raw_txt = str(getattr(hit, "text", "") or "")
+                compact_txt = "".join(raw_txt.split())
+                if target in raw_txt or (target_compact and target_compact in compact_txt):
+                    pt_ok = _accept_hit(hit)
+                    if pt_ok is not None:
+                        return pt_ok
+            if saw_geom:
+                return None
+
         find_fn = getattr(runtime, "find_text", None)
         if not callable(find_fn):
             return None
@@ -676,13 +731,7 @@ class MapPositionTracker:
             hit = find_fn(self.player_name, roi=MAP_OCR_ROI, frame=map_frame)
         except Exception:
             return None
-        pt = _ocr_hit_center(hit)
-        if pt is None:
-            return None
-        h, w = map_frame.shape[:2]
-        sx = 1280.0 / float(max(1, w))
-        sy = 720.0 / float(max(1, h))
-        return (float(pt[0] * sx), float(pt[1] * sy))
+        return _accept_hit(hit)
 
     def _discover_player_name_on_map(
         self,
@@ -726,8 +775,8 @@ class MapPositionTracker:
             if pt is None:
                 continue
             cx, cy = float(pt[0] * sx), float(pt[1] * sy)
-            # 排除左上星球名（实测 y=31..49 / <68，保留 3× 上滑后真实西尽头玩家昵称 (81, 91)）与左下友邻胶囊区域。
-            if (cx < 240.0 and cy < 68.0) or (cx < 490.0 and cy > 480.0):
+            # 排除左上星球名（实测 y=31..49 / <68，保留 3× 上滑后真实西尽头玩家昵称 (81, 91)）、左下友邻胶囊与左侧固定缩放/图例栏。
+            if (cx < 240.0 and cy < 68.0) or (cx < 490.0 and cy > 480.0) or (cx < 58.0 and cy >= 112.0):
                 continue
             cands.append((token, cx, cy))
         if not cands:
@@ -906,7 +955,7 @@ class MapPositionTracker:
 
             def _scan_map_frame(fr: np.ndarray) -> tuple[MapCoastInfo, tuple[float, float] | None, tuple[float, float] | None, str | None]:
                 ci = analyze_south_coast_map(fr)
-                n_raw = self._find_player_name_raw(runtime, fr)
+                n_raw = self._find_player_name_raw(runtime, fr, coast_info=ci)
                 a_raw = detect_map_player_arrow(fr)
                 disc_name: str | None = None
                 if n_raw is None and (not self.player_name or len(self.player_name.strip()) < 2):

@@ -388,11 +388,117 @@ def segment_open_ocean(bgr: np.ndarray) -> np.ndarray:
         if int(np.count_nonzero(strict_seed)) >= 3000
         else np.zeros((fh, fw), dtype=np.uint8)
     )
+    def _apply_warm_cyan_ext(base_oc: np.ndarray) -> np.ndarray:
+        """日出/斜阳暖光上下文（warm_ctx >= 0.10 且非绿草河岸）下补回翡翠青绿海面（H∈[78,96]），严格单调不减。"""
+        hud_wc = build_hud_mask(fh, fw)
+        valid_wc = hud_wc == 0
+        warm_ctx = float(np.mean(((r - b) >= 18.0) & (r >= 70.0) & valid_wc))
+        if warm_ctx < 0.10:
+            return base_oc
+        day_grass_r = float(
+            np.mean(
+                valid_wc
+                & (hh >= 35)
+                & (hh <= 62)
+                & (ss >= 105)
+                & (vv >= 50)
+                & ((g - r) >= 18.0)
+            )
+        )
+        true_sand_r = float(
+            np.mean(
+                valid_wc
+                & ((r - g) >= 15.0)
+                & ((r - b) >= 45.0)
+                & (ss >= 70)
+                & (vv >= 70)
+            )
+        )
+        if day_grass_r >= 0.05 and not (
+            true_sand_r >= 0.08 and warm_ctx >= 0.28 and warm_ctx > day_grass_r
+        ):
+            return base_oc
+        rg_ratio = r / np.maximum(g, 1.0)
+        # 严格单调不减：保留 Round 5 H∈[87,96] 暖光青蓝海（覆盖傍晚偏暗 B-R≈46 海水），
+        # 并补充无雪清晨翡翠青绿海 H∈[78,96]（强要求 B-R>=48.0 防低色相绿影误入）。
+        wc_cyan = (
+            (hh >= 87)
+            & (ss >= 158)
+            & (r_ratio <= 0.40)
+            & (rg_ratio <= 0.38)
+            & (bg_diff >= -12.0)
+        )
+        wc_emerald = (
+            (hh >= 78)
+            & (ss >= 140)
+            & (r_ratio <= 0.45)
+            & (rg_ratio <= 0.40)
+            & ((b - r) >= 48.0)
+        )
+        wc = (
+            valid_wc & (hh <= 96) & (vv >= 52) & (wc_cyan | wc_emerald)
+        ).astype(np.uint8) * 255
+        if not np.any(wc):
+            return base_oc
+        wc_open = cv2.morphologyEx(
+            wc,
+            cv2.MORPH_OPEN,
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)),
+        )
+        n_wc, lbl_wc, st_wc, _ = cv2.connectedComponentsWithStats(wc_open)
+        keep = np.zeros_like(wc_open)
+        for w_lbl in range(1, n_wc):
+            if st_wc[w_lbl, cv2.CC_STAT_AREA] >= 12000:
+                keep[lbl_wc == w_lbl] = 255
+        if not np.any(keep):
+            return base_oc
+        keep_closed = _fast_morph_close(keep, 25)
+        # 与 _extract_ocean 一致填充 <=28000 px 内部封闭孔洞，避免深色大鱼影变为孔洞导致 dist_from_shore < 12。
+        inv_wc = cv2.bitwise_not(keep_closed)
+        n_h, lbl_h, st_h, _ = cv2.connectedComponentsWithStats(inv_wc)
+        for h_lbl in range(1, n_h):
+            if st_h[h_lbl, cv2.CC_STAT_AREA] <= 28000:
+                hx, hy, hbw, hbh, _ = st_h[h_lbl]
+                if hx > 0 and hy > 0 and hx + hbw < fw and hy + hbh < fh:
+                    keep_closed[lbl_h == h_lbl] = 255
+        keep_closed[hud_wc > 0] = 0
+        return cv2.bitwise_or(base_oc, keep_closed)
+
     strict_area = int(np.count_nonzero(ocean))
     # 1723980：明亮晴海（med_v > 125）早退；暗夜/阴天（<= 125）允许 muted_seed 找回远海雾霾深水。
     strict_med_v = float(np.median(vv[strict_seed])) if strict_area >= 20000 else 0.0
     if strict_area >= 20000 and strict_med_v > 125.0:
-        return ocean
+        if strict_area >= 40000 and strict_med_v >= 145.0:
+            # 晴天高亮海滩天光反射外海补回：仅保留 3×3 开运算去噪后与 strict 深海 5×5 膨胀 8-连通相接的亮青蓝连通域。
+            hud_m = build_hud_mask(fh, fw)
+            sunny_ext = (
+                (ocean == 0)
+                & (hh >= 95)
+                & (hh <= 112)
+                & (ss >= 148)
+                & (vv >= 145)
+                & (bg_diff >= 35.0)
+                & (r_ratio <= 0.36)
+                & (hud_m == 0)
+            ).astype(np.uint8) * 255
+            if np.any(sunny_ext):
+                sunny_clean = cv2.morphologyEx(
+                    sunny_ext,
+                    cv2.MORPH_OPEN,
+                    cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)),
+                )
+                if np.any(sunny_clean):
+                    touch_zone = cv2.dilate(
+                        ocean,
+                        cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5)),
+                    ) > 0
+                    n_se, lbl_se, _st_se, _ = cv2.connectedComponentsWithStats(sunny_clean, connectivity=8)
+                    touch_lbls = np.unique(lbl_se[touch_zone & (lbl_se > 0)])
+                    if touch_lbls.size > 0:
+                        lut = np.zeros(n_se, dtype=np.uint8)
+                        lut[touch_lbls] = 255
+                        return _apply_warm_cyan_ext(cv2.bitwise_or(ocean, lut[lbl_se]))
+        return _apply_warm_cyan_ext(ocean)
 
     muted_seed = (
         (hh >= 93)
@@ -407,7 +513,7 @@ def segment_open_ocean(bgr: np.ndarray) -> np.ndarray:
         r_cap_m = min(0.44, float(np.median(r_ratio[muted_seed])) + 0.09)
         muted_ocean = _extract_ocean(muted_seed, s_min_m, r_cap_m)
         if int(np.count_nonzero(muted_ocean)) >= max(20000, strict_area * 2):
-            return cv2.bitwise_or(ocean, muted_ocean)
+            return _apply_warm_cyan_ext(cv2.bitwise_or(ocean, muted_ocean))
         if strict_area == 0:
             ocean = muted_ocean
             strict_area = int(np.count_nonzero(ocean))
@@ -429,7 +535,7 @@ def segment_open_ocean(bgr: np.ndarray) -> np.ndarray:
             r_cap_dh = min(0.36, max(0.30, float(np.median(r_ratio[merged_seed])) + 0.08))
             dh_ocean = _extract_ocean(merged_seed, 165, r_cap_dh)
             if int(np.count_nonzero(dh_ocean)) >= max(strict_area + 25000, int(strict_area * 1.25)):
-                return cv2.bitwise_or(ocean, dh_ocean)
+                return _apply_warm_cyan_ext(cv2.bitwise_or(ocean, dh_ocean))
 
     # 上游 b91601d + 5692c3a：黄昏/极晚霞海面回退（dusk_core / bright_dusk_core / plum_core）。
     # 物理门控：必须存在 >=5% 的暖红/晚霞光照上下文（R - B >= 22, R >= 75），防止纯冷色夜晚干沙滩
@@ -480,7 +586,7 @@ def segment_open_ocean(bgr: np.ndarray) -> np.ndarray:
                     if x > 0 and y > 0 and x + bw < fw and y + bh < fh:
                         if float(np.mean(dusk_foam[lh_d == lbl] > 0)) < 0.25:
                             dusk_ocean[lh_d == lbl] = 255
-            return dusk_ocean
+            return _apply_warm_cyan_ext(dusk_ocean)
 
         bright_dusk_core = (
             (hh >= 95)
@@ -516,7 +622,7 @@ def segment_open_ocean(bgr: np.ndarray) -> np.ndarray:
                 bright_dusk_ocean, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25))
             )
             bright_dusk_ocean[bright_foam > 0] = 0
-            return bright_dusk_ocean
+            return _apply_warm_cyan_ext(bright_dusk_ocean)
 
         plum_core = (
             (ss >= 18)
@@ -563,7 +669,7 @@ def segment_open_ocean(bgr: np.ndarray) -> np.ndarray:
                     if x > 0 and y > 0 and x + bw < fw and y + bh < fh:
                         if float(np.mean(plum_foam[lh_p == lbl] > 0)) < 0.25:
                             plum_ocean[lh_p == lbl] = 255
-            return plum_ocean
+            return _apply_warm_cyan_ext(plum_ocean)
 
     if not np.any(ocean):
         # 强橘红日落 / 朝霞色温自适应回退（实测 16:56 日落大海原图呈暗棕红 H≈8，
@@ -601,7 +707,7 @@ def segment_open_ocean(bgr: np.ndarray) -> np.ndarray:
                 ocean = cv2.morphologyEx(
                     ocean, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (31, 31))
                 )
-    return ocean
+    return _apply_warm_cyan_ext(ocean)
 
 
 def segment_coastal_shore_water(
@@ -1121,13 +1227,27 @@ def detect_pier_ramp_or_dock(bgr: np.ndarray | None) -> tuple[bool, float]:
             best_h = float(np.median([hh[s[3], s[2]] for s in grp]))
 
     is_green_grass = (35.0 <= best_h <= 80.0) and (best_s >= 45.0)
+    warm_wood_ok = (
+        (8.0 <= best_h <= 30.0)
+        and (best_s <= 155.0)
+        and (42.0 <= best_v <= 205.0)
+        and (best_len >= 1400.0)
+    )
+    long_plank_ok = (
+        (best_b >= 4)
+        and (best_len >= 3200.0)
+        and (best_s <= 85.0)
+        and (38.0 <= best_v <= 185.0)
+    )
     plank_hit = (
         best_b >= 4
         and best_sp >= 40.0
         and best_len >= 950.0
-        and best_s <= 78.0
-        and (38.0 <= best_v <= 175.0)
-        and (not is_green_grass)
+        and (
+            ((best_s <= 78.0) and (38.0 <= best_v <= 175.0) and (not is_green_grass))
+            or warm_wood_ok
+            or long_plank_ok
+        )
     )
     score = max(float(can_r), min(1.0, best_b / 6.0))
     return (bool(plank_hit), score)
@@ -1714,7 +1834,7 @@ def detect_fish_shadows(
         & (vv >= 28.0)
         & (vv <= 220.0)
         & (r_ratio <= w_r_cap)
-        & (hh >= 89.0)
+        & (hh >= 78.0)
         & (hh <= 118.0)
     ).astype(np.float32)
     if int(np.count_nonzero(w_f)) < 2000 and np.any(ocean_px):
@@ -1846,15 +1966,17 @@ def detect_fish_shadows(
     search_day[:105, :] = False
     if max_y < h:
         search_day[max_y:, :] = False
+    min_day_bg = np.minimum(2.0, (bg_b - bg_g) + 8.0)
     day_px = (
         search_day
         & (v_drop >= 16.0 * dark_scale)
         & (v_rel_drop >= 0.15)
         & (g_drop >= 10.0 * dark_scale)
         & (g_rel_drop >= 0.14)
-        & (hh >= 85.0)
+        & (hh >= 78.0)
         & (hh <= 130.0)
-        & ((b - g) >= 2.0)
+        & ((b - g) >= min_day_bg)
+        & ((b - r) >= 18.0)
         & (r_ratio <= 0.48)
     ).astype(np.uint8) * 255
     day_px = cv2.morphologyEx(

@@ -68,6 +68,7 @@ from fishing_vision import (
     MAX_EAT_ATTEMPTS,
     NO_STAMINA_KEYWORDS,
     REJECT_CAST_KEYWORDS,
+    detect_incoming_call_popup,
     ensure_fishing_rod_equipped,
     extract_catch_name,
     format_harvest_summary,
@@ -93,6 +94,7 @@ from coastal_patrol import (
     try_bypass_coastal_obstacle,
     try_bypass_wooden_pier,
     update_progress_anchor,
+    walk_off_pier_dock_to_beach,
 )
 from navigation.controller import ForegroundInput, relative_camera
 from navigation.map_player_loc import MapPositionTracker
@@ -532,33 +534,103 @@ class CoastalFishingAction(CustomAction):
         # sweeps cleanly across open water in ~90-150 deg instead of ~240-270 deg across inland cliffs/piers.
         turn_sign = -1 if old_ocean_side == "left" else 1
 
-        # 上限 10 步（约 220°~285°），覆盖凸岬与凹湾的同时防止失配时转超 360° 重新面朝原礁石墙。
+        # 上限 8 步（1680 dx；实机 180° 约 4~5 步），严禁转到第 9~10 步指向北侧内陆山坡。
         used_step = 0
-        for step in range(1, 11):
+        aligned = False
+        best_fb_step: int | None = None
+        best_fb_score = float("-inf")
+        for step in range(1, 9):
             if runtime.stopped:
                 return new_side
             used_step = step
             relative_camera(runtime.controller, turn_sign * 210, 0)
             runtime.sleep(0.085)
-            # 至少转过 4 步（~115°）且正前方行走走廊不是深海，避免在斜礁石角提前结束旋转又撞回石头。
-            if step >= 4:
+            if step >= 3:
                 frame = runtime.capture()
                 ocean = segment_open_ocean(frame)
-                coast = analyze_coastline(
-                    frame,
-                    new_side,
-                    desired_offset_px=desired_offset_px,
-                    ocean_mask=ocean,
-                )
+                oc_px = int(np.count_nonzero(ocean))
+                ahead_w = ahead_corridor_water_ratio(ocean)
+                coast = None
+                if step >= 4 or oc_px >= 20_000:
+                    coast = analyze_coastline(
+                        frame,
+                        new_side,
+                        desired_offset_px=desired_offset_px,
+                        ocean_mask=ocean,
+                    )
+                # 至少转过 4 步（~115°）且正前方行走走廊不是深海，避免在斜礁石角提前结束旋转又撞回石头。
                 if (
-                    coast.has_ahead_coast
+                    step >= 4
+                    and coast is not None
+                    and coast.has_ahead_coast
                     and coast.steer_err_x is not None
                     and abs(coast.steer_err_x) <= 155.0
-                    and ahead_corridor_water_ratio(ocean) <= 0.30
+                    and ahead_w <= 0.30
                 ):
+                    aligned = True
                     break
+                if oc_px >= 20_000 and detect_ocean_side(frame, ocean_mask=ocean) == new_side:
+                    err_pen = (
+                        abs(coast.steer_err_x) * 60.0
+                        if (coast is not None and coast.steer_err_x is not None)
+                        else 20_000.0
+                    )
+                    sc = float(oc_px) * (1.0 - 0.5 * min(1.0, ahead_w)) - err_pen
+                    if best_fb_step is None or sc > best_fb_score:
+                        best_fb_score = sc
+                        best_fb_step = step
 
-        self._pitch_to_top_down(runtime, adapter, steps=3, dy_step=160)
+        if (not aligned) and (not runtime.stopped):
+            if best_fb_step is not None:
+                if best_fb_step < used_step:
+                    for _ in range(used_step - best_fb_step):
+                        if runtime.stopped:
+                            return new_side
+                        relative_camera(runtime.controller, -turn_sign * 210, 0)
+                        runtime.sleep(0.08)
+                    used_step = best_fb_step
+                self._pitch_to_top_down(runtime, adapter, steps=3, dy_step=160)
+            else:
+                self._pitch_to_top_down(runtime, adapter, steps=3, dy_step=160)
+                chk_f = runtime.capture()
+                if (
+                    chk_f is not None
+                    and getattr(chk_f, "ndim", 0) == 3
+                    and chk_f.size > 0
+                    and int(chk_f.max()) > 0
+                ):
+                    obs_side = detect_ocean_side(chk_f, ocean_mask=segment_open_ocean(chk_f))
+                    if obs_side in ("left", "right"):
+                        if obs_side != new_side:
+                            obs_cn = "右侧" if obs_side == "right" else "左侧"
+                            runtime.log(
+                                f"掉头转满 8 步未精确对齐，按当前画面真实海面自愈纠正为{obs_cn}。",
+                                detail=True,
+                            )
+                        new_side = obs_side
+                    elif chk_f.shape[0] >= 360 and chk_f.shape[1] >= 640:
+                        # 第 8 步仍 0% 海面说明已转过头朝向内陆：回调 3 步回到标准 5 步（~180°）并复查海侧。
+                        back_n = min(3, used_step)
+                        for _ in range(back_n):
+                            if runtime.stopped:
+                                return new_side
+                            relative_camera(runtime.controller, -turn_sign * 210, 0)
+                            runtime.sleep(0.08)
+                        used_step -= back_n
+                        chk_f2 = runtime.capture()
+                        if (
+                            chk_f2 is not None
+                            and getattr(chk_f2, "ndim", 0) == 3
+                            and chk_f2.size > 0
+                            and int(chk_f2.max()) > 0
+                        ):
+                            obs_side2 = detect_ocean_side(
+                                chk_f2, ocean_mask=segment_open_ocean(chk_f2)
+                            )
+                            if obs_side2 in ("left", "right"):
+                                new_side = obs_side2
+        else:
+            self._pitch_to_top_down(runtime, adapter, steps=3, dy_step=160)
         side_cn = "右侧" if new_side == "right" else "左侧"
         runtime.log(f"检测到海岸尽头或障碍，已掉头沿反方向继续巡逻（海面位于{side_cn}，旋转 {used_step} 步）。")
         return new_side
@@ -665,28 +737,108 @@ class CoastalFishingAction(CustomAction):
             except Exception:
                 return True
 
-        def _scan_ocean_side_360() -> str | None:
+        def _is_clear_coast_heading(sf, sd, cand: str) -> bool:
+            if (
+                getattr(sf, "ndim", 0) != 3
+                or sf.shape[0] < 360
+                or sf.shape[1] < 640
+                or int(sf.max()) == 0
+                or sd is None
+                or int(np.count_nonzero(sd)) == 0
+            ):
+                return True
+            try:
+                c_info = analyze_coastline(
+                    sf, cand, desired_offset_px=desired_offset_px, ocean_mask=sd
+                )
+                if not bool(getattr(c_info, "has_ahead_coast", True)):
+                    return False
+                w_hit, _ = has_ahead_boulder_wall(sf, deep_ocean_mask=sd)
+                return not bool(w_hit)
+            except Exception:
+                return True
+
+        def _scan_ocean_side_360(prefer_side: str | None = None) -> str | None:
+            prefer = prefer_side if prefer_side in ("left", "right") else None
             rejected_inland = False
+            clear_other_cand: str | None = None
+            clear_other_step_idx = 0
+            fallback_cand: str | None = None
+            fallback_step_idx = 0
+            steps_taken = 0
             f0 = runtime.capture()
             sd0 = segment_open_ocean(f0)
             s0 = detect_ocean_side(f0, ocean_mask=sd0)
             if s0 is not None:
                 if _is_valid_coast_scan(f0, sd0):
-                    return s0
-                rejected_inland = True
-            for _ in range(10):
+                    if _is_clear_coast_heading(f0, sd0, s0):
+                        if prefer is None or s0 == prefer:
+                            return s0
+                        clear_other_cand = s0
+                        clear_other_step_idx = 0
+                    else:
+                        fallback_cand = s0
+                        fallback_step_idx = 0
+                else:
+                    rejected_inland = True
+            for step_idx in range(1, 11):
                 if runtime.stopped:
                     return None
                 adapter.check()
                 relative_camera(runtime.controller, 320, 0)
+                steps_taken = step_idx
                 runtime.sleep(0.14)
                 sf = runtime.capture()
                 sd = segment_open_ocean(sf)
                 cand = detect_ocean_side(sf, ocean_mask=sd)
                 if cand is not None:
                     if _is_valid_coast_scan(sf, sd):
-                        return cand
-                    rejected_inland = True
+                        if _is_clear_coast_heading(sf, sd, cand):
+                            if prefer is None or cand == prefer:
+                                if fallback_cand is not None:
+                                    side_cn_ok = "左侧" if cand == "left" else "右侧"
+                                    runtime.log(
+                                        f"360° 找海避开前方阻挡/断岸朝向，已改锁前方畅通海岸（海面位于{side_cn_ok}）。",
+                                        detail=True,
+                                    )
+                                elif clear_other_cand is not None:
+                                    side_cn_ok = "左侧" if cand == "left" else "右侧"
+                                    runtime.log(
+                                        f"360° 找海已优选前方畅通海岸（海面位于{side_cn_ok}）。",
+                                        detail=True,
+                                    )
+                                return cand
+                            if clear_other_cand is None:
+                                clear_other_cand = cand
+                                clear_other_step_idx = step_idx
+                        elif fallback_cand is None:
+                            fallback_cand = cand
+                            fallback_step_idx = step_idx
+                    else:
+                        rejected_inland = True
+            if clear_other_cand is not None and not runtime.stopped:
+                back_steps = steps_taken - clear_other_step_idx
+                if back_steps > 0:
+                    for _ in range(back_steps):
+                        if runtime.stopped:
+                            return None
+                        relative_camera(runtime.controller, -320, 0)
+                    runtime.sleep(0.14)
+                side_cn_alt = "左侧" if clear_other_cand == "left" else "右侧"
+                runtime.log(
+                    f"360° 找海未见畅通优选方向，安全回退锁定畅通海岸（海面位于{side_cn_alt}）。",
+                    detail=True,
+                )
+                return clear_other_cand
+            if fallback_cand is not None and not runtime.stopped:
+                back_steps = steps_taken - fallback_step_idx
+                if back_steps > 0:
+                    for _ in range(back_steps):
+                        if runtime.stopped:
+                            return None
+                        relative_camera(runtime.controller, -320, 0)
+                    runtime.sleep(0.14)
+                return fallback_cand
             if rejected_inland:
                 runtime.log("360° 找海仅检测到内陆窄河/非沙滩水体（deep<90k），跳过并准备导航返回海岸。", detail=True)
             return None
@@ -703,12 +855,34 @@ class CoastalFishingAction(CustomAction):
             if runtime.stopped:
                 return False
 
-            ocean_side = _scan_ocean_side_360()
+            ocean_side: str | None = None
+            if auto_return_coast and not runtime.stopped:
+                init_f = runtime.capture()
+                if (
+                    init_f is not None
+                    and getattr(init_f, "ndim", 0) == 3
+                    and init_f.shape[0] >= 360
+                    and init_f.shape[1] >= 640
+                    and int(init_f.max()) > 0
+                    and detect_pier_ramp_or_dock(init_f)[0]
+                ):
+                    runtime.log("启动时检测到位于「艾莎莎尼」木码头/栈桥上，先闭环背海下桥进入东侧开阔沙滩……")
+                    ocean_side = walk_off_pier_dock_to_beach(
+                        runtime,
+                        adapter,
+                        label="海岸巡逻自动钓鱼",
+                        pitch_down_fn=lambda: self._pitch_to_top_down(runtime, adapter, steps=7, dy_step=200),
+                        scan_ocean_fn=lambda: _scan_ocean_side_360(prefer_side="right"),
+                        relative_camera_fn=relative_camera,
+                        on_dock=True,
+                    )
+            if ocean_side is None and not runtime.stopped:
+                ocean_side = _scan_ocean_side_360()
             if ocean_side is None and auto_return_coast and not runtime.stopped:
                 ocean_side = navigate_return_to_coast(
                     runtime, adapter, label="海岸巡逻自动钓鱼", detector=detector,
                     pitch_down_fn=lambda: self._pitch_to_top_down(runtime, adapter, steps=7, dy_step=200),
-                    scan_ocean_fn=_scan_ocean_side_360,
+                    scan_ocean_fn=lambda: _scan_ocean_side_360(prefer_side="right"),
                     relative_camera_fn=relative_camera,
                 )
             if ocean_side is None:
@@ -720,12 +894,38 @@ class CoastalFishingAction(CustomAction):
                 runtime.log("检测到右上角「回家」按钮（星海航行岛），自动降级为纯视觉海岸巡逻。", detail=True)
             patrol_started = True
             patrol_start_at = task_time.monotonic()
+            last_healthy_ocean_at = patrol_start_at
+            progress_wall_at = patrol_start_at
+            progress_walk_anchor = 0.0
+            last_incoming_call_check_at = -999.0
+            in_place_steer_streak = 0
+
+            def _defer_healthy_ocean(t_start: float, t_end: float | None = None) -> None:
+                nonlocal last_healthy_ocean_at, progress_wall_at
+                end_t = task_time.monotonic() if t_end is None else t_end
+                dt_op = max(0.0, end_t - t_start)
+                if dt_op > 0.0:
+                    last_healthy_ocean_at = min(end_t, last_healthy_ocean_at + dt_op)
+                    progress_wall_at = min(end_t, progress_wall_at + dt_op)
+
             last_fish_seen_at = patrol_start_at
             last_no_fish_hint_at = patrol_start_at
             rejected_verify_count = 0
             last_loop_at = patrol_start_at
             map_suppressed_turns = 0
+            ever_saw_south_coast = False
             last_pier_bypass_at = -999.0
+            recent_pier_times: list[float] = []
+
+            def _consume_pier_bypass_budget(now_ts: float) -> bool:
+                """50s 窗口内最多允许 2 次木栈桥绕行；第 3 次清空记录并返回 False 强制 180° 掉头。"""
+                recent_pier_times[:] = [t for t in recent_pier_times if (now_ts - t) <= 50.0]
+                if len(recent_pier_times) >= 2:
+                    recent_pier_times.clear()
+                    return False
+                recent_pier_times.append(now_ts)
+                return True
+
             pier_seen_streak = 0
             last_fast_wall_at = 0.0
             fast_wall_streak = 0
@@ -771,7 +971,26 @@ class CoastalFishingAction(CustomAction):
                     prev_motion_frame = None
                     place_history.clear()
                     place_warned = False
+                    _defer_healthy_ocean(now)
                     continue
+
+                # 2.1 巡逻中自动挂断右上角「友邻来电」浮窗（1.5s 节流，<0.1ms 纯 OpenCV 校验）。
+                if (now - last_incoming_call_check_at) >= 1.5:
+                    last_incoming_call_check_at = now
+                    call_xy = detect_incoming_call_popup(frame)
+                    if call_xy is not None:
+                        if walking:
+                            adapter._up(fwd_b)
+                            walking = False
+                        runtime.log("检测到右上角「友邻来电」弹窗，自动按住 Alt 点击挂断恢复巡逻。")
+                        runtime.click(call_xy[0], call_xy[1], post_delay=0.45, hold_alt=True)
+                        if runtime.stopped:
+                            return False
+                        self._pitch_to_top_down(runtime, adapter, steps=2, dy_step=160)
+                        _defer_healthy_ocean(now)
+                        prev_motion_frame = None
+                        in_place_steer_streak = 0
+                        continue
 
                 # 3. Pre-patrol zero-hunger check.
                 can_cont, eat_inc, frame = self._ensure_stamina(
@@ -786,8 +1005,12 @@ class CoastalFishingAction(CustomAction):
                     place_history.clear()
                     place_warned = False
                     stall_ticks = 0
-                    # Allow eating animation to finish before casting or checking stall.
+                    pier_seen_streak = 0
+                    # Allow eating animation to finish before casting or checking stall;
+                    # suppress pier trigger for 1.8s so food modal border does not false-positive.
                     now_after_eat = task_time.monotonic()
+                    _defer_healthy_ocean(now, now_after_eat)
+                    last_pier_bypass_at = max(last_pier_bypass_at, now_after_eat - 14.0 + 1.8)
                     stall_grace_until = now_after_eat + 3.2
                     skip_fish_until = max(skip_fish_until, now_after_eat + 0.65)
 
@@ -813,6 +1036,7 @@ class CoastalFishingAction(CustomAction):
                             prev_motion_frame = None
                             stall_ticks = 0
                             fish_confirm_streak = 0
+                            _defer_healthy_ocean(now)
                             continue
                     cast_icon_ok = (
                         (not getattr(fishing_vision, "rod_action_ready", False))
@@ -841,6 +1065,7 @@ class CoastalFishingAction(CustomAction):
                         prev_motion_frame = None
                         stall_ticks = 0
                         fish_confirm_streak = 0
+                        _defer_healthy_ocean(now)
                         continue
                 elif fishing_vision.tool_tab_ready and fishing_vision.is_tool_visible(frame):
                     retract_attempts = 0
@@ -886,7 +1111,9 @@ class CoastalFishingAction(CustomAction):
                         prev_motion_frame = None
                         stall_ticks = 0
                         fish_confirm_streak = 0
-                        stall_grace_until = task_time.monotonic() + 2.2
+                        now_can = task_time.monotonic()
+                        _defer_healthy_ocean(now, now_can)
+                        stall_grace_until = now_can + 2.2
                         continue
 
                 ocean = segment_open_ocean(frame)
@@ -954,6 +1181,7 @@ class CoastalFishingAction(CustomAction):
                                 sea_nudge_xy = raw_fish_xy
                                 prev_motion_frame = None
                                 runtime.sleep(0.08)
+                                _defer_healthy_ocean(now)
                                 continue
                     else:
                         fish_confirm_streak += 1
@@ -964,6 +1192,7 @@ class CoastalFishingAction(CustomAction):
                                 adapter._up(fwd_b)
                                 walking = False
 
+                            t_fish_op = task_time.monotonic()
                             verified_fish, verify_yaw = self._verify_fish_multi_angle(
                                 runtime,
                                 adapter,
@@ -984,7 +1213,9 @@ class CoastalFishingAction(CustomAction):
                                     skip_fish_until = now_v + 0.35
                                 sea_nudge_count = 0
                                 sea_nudge_xy = None
+                                in_place_steer_streak = 0
                                 prev_motion_frame = None
+                                _defer_healthy_ocean(now, now_v)
                                 continue
                             best_fish = verified_fish
                             last_fish_seen_at = task_time.monotonic()
@@ -1033,6 +1264,7 @@ class CoastalFishingAction(CustomAction):
                                 if ate_ok:
                                     eats += 1
                                     stall_grace_until = task_time.monotonic() + 3.2
+                                _defer_healthy_ocean(t_fish_op)
                                 continue
                             if aim_res.status == "cancelled":
                                 if verify_yaw:
@@ -1068,7 +1300,9 @@ class CoastalFishingAction(CustomAction):
                                                     adapter._up(fwd_b)
                                     sea_nudge_count = 1
                                     sea_nudge_xy = raw_fish_xy
-                                    skip_fish_until = task_time.monotonic() + 0.25
+                                    now_cl = task_time.monotonic()
+                                    _defer_healthy_ocean(t_fish_op, now_cl)
+                                    skip_fish_until = now_cl + 0.25
                                     continue
                                 if is_clamped:
                                     expire_at = now_cancel + 8.0
@@ -1079,6 +1313,7 @@ class CoastalFishingAction(CustomAction):
                                     clamped_retry_spot = None
                                     sea_nudge_count = 0
                                     sea_nudge_xy = None
+                                    _defer_healthy_ocean(t_fish_op, now_cancel)
                                     continue
                                 # 假鱼影（not_fish / timeout / no_reticle）绝不清空 progress_anchor / bypass_anchor，
                                 # 保持 14s 双坐标黑名单与阶梯冷却，防止在礁石尽头反复瞄准打断折返。
@@ -1092,6 +1327,7 @@ class CoastalFishingAction(CustomAction):
                                 clamped_retry_spot = None
                                 sea_nudge_count = 0
                                 sea_nudge_xy = None
+                                _defer_healthy_ocean(t_fish_op, now_cancel)
                                 continue
 
                             # 真正完成抛竿（非假鱼影取消）：重置连续取消计数与贴近重试状态。
@@ -1141,6 +1377,10 @@ class CoastalFishingAction(CustomAction):
                             self._pitch_to_top_down(runtime, adapter, steps=3, dy_step=160)
                             # 抛竿结束（起鱼/未咬钩/鱼游走/收线超时）后重置零鱼诊断锚点，避免刚钓完大鱼数秒就误报 60s 无鱼。
                             now_after_cast = task_time.monotonic()
+                            last_healthy_ocean_at = now_after_cast
+                            progress_wall_at = now_after_cast
+                            progress_walk_anchor = walk_time
+                            in_place_steer_streak = 0
                             last_fish_seen_at = now_after_cast
                             last_no_fish_hint_at = now_after_cast
                             rejected_verify_count = 0
@@ -1160,6 +1400,115 @@ class CoastalFishingAction(CustomAction):
                     desired_offset_px=desired_offset_px,
                     ocean_mask=ocean,
                 )
+                if coast.steer_err_x is not None and (
+                    coast.ocean_ratio >= 0.16
+                    or (coast.ocean_ratio >= 0.06 and abs(coast.steer_err_x) <= 200.0 and walking)
+                ):
+                    last_healthy_ocean_at = now
+
+                # 6.1 偏离海岸自动返海守卫 + 草坡高地识别 + 22s 零有效行走全局看门狗。
+                if auto_return_coast and now >= bridge_state.bridge_glide_until:
+                    lost_ocean_s = now - last_healthy_ocean_at
+                    inland_trigger = False
+                    skip_rescan = False
+                    return_log_msg = "检测到持续偏离海岸进入内陆，自动通过地图追踪海边「艾莎莎尼」返回海岸……"
+
+                    if coast.ocean_ratio < 0.05 and lost_ocean_s >= 18.0:
+                        inland_trigger = True
+
+                    is_beach_cached: bool | None = None
+                    need_beach_check = (
+                        (coast.ocean_ratio < 0.04 and lost_ocean_s >= 10.0)
+                        or (coast.ocean_ratio < 0.14 and lost_ocean_s >= 14.0)
+                    )
+                    if need_beach_check:
+                        try:
+                            from river_vision import is_coastal_beach_scene
+
+                            is_beach_cached = bool(is_coastal_beach_scene(frame))
+                        except Exception:
+                            is_beach_cached = True
+                        is_highland_grass = False
+                        if is_beach_cached and coast.ocean_ratio < 0.14 and lost_ocean_s >= 14.0:
+                            try:
+                                lm_chk = segment_inland_edge_mask(frame)
+                                if int(np.count_nonzero(lm_chk)) >= 180_000:
+                                    sm_chk = segment_dry_sand_mask(frame, ocean_mask=ocean, land_mask=lm_chk)
+                                    is_highland_grass = int(np.count_nonzero(sm_chk)) < 35_000
+                            except Exception:
+                                is_highland_grass = False
+                        if (not is_beach_cached) or is_highland_grass:
+                            inland_trigger = True
+                            # 非沙滩/草坡高地跳过原地 360° 扫海，避免在悬崖顶重锁远处海面滞留草坡。
+                            skip_rescan = True
+
+                    if (now - progress_wall_at) >= 22.0:
+                        walk_delta = walk_time - progress_walk_anchor
+                        progress_wall_at = now
+                        progress_walk_anchor = walk_time
+                        if walk_delta < 2.0 and not inland_trigger:
+                            inland_trigger = True
+                            skip_rescan = True
+                            return_log_msg = (
+                                f"检测到连续 22s 零有效行走（累计步行 {walk_delta:.1f}s），"
+                                "自动通过地图追踪海边「艾莎莎尼」返回海岸……"
+                            )
+
+                    if inland_trigger:
+                        if walking:
+                            adapter._up(fwd_b)
+                            walking = False
+                        adapter.release()
+                        rescan_side = None if skip_rescan else _scan_ocean_side_360()
+                        if runtime.stopped:
+                            return False
+                        if rescan_side is not None:
+                            ocean_side = rescan_side
+                            side_cn_r = "左侧" if ocean_side == "left" else "右侧"
+                            runtime.log(
+                                f"偏离海岸后 360° 扫描重新锁定{side_cn_r}海面，直接恢复巡逻。",
+                                detail=True,
+                            )
+                        else:
+                            runtime.log(return_log_msg)
+                            ret_side = navigate_return_to_coast(
+                                runtime,
+                                adapter,
+                                label="海岸巡逻自动钓鱼",
+                                detector=detector,
+                                pitch_down_fn=lambda: self._pitch_to_top_down(runtime, adapter, steps=7, dy_step=200),
+                                scan_ocean_fn=lambda: _scan_ocean_side_360(prefer_side="right"),
+                                relative_camera_fn=relative_camera,
+                                allow_shoreline_shortcut=not skip_rescan,
+                            )
+                            if runtime.stopped:
+                                return False
+                            if ret_side is None:
+                                end_reason = "偏离内陆返海失败"
+                                runtime.log("自动通过地图返回海岸失败，结束本轮巡逻交由外层重试。")
+                                break
+                            ocean_side = ret_side
+                            recent_pier_times.clear()
+                        bridge_state = CoastalBridgeState(
+                            origin_feat=bridge_state.origin_feat,
+                            true_turnarounds=bridge_state.true_turnarounds,
+                        )
+                        now_rc = task_time.monotonic()
+                        stall_ticks = 0
+                        boulder_wall_streak = 0
+                        fast_wall_streak = 0
+                        pier_seen_streak = 0
+                        in_place_steer_streak = 0
+                        place_history.clear()
+                        place_warned = False
+                        prev_motion_frame = None
+                        last_loop_at = now_rc
+                        last_healthy_ocean_at = now_rc
+                        progress_wall_at = now_rc
+                        progress_walk_anchor = walk_time
+                        stall_grace_until = now_rc + 2.5
+                        skip_fish_until = max(skip_fish_until, now_rc + 1.5)
+                        continue
                 # 上游 c662fa7：长时间巡逻未确认可抛竿鱼影时输出可操作诊断提示（60s 节流）。
                 if (now - last_fish_seen_at) >= 45.0 and (now - last_no_fish_hint_at) >= 60.0:
                     last_no_fish_hint_at = now
@@ -1197,9 +1546,37 @@ class CoastalFishingAction(CustomAction):
                     )
                     turnarounds += 1
                     now_ta = task_time.monotonic()
+                    _defer_healthy_ocean(now, now_ta)
                     last_t = max(0.0, bridge_state.last_turn_walk)
                     count_true = (walk_time - last_t) >= 18.0
+                    if count_true and (now_ta - last_pier_bypass_at) < 25.0:
+                        count_true = False
+                        runtime.log(
+                            f"距上次木栈桥绕行仅 {now_ta - last_pier_bypass_at:.1f}s（<25s），本次丢海掉头不计入往返完成次数。",
+                            detail=True,
+                        )
+                    if count_true and patrol_mode == "single_pass" and map_suppressed_turns < 2:
+                        last_ci_g = getattr(map_tracker, "last_coast_info", None)
+                        has_seen_south = bool(
+                            ever_saw_south_coast
+                            or getattr(map_tracker, "visited_west_end", False)
+                            or getattr(map_tracker, "visited_east_end", False)
+                            or (last_ci_g is not None and getattr(last_ci_g, "is_south_coast_visible", False))
+                        )
+                        both_ends_g = bool(getattr(map_tracker, "visited_west_end", False)) and bool(
+                            getattr(map_tracker, "visited_east_end", False)
+                        )
+                        if has_seen_south and not both_ends_g:
+                            count_true = False
+                            map_suppressed_turns += 1
+                            runtime.log(
+                                f"地图显示尚未完成东西双端覆盖（抑制 {map_suppressed_turns}/2），本次丢海掉头不计入往返完成次数。",
+                                detail=True,
+                            )
                     bridge_state.on_turn_around(now_ta, walk_time=walk_time, count_as_true=count_true)
+                    progress_wall_at = now_ta
+                    progress_walk_anchor = walk_time
+                    in_place_steer_streak = 0
                     stall_ticks = 0
                     boulder_wall_streak = 0
                     place_history.clear()
@@ -1214,13 +1591,18 @@ class CoastalFishingAction(CustomAction):
                     sprint_unlock_at = now_ta + 0.5
                     continue
                 if glide_action == "search":
+                    in_place_steer_streak = 0
+                    if walking:
+                        adapter._up(fwd_b)
+                        walking = False
                     search_dx = -130 if ocean_side == "left" else 130
                     relative_camera(runtime.controller, search_dx, 0)
                     runtime.sleep(0.10)
                     continue
                 if (not want_pier_bypass_cf) and glide_action == "normal":
                     err_x = coast.steer_err_x
-                    if abs(err_x) > 215.0:
+                    if err_x is not None and abs(err_x) > 215.0 and in_place_steer_streak < 6:
+                        in_place_steer_streak += 1
                         if walking:
                             adapter._up(fwd_b)
                             walking = False
@@ -1230,12 +1612,17 @@ class CoastalFishingAction(CustomAction):
                         prev_motion_frame = None
                         runtime.sleep(0.10)
                         continue
-                    if abs(err_x) > 38.0:
+                    if err_x is None or abs(err_x) <= 215.0:
+                        in_place_steer_streak = 0
+                    if err_x is not None and abs(err_x) > 38.0:
                         gain = 0.20 if (last_err_x * err_x < 0 and abs(last_err_x) < 180.0) else 0.28
                         dx = int(max(-145, min(145, round(err_x * gain))))
                         if abs(dx) >= 12:
                             relative_camera(runtime.controller, dx, 0)
-                    last_err_x = err_x
+                    if err_x is not None:
+                        last_err_x = err_x
+                else:
+                    in_place_steer_streak = 0
                 # glide_action == "glide" 时保持直行航向 dx=0 跨过桥梁/入海口。
 
                 # 7. Hold forward key to patrol along the shoreline.
@@ -1255,6 +1642,7 @@ class CoastalFishingAction(CustomAction):
                 force_turnaround = False
                 pier_already_tried = False
                 pier_deadlock_turn = False
+                pier_budget_recorded = False
                 fast_wall_triggered = False
                 curr_feat = None
                 if want_pier_bypass_cf:
@@ -1263,40 +1651,53 @@ class CoastalFishingAction(CustomAction):
                         walking = False
                     pier_seen_streak = 0
                     fast_wall_streak = 0
-                    runtime.log("识别到海边木栈桥（非海岸尽头），开始闭环向内陆绕过坡道端头……")
-                    pier_ok, walking_pb = try_bypass_wooden_pier(
-                        runtime,
-                        adapter,
-                        bridge_state,
-                        ocean_side,
-                        is_pier_fn=detect_pier_ramp_or_dock,
-                        canopy_fn=detect_pier_umbrella_canopy,
-                        segment_fn=segment_coastal_shore_water,
-                        land_fn=segment_inland_edge_mask,
-                        sand_fn=lambda im, wm, lm: segment_dry_sand_mask(im, ocean_mask=wm, land_mask=lm),
-                        motion_fn=coastal_scene_motion,
-                        jump_check_fn=has_jump_prompt,
-                        auto_jump=True,
-                    )
+                    t_pb0 = task_time.monotonic()
                     pier_already_tried = True
-                    now_pb = task_time.monotonic()
-                    last_pier_bypass_at = now_pb
-                    if runtime.stopped:
-                        return False
-                    if pier_ok:
-                        walking = walking_pb
-                        stall_ticks = 0
-                        boulder_wall_streak = 0
-                        place_history.clear()
-                        place_warned = False
-                        prev_motion_frame = None
-                        last_loop_at = now_pb
-                        stall_grace_until = max(stall_grace_until, now_pb + 2.0)
-                        skip_fish_until = max(skip_fish_until, now_pb + 3.0)
-                        continue
-                    trigger_turnaround = True
-                    force_turnaround = True
-                    pier_deadlock_turn = True
+                    if not _consume_pier_bypass_budget(t_pb0):
+                        runtime.log("木栈桥区域 50s 内连续绕行未脱离，强制 180° 掉头驶向开阔海滩。")
+                        last_pier_bypass_at = t_pb0
+                        trigger_turnaround = True
+                        force_turnaround = True
+                        pier_deadlock_turn = True
+                    else:
+                        pier_budget_recorded = True
+                        runtime.log("识别到海边木栈桥（非海岸尽头），开始闭环向内陆绕过坡道端头……")
+                        pier_ok, walking_pb = try_bypass_wooden_pier(
+                            runtime,
+                            adapter,
+                            bridge_state,
+                            ocean_side,
+                            is_pier_fn=detect_pier_ramp_or_dock,
+                            canopy_fn=detect_pier_umbrella_canopy,
+                            segment_fn=segment_coastal_shore_water,
+                            land_fn=segment_inland_edge_mask,
+                            sand_fn=lambda im, wm, lm: segment_dry_sand_mask(im, ocean_mask=wm, land_mask=lm),
+                            motion_fn=coastal_scene_motion,
+                            jump_check_fn=has_jump_prompt,
+                            auto_jump=True,
+                        )
+                        now_pb = task_time.monotonic()
+                        _defer_healthy_ocean(t_pb0, now_pb)
+                        last_pier_bypass_at = now_pb
+                        if runtime.stopped:
+                            return False
+                        if pier_ok:
+                            walking = walking_pb
+                            stall_ticks = 0
+                            boulder_wall_streak = 0
+                            in_place_steer_streak = 0
+                            place_history.clear()
+                            place_warned = False
+                            prev_motion_frame = None
+                            last_loop_at = now_pb
+                            progress_wall_at = now_pb
+                            progress_walk_anchor = walk_time
+                            stall_grace_until = max(stall_grace_until, now_pb + 2.0)
+                            skip_fish_until = max(skip_fish_until, now_pb + 3.0)
+                            continue
+                        trigger_turnaround = True
+                        force_turnaround = True
+                        pier_deadlock_turn = True
 
                 # 正常行走主动秒判海岸尽头巨石墙（每 0.35s 采检，连续 2 帧阻挡率 >=78% 立即 180° 掉头，不等 4.4s 卡死）。
                 if (
@@ -1443,6 +1844,7 @@ class CoastalFishingAction(CustomAction):
                             detail=True,
                         )
                         force_turnaround = True
+                    t_stall_op = task_time.monotonic()
                     prev_probe_at = map_tracker.last_probe_at
                     prev_disabled_until = map_tracker.disabled_until
                     prev_vw_cf = bool(getattr(map_tracker, "visited_west_end", False))
@@ -1469,19 +1871,38 @@ class CoastalFishingAction(CustomAction):
                         self._pitch_to_top_down(runtime, adapter, steps=2, dy_step=160)
                         if runtime.stopped:
                             return False
+                    end_turn_from_side: str | None = None
                     ci_turn = getattr(map_tracker, "last_coast_info", None) if curr_map_xy is not None else None
                     is_pier_map = bool(ci_turn is not None and getattr(ci_turn, "is_near_pier", False))
-                    is_pier_zone = is_pier_frame or is_pier_map
+                    if ci_turn is not None and ci_turn.is_south_coast_visible:
+                        # 南海岸可见时以 M 地图真值判定栈桥区，防止开阔海滩中段视觉假阳性覆盖地图真值。
+                        is_pier_zone = is_pier_map
+                    else:
+                        is_pier_zone = is_pier_frame or is_pier_map
                     if is_pier_zone and not prev_vw_cf and hasattr(map_tracker, "visited_west_end"):
                         map_tracker.visited_west_end = False
                     if ci_turn is not None and ci_turn.is_south_coast_visible:
+                        ever_saw_south_coast = True
                         if is_pier_zone:
                             runtime.log("卡阻点位于木栈桥区域（非海岸尽头），忽略尽头掉头与 dead_end 拦截。", detail=True)
                         else:
                             if ci_turn.near_west_end:
                                 runtime.log("海岸卡阻折返点确认（地图确认已达西尽头）。")
+                                force_turnaround = True
+                                end_turn_from_side = "left"
                             elif ci_turn.near_east_end:
                                 runtime.log("海岸卡阻折返点确认（地图确认已达东尽头）。")
+                                force_turnaround = True
+                                end_turn_from_side = "right"
+                            elif pier_already_tried and pier_deadlock_turn:
+                                if pier_budget_recorded and recent_pier_times:
+                                    recent_pier_times.pop()
+                                force_turnaround = False
+                                pier_deadlock_turn = False
+                                runtime.log(
+                                    "M 地图确认当前位于开阔海滩中段（非木栈桥/尽头），取消假栈桥强制掉头改走常规绕障。",
+                                    detail=True,
+                                )
                             if not force_turnaround and is_heading_into_coast_end(ocean_side, ci_turn):
                                 runtime.log(
                                     "地图确认正朝海岸尽头墙前进，跳过绕桥直接 180° 掉头。",
@@ -1507,23 +1928,30 @@ class CoastalFishingAction(CustomAction):
                                 force_turnaround = True
                     bypassed, walking_after = (False, False)
                     if is_pier_zone and (not pier_already_tried) and (not pier_deadlock_turn):
-                        runtime.log("识别到海边木栈桥（非海岸尽头），开始闭环向内陆绕过坡道端头……")
-                        bypassed, walking_after = try_bypass_wooden_pier(
-                            runtime,
-                            adapter,
-                            bridge_state,
-                            ocean_side,
-                            is_pier_fn=detect_pier_ramp_or_dock,
-                            canopy_fn=detect_pier_umbrella_canopy,
-                            segment_fn=segment_coastal_shore_water,
-                            land_fn=segment_inland_edge_mask,
-                            sand_fn=lambda im, wm, lm: segment_dry_sand_mask(im, ocean_mask=wm, land_mask=lm),
-                            motion_fn=coastal_scene_motion,
-                            jump_check_fn=has_jump_prompt,
-                            auto_jump=True,
-                        )
-                        last_pier_bypass_at = task_time.monotonic()
-                        pier_seen_streak = 0
+                        if not _consume_pier_bypass_budget(task_time.monotonic()):
+                            runtime.log("木栈桥区域 50s 内连续绕行未脱离，强制 180° 掉头驶向开阔海滩。")
+                            last_pier_bypass_at = task_time.monotonic()
+                            force_turnaround = True
+                            pier_deadlock_turn = True
+                            pier_seen_streak = 0
+                        else:
+                            runtime.log("识别到海边木栈桥（非海岸尽头），开始闭环向内陆绕过坡道端头……")
+                            bypassed, walking_after = try_bypass_wooden_pier(
+                                runtime,
+                                adapter,
+                                bridge_state,
+                                ocean_side,
+                                is_pier_fn=detect_pier_ramp_or_dock,
+                                canopy_fn=detect_pier_umbrella_canopy,
+                                segment_fn=segment_coastal_shore_water,
+                                land_fn=segment_inland_edge_mask,
+                                sand_fn=lambda im, wm, lm: segment_dry_sand_mask(im, ocean_mask=wm, land_mask=lm),
+                                motion_fn=coastal_scene_motion,
+                                jump_check_fn=has_jump_prompt,
+                                auto_jump=True,
+                            )
+                            last_pier_bypass_at = task_time.monotonic()
+                            pier_seen_streak = 0
                     elif (not is_pier_zone) and (not force_turnaround):
                         if bridge_state.bypass_stage == 0 and getattr(curr_feat, "descriptors", None) is not None:
                             bridge_state.bypass_anchor_feat = curr_feat
@@ -1541,6 +1969,10 @@ class CoastalFishingAction(CustomAction):
                     if bypassed:
                         walking = walking_after
                         now_bp = task_time.monotonic()
+                        _defer_healthy_ocean(t_stall_op, now_bp)
+                        progress_wall_at = now_bp
+                        progress_walk_anchor = walk_time
+                        in_place_steer_streak = 0
                         stall_grace_until = now_bp + 1.4
                         sprint_unlock_at = now_bp + 0.5
                         # 绕障后短暂忽略假鱼影，确保能验证是否真正通过障碍。
@@ -1563,10 +1995,11 @@ class CoastalFishingAction(CustomAction):
                     if runtime.stopped:
                         return False
                     ocean_side = self._turn_around(
-                        runtime, adapter, ocean_side, desired_offset_px=desired_offset_px
+                        runtime, adapter, end_turn_from_side or ocean_side, desired_offset_px=desired_offset_px
                     )
                     turnarounds += 1
                     now_ta = task_time.monotonic()
+                    _defer_healthy_ocean(t_stall_op, now_ta)
                     count_true_cf = (not escaped_pp) and (not is_pier_zone)
                     if (
                         count_true_cf
@@ -1593,6 +2026,9 @@ class CoastalFishingAction(CustomAction):
                                 detail=True,
                             )
                     bridge_state.on_turn_around(now_ta, walk_time=walk_time, count_as_true=count_true_cf)
+                    progress_wall_at = now_ta
+                    progress_walk_anchor = walk_time
+                    in_place_steer_streak = 0
                     last_stall_map_xy = None
                     same_map_stall_streak = 0
                     pier_seen_streak = 0

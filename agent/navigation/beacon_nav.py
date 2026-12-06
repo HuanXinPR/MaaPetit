@@ -10,6 +10,7 @@ Uses the game's built-in Map -> 寻找友邻 cyan bullseye beacon (`◎`):
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 import time as wall_time
 
@@ -541,6 +542,7 @@ class BeaconNavigator:
         *,
         timeout_s: float = 65.0,
         aliases: tuple[str, ...] = (),
+        arrival_check_fn: Callable[[np.ndarray], bool] | None = None,
     ) -> bool:
         """Steer and sprint toward the active cyan tracking beacon until `[F] <target_name>` appears."""
         if self._beacon_tpl is None:
@@ -557,6 +559,8 @@ class BeaconNavigator:
         fwd_b = Binding("key", VK_W)
 
         deadline = task_time.monotonic() + max(15.0, float(timeout_s))
+        nav_started_at = wall_time.monotonic()
+        last_arrival_chk_at = nav_started_at
         last_err_x: float = 0.0
         pitch_sign: int = 1
         pending_pitch: tuple[int, int] | None = None  # (dy_sent, prev_by)
@@ -606,8 +610,19 @@ class BeaconNavigator:
                     adapter.release()
                     return True
 
-                # 2. Instant jump over bushes/low ledges whenever yellow `[␣]` prompt appears.
+                # 1b. 可选自定义到达检测（如海岸钓鱼踏上开阔沙滩即提前停步，避免撞进高台木栈桥拖满超时）。
                 now = wall_time.monotonic()
+                if (
+                    callable(arrival_check_fn)
+                    and (now - nav_started_at) >= 3.0
+                    and (now - last_arrival_chk_at) >= 0.8
+                ):
+                    last_arrival_chk_at = now
+                    if arrival_check_fn(frame):
+                        adapter.release()
+                        return True
+
+                # 2. Instant jump over bushes/low ledges whenever yellow `[␣]` prompt appears.
                 if _has_jump_prompt(frame) and now - last_jump_at >= 0.55:
                     self._tap_key(adapter, VK_SPACE)
                     last_jump_at = now

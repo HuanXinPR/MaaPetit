@@ -221,6 +221,18 @@ def _is_coastal_beach_scene_from_stats(
                         return False
         return True
 
+    # 正午暖金沙退潮海草/珊瑚浅滩：可见连片海水 + >=8% 真金沙 + 低积雪 + 强暖光上下文直接判海滩。
+    if (
+        ocean_px >= 25_000
+        and sand_px >= int(v_cnt * 0.08)
+        and snow_px < int(v_cnt * 0.04)
+    ):
+        warm_ctx_b = float(
+            np.mean(((st["r"] - st["b"]) >= 18.0) & (st["r"] >= 70.0) & valid)
+        )
+        if warm_ctx_b >= 0.32:
+            return True
+
     if ocean_px < 60_000:
         return False
 
@@ -236,11 +248,19 @@ def _is_coastal_beach_scene_from_stats(
         & (ss >= 130.0)
         & (r <= 58.0)
         & (b >= 65.0)
-        & ((np.maximum(b, g) - r) >= 55.0)
+        & ((np.maximum(b, g) - r) >= 42.0)
     )
     conn_glow_shallow = np.zeros(ocean.shape[:2], dtype=bool)
     if int(np.count_nonzero(glow_shallow_raw)) >= 4000:
-        gu8 = (((ocean > 0) | glow_shallow_raw).astype(np.uint8)) * 255
+        # 允许近岸亮青白浪花线桥接深海与浪线内侧浅海（如日出暖光青绿海滩 0626_dawn_beach），不扩充 glow_shallow_raw 本身。
+        surf_bridge = (
+            (hh >= 75.0)
+            & (hh <= 112.0)
+            & (vv >= 120.0)
+            & (b >= 90.0)
+            & ((np.maximum(b, g) - r) >= 28.0)
+        )
+        gu8 = (((ocean > 0) | glow_shallow_raw | surf_bridge).astype(np.uint8)) * 255
         gu8 = cv2.morphologyEx(gu8, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
         ng, lg, _, _ = cv2.connectedComponentsWithStats(gu8)
         for lbl in range(1, ng):
@@ -550,8 +570,24 @@ def _segment_river_with_mode(
     water, mode, st = _segment_river_single(bgr)
     if mode == "map":
         return (water, "map", st, False, bgr, None)
-    if _is_coastal_beach_scene_from_stats(bgr, st, ocean_mask=ocean_mask, ref_bgr=ref_bgr):
+    oc_ref = segment_open_ocean(bgr) if ocean_mask is None else ocean_mask
+    if _is_coastal_beach_scene_from_stats(bgr, st, ocean_mask=oc_ref, ref_bgr=ref_bgr):
         return (np.zeros_like(water), "beach", st, False, bgr, None)
+
+    oc_px_ref = int(np.count_nonzero(oc_ref > 0))
+
+    def _suppress_open_ocean(wmask: np.ndarray) -> np.ndarray:
+        """草坡悬崖/冬季栈桥等非沙滩视角（beach=False）下，若河水掩膜主体(>=50%)与 >=90k 明亮开阔深海（p90V>=125）重叠则清零，保留暗夜蓝河（p90V<=108）。"""
+        if oc_px_ref < 90_000:
+            return wmask
+        w_n = int(np.count_nonzero(wmask > 0))
+        if w_n <= 0:
+            return wmask
+        if (float(np.count_nonzero((wmask > 0) & (oc_ref > 0))) / float(w_n)) < 0.50:
+            return wmask
+        if float(np.percentile(st["vv"][oc_ref > 0], 90)) >= 125.0:
+            return np.zeros_like(wmask)
+        return wmask
 
     valid = st.get("valid")
     ui_ex = ((~valid).astype(np.uint8) * 255) if valid is not None else None
@@ -565,7 +601,7 @@ def _segment_river_with_mode(
         and pg > max(pb, pr) * 1.18
     )
     if raw_ratio >= 0.025 or est.cast_strength < 0.14 or green_dominated_land:
-        return (water, mode, st, False, bgr, est)
+        return (_suppress_open_ocean(water), mode, st, False, bgr, est)
 
     # 黄昏 / 重度日落 / 粉紫暮色 / 蓝紫黄昏 / 深夜月光自适应回退：
     # 用未过曝亮面 Von Kries 归一化将整体色温拉回 D65，再用 >= 2.5% 面积门限过滤日落海面(1.1%)/广场(1.4%)碎块。
@@ -573,12 +609,12 @@ def _segment_river_with_mode(
         bgr, estimate=est, ref_bgr=ref_bgr, max_gain=2.8, min_cast_strength=0.14
     )
     if not applied:
-        return (water, mode, st, False, bgr, est)
+        return (_suppress_open_ocean(water), mode, st, False, bgr, est)
     wb_water, wb_mode, wb_st = _segment_river_single(wb_bgr)
     wb_ratio = float(np.mean(wb_water > 0))
     if wb_ratio >= 0.025 and wb_ratio > raw_ratio * 1.5:
-        return (wb_water, f"{wb_mode}_wb", wb_st, True, wb_bgr, est)
-    return (water, mode, st, False, bgr, est)
+        return (_suppress_open_ocean(wb_water), f"{wb_mode}_wb", wb_st, True, wb_bgr, est)
+    return (_suppress_open_ocean(water), mode, st, False, bgr, est)
 
 
 def segment_river_water(

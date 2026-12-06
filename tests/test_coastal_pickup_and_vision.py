@@ -685,7 +685,7 @@ class TestCoastalPatrolHelpers(unittest.TestCase):
 
         class _FakeNav:
             def __init__(self, _rt): pass
-            def navigate_to(self, target, timeout_s=75.0):
+            def navigate_to(self, target, timeout_s=75.0, **_kw):
                 del timeout_s
                 return target == "艾莎莎尼"
 
@@ -2192,7 +2192,7 @@ class TestCoastalPatrolHelpers(unittest.TestCase):
 
             return clk, held, seq, logs_b, _RT(), _AD()
 
-        # 4a. 正常闭环：S 0.85s -> A 平移 2.0s 脱离栈桥 + 0.65s 余量 -> W 直行 3.0s。
+        # 4a. 正常闭环：S 0.85s -> A 平移 2.0s 脱离栈桥 + 0.65s 余量 -> W 直行 3.5s -> D 闭环向海回贴（t_strafe>=2.2 且水占比<0.10）。
         clk, held, seq, logs_b, rt_b, ad_b = _make_bypass_env()
         st_b = cp.CoastalBridgeState()
         with mock.patch.object(cp, "task_time", SimpleNamespace(monotonic=lambda: clk["t"])):
@@ -2208,10 +2208,10 @@ class TestCoastalPatrolHelpers(unittest.TestCase):
         self.assertTrue(ok_bp)
         self.assertFalse(walk_bp)
         self.assertEqual(held, [])
-        self.assertEqual([k for op, k, _ in seq if op == "down"], ["S", "A", "W"])
-        self.assertGreaterEqual(st_b.bridge_glide_until, clk["t"] + 2.7)
-        self.assertGreaterEqual(st_b.bridge_glide_lock_until, clk["t"] + 2.5)
-        self.assertTrue(any("识别到木栈桥/坡道，已闭环向内陆平移" in ln for ln in logs_b), logs_b)
+        self.assertEqual([k for op, k, _ in seq if op == "down"], ["S", "A", "W", "D"])
+        self.assertGreaterEqual(st_b.bridge_glide_until, clk["t"] + 1.9)
+        self.assertGreaterEqual(st_b.bridge_glide_lock_until, clk["t"] + 1.7)
+        self.assertTrue(any("识别到木栈桥/坡道，已闭环向内陆平移" in ln and "向海回贴" in ln for ln in logs_b), logs_b)
 
         # 4b. 侧移连续 2 次 motion < 1.0 卡墙早停 -> (False, False) 且无粘键。
         clk2, held2, seq2, _, rt_b2, ad_b2 = _make_bypass_env()

@@ -204,8 +204,9 @@ def evaluate_bridge_glide(
         state.glide_cooldown_until = state.bridge_glide_until + GLIDE_RETRIGGER_COOLDOWN_S
         return "glide"
 
-    # 4. 正常稳定海岸：重置丢海计数并平滑更新 stable_ahead_x。
-    state.lost_coast_ticks = 0
+    # 4. 正常稳定海岸：仅当 ocean_ratio >= 0.06 时才重置丢海计数（防内陆雪地 2%~3.1% 边缘闪烁清零死锁），并平滑更新 stable_ahead_x。
+    if coast.ocean_ratio >= 0.06:
+        state.lost_coast_ticks = 0
     if coast.ocean_ratio >= 0.08 and coast.ahead_x is not None:
         if state.stable_ahead_x is None or not inland_jump:
             state.stable_ahead_x = (
@@ -491,7 +492,7 @@ def try_bypass_wooden_pier(
     min_strafe_s: float = 1.8,
     max_strafe_s: float = 6.0,
     margin_strafe_s: float = 0.65,
-    max_fwd_s: float = 3.0,
+    max_fwd_s: float = 3.5,
     label: str = "",
 ) -> tuple[bool, bool]:
     """闭环绕过艾莎莎尼木栈桥/坡道（严禁旋转镜头破坏平行朝向），返回 `(bypassed, walking_now)`。
@@ -500,8 +501,10 @@ def try_bypass_wooden_pier(
     2. 按住 `inland_b`（`ocean_side=='right'` 按 `A`，`left` 按 `D`）最长 `6.0s`（至少 `1.8s`）：
        直到 `not is_pier_fn(cur) and ahead_sand >= 0.40 and ahead_water <= 0.18` 后再多按 `0.65s` 肩宽余量；
        连续 2 次 `0.45s` `motion < 1.0` 真卡墙或 `ahead_land >= 0.45` 顶到雪崖则提前停止；
-    3. 按住 `W` 锁定直行最多 `3.0s`（遇 `ahead_water > 0.30`、遮阳伞或连续 2 次 `0.45s` `motion < 1.0` 提前中止），
-       并设置 `bridge_glide_until = now + 2.8` / `bridge_glide_lock_until = now + 2.6` 屏蔽海侧回拉。
+    3. 按住 `W` 锁定直行最多 `3.5s`（遇 `ahead_water > 0.30`、遮阳伞或连续 2 次 `0.45s` `motion < 1.0` 提前中止）；
+    4. 若 `t_strafe >= 2.2s` 且过桥后视野无桥/伞、水占比 `< 0.10`，向海侧闭环温和回贴最长 `min(2.8, t_strafe * 0.85)s`
+       （遇桥面/遮阳伞/`ahead_water > 0.12` 或水占比 `>= 0.14` 立即停步；若 `<0.85s` 擦到桥尾/遮阳伞则补直行 `1.1s` 后二次回贴），
+       并清空 `state.stable_ahead_x`，防双次绕桥叠推或西行急弯盲直行冲入内陆雪地池塘。
     """
     prefix = f"【{label}】" if label else ""
     inland_name = "left" if ocean_side == "right" else "right"
@@ -597,11 +600,15 @@ def try_bypass_wooden_pier(
         chk_l = land_fn(chk)
         chk_s = sand_fn(chk, chk_w, chk_l)
         still_pier = _is_pier(chk) or _in_canopy(chk)
-        if stalled_strafe or still_pier or ahead_corridor_water_ratio(chk_w) > 0.25 or (
-            hit_cliff and ahead_corridor_water_ratio(chk_s) < 0.25
+        if (
+            (t_strafe + 1e-6) < min_strafe_s
+            or stalled_strafe
+            or still_pier
+            or ahead_corridor_water_ratio(chk_w) > 0.25
+            or (hit_cliff and ahead_corridor_water_ratio(chk_s) < 0.25)
         ):
             runtime.log(
-                f"{prefix}闭环绕过木栈桥未脱离坡道（平移 {t_strafe:.1f}s，stalled={stalled_strafe}，cliff={hit_cliff}），准备立即 180° 掉头。",
+                f"{prefix}闭环绕过木栈桥未脱离坡道（平移 {t_strafe:.1f}s/{min_strafe_s:.1f}s，stalled={stalled_strafe}，cliff={hit_cliff}），准备立即 180° 掉头。",
                 detail=True,
             )
             return (False, False)
@@ -653,14 +660,105 @@ def try_bypass_wooden_pier(
             )
         return (False, False)
 
+    def _water_band_ratio(wmask) -> float:
+        if wmask is None or getattr(wmask, "size", 0) == 0:
+            return 0.0
+        band = wmask[110:600, :] if wmask.shape[0] > 110 else wmask
+        return float(np.mean(band > 0)) if band.size > 0 else 0.0
+
+    sea_b = bindings.get("right" if ocean_side == "right" else "left")
+
+    def _run_reapproach(limit_s: float) -> tuple[float, bool]:
+        if limit_s <= 0.02 or sea_b is None or runtime.stopped:
+            return (0.0, False)
+        re_t0 = task_time.monotonic()
+        hit_pier_or_canopy = False
+        adapter._down(sea_b)
+        try:
+            while not runtime.stopped:
+                el_r = task_time.monotonic() - re_t0
+                if el_r >= limit_s:
+                    break
+                runtime.sleep(min(0.18, max(0.02, limit_s - el_r)))
+                if runtime.stopped:
+                    break
+                cur_r = runtime.capture()
+                rw_mask = segment_fn(cur_r)
+                if _is_pier(cur_r) or _in_canopy(cur_r):
+                    hit_pier_or_canopy = True
+                    break
+                if (
+                    ahead_corridor_water_ratio(rw_mask) > 0.12
+                    or _water_band_ratio(rw_mask) >= 0.14
+                ):
+                    break
+        finally:
+            adapter._up(sea_b)
+        return (max(0.0, task_time.monotonic() - re_t0), hit_pier_or_canopy)
+
+    t_reapproach = 0.0
+    extra_fwd_s = 0.0
+    if t_strafe >= 2.2 and sea_b is not None and not runtime.stopped:
+        chk_re = runtime.capture()
+        if (
+            (not _is_pier(chk_re))
+            and (not _in_canopy(chk_re))
+            and _water_band_ratio(segment_fn(chk_re)) < 0.10
+        ):
+            max_re_s = min(2.8, t_strafe * 0.85)
+            re_1, hit_tail = _run_reapproach(max_re_s)
+            t_reapproach += re_1
+            if runtime.stopped:
+                return (False, False)
+            # 若首次回贴因擦到桥尾/遮阳伞在 <0.85s 提前中断，补直行 1.1s 跨过坡道尾端后再执行剩余闭环回贴。
+            if hit_tail and t_reapproach < 0.85 and fwd_b is not None and not runtime.stopped:
+                ef_t0 = task_time.monotonic()
+                adapter._down(fwd_b)
+                try:
+                    while not runtime.stopped:
+                        el_ef = task_time.monotonic() - ef_t0
+                        if el_ef >= 1.1:
+                            break
+                        runtime.sleep(min(0.18, max(0.02, 1.1 - el_ef)))
+                        if runtime.stopped:
+                            break
+                        cur_ef = runtime.capture()
+                        if ahead_corridor_water_ratio(segment_fn(cur_ef)) > 0.30 or _in_canopy(cur_ef):
+                            break
+                finally:
+                    adapter._up(fwd_b)
+                extra_fwd_s = max(0.0, task_time.monotonic() - ef_t0)
+                if runtime.stopped:
+                    return (False, False)
+                rem_re_s = min(2.4, max(0.0, t_strafe * 0.85 - t_reapproach))
+                chk_re2 = runtime.capture()
+                if (
+                    rem_re_s > 0.02
+                    and (not _is_pier(chk_re2))
+                    and (not _in_canopy(chk_re2))
+                    and _water_band_ratio(segment_fn(chk_re2)) < 0.14
+                    and ahead_corridor_water_ratio(segment_fn(chk_re2)) <= 0.12
+                ):
+                    re_2, _ = _run_reapproach(rem_re_s)
+                    t_reapproach += re_2
+                    if runtime.stopped:
+                        return (False, False)
+
     now_done = task_time.monotonic()
-    state.bridge_glide_until = now_done + 2.8
-    state.bridge_glide_lock_until = now_done + 2.6
+    if t_reapproach > 0.0:
+        state.bridge_glide_until = now_done + 2.0
+        state.bridge_glide_lock_until = now_done + 1.8
+    else:
+        state.bridge_glide_until = now_done + 2.8
+        state.bridge_glide_lock_until = now_done + 2.6
     state.glide_cooldown_until = state.bridge_glide_until + GLIDE_RETRIGGER_COOLDOWN_S
+    state.stable_ahead_x = None
     state.lost_coast_ticks = 0
     state.clean_walk_time = 0.0
+    extra_note = f"（桥尾补直行 {extra_fwd_s:.1f}s）" if extra_fwd_s > 0.0 else ""
+    re_note = f"，并向海回贴 {t_reapproach:.1f}s{extra_note}" if t_reapproach > 0.0 else ""
     runtime.log(
-        f"{prefix}识别到木栈桥/坡道，已闭环向内陆平移 {t_strafe:.1f}s 绕过端头并直行 {t_fwd:.1f}s 通过。"
+        f"{prefix}识别到木栈桥/坡道，已闭环向内陆平移 {t_strafe:.1f}s 绕过端头并直行 {t_fwd:.1f}s 通过{re_note}。"
     )
     return (True, False)
 
@@ -899,6 +997,117 @@ def check_patrol_pass_done(
     return None
 
 
+def walk_off_pier_dock_to_beach(
+    runtime,
+    adapter,
+    *,
+    label: str,
+    pitch_down_fn,
+    scan_ocean_fn,
+    relative_camera_fn,
+    on_dock: bool = False,
+) -> str | None:
+    """站在「艾莎莎尼」木码头平台或被栈桥遮挡时，闭环背海寻坡走下木码头并东行进入开阔沙滩。"""
+    bindings = getattr(adapter, "bindings", {}) or {}
+    fwd_b = bindings.get("forward")
+    jump_b = bindings.get("jump")
+    if fwd_b is None or runtime.stopped:
+        return None
+
+    from coastal_vision import detect_pier_ramp_or_dock, segment_coastal_shore_water
+    from jump_vision import has_jump_prompt
+
+    scores: list[tuple[int, float]] = []
+    for idx in range(8):
+        if runtime.stopped:
+            return None
+        sf = runtime.capture()
+        if (
+            sf is not None
+            and getattr(sf, "ndim", 0) == 3
+            and sf.shape[0] >= 360
+            and sf.shape[1] >= 640
+        ):
+            sw = segment_coastal_shore_water(sf)
+            if sw is not None and getattr(sw, "size", 0) > 0:
+                fh_s, fw_s = sw.shape[:2]
+                ahead_w = int(
+                    np.count_nonzero(
+                        sw[int(0.08 * fh_s) : int(0.50 * fh_s), int(0.24 * fw_s) : int(0.76 * fw_s)]
+                    )
+                )
+                behind_w = int(np.count_nonzero(sw[int(0.58 * fh_s) :, :]))
+                scores.append((idx, float(behind_w) - 2.5 * float(ahead_w)))
+        if idx < 7 and not runtime.stopped:
+            relative_camera_fn(runtime.controller, 400, 0)
+            runtime.sleep(0.10)
+
+    if runtime.stopped:
+        return None
+
+    if scores and max(s for _, s in scores) > min(s for _, s in scores):
+        best_idx = max(scores, key=lambda item: item[1])[0]
+        rem = (best_idx - 7) * 400
+        while rem != 0 and not runtime.stopped:
+            step = max(-400, min(400, rem))
+            relative_camera_fn(runtime.controller, step, 0)
+            rem -= step
+            runtime.sleep(0.08)
+        runtime.log(
+            f"【{label}】抵达艾莎莎尼木码头（on_dock={on_dock}），已对准背海上岸斜坡（idx={best_idx}/7）开始下桥入滩。",
+            detail=True,
+        )
+    else:
+        relative_camera_fn(runtime.controller, 320, 0)
+        runtime.sleep(0.08)
+
+    def _walk_fwd_with_jump(total_s: float, *, stop_when_off_dock: bool = False) -> None:
+        last_jmp = -999.0
+        elapsed = 0.0
+        adapter._down(fwd_b)
+        try:
+            while elapsed + 1e-6 < total_s and not runtime.stopped:
+                seg = min(0.25, total_s - elapsed)
+                adapter.wait(seg, restore=False)
+                elapsed += seg
+                if runtime.stopped:
+                    break
+                now_j = task_time.monotonic()
+                need_jmp = jump_b is not None and (now_j - last_jmp) >= 0.6
+                need_off_dock = stop_when_off_dock and (elapsed + 1e-6) >= 1.5
+                if not (need_jmp or need_off_dock):
+                    continue
+                jf = runtime.capture()
+                if jf is None or getattr(jf, "ndim", 0) != 3:
+                    continue
+                if need_off_dock and jf.shape[0] >= 360 and jf.shape[1] >= 640 and int(jf.max()) > 0:
+                    if not detect_pier_ramp_or_dock(jf)[0]:
+                        runtime.log(
+                            f"【{label}】北向离桥直行 {elapsed:.2f}s 已踏上沙滩离开木栈桥，提前结束下桥直行防过冲。",
+                            detail=True,
+                        )
+                        break
+                if need_jmp and jf.shape[0] >= 120 and jf.shape[1] >= 160 and has_jump_prompt(jf):
+                    tap_jump_key(adapter, jump_b)
+                    last_jmp = now_j
+        finally:
+            adapter._up(fwd_b)
+
+    _walk_fwd_with_jump(3.8, stop_when_off_dock=on_dock)
+    if runtime.stopped:
+        return None
+    for _ in range(2):
+        if runtime.stopped:
+            return None
+        relative_camera_fn(runtime.controller, 340, 0)
+        runtime.sleep(0.08)
+    _walk_fwd_with_jump(2.2)
+    if not runtime.stopped:
+        pitch_down_fn()
+        return scan_ocean_fn()
+    return None
+
+
 def navigate_return_to_coast(
     runtime,
     adapter,
@@ -908,12 +1117,75 @@ def navigate_return_to_coast(
     scan_ocean_fn,
     relative_camera_fn,
     detector=None,
+    allow_shoreline_shortcut: bool = True,
 ) -> str | None:
     """内陆启动未见海面时，经地图追踪海边栈桥「艾莎莎尼」自动返回海边（绝不按 F 对话）。"""
     from navigation.beacon_nav import BeaconNavigator, start_map_tracking
     from navigation.models import GameWindowClosed, NavigationError
 
     adapter.release()
+    pre_f = runtime.capture()
+    pre_f_valid = (
+        pre_f is not None
+        and getattr(pre_f, "ndim", 0) == 3
+        and pre_f.shape[0] >= 360
+        and pre_f.shape[1] >= 640
+        and int(pre_f.max()) > 0
+    )
+    if pre_f_valid:
+        from coastal_vision import detect_pier_ramp_or_dock, segment_coastal_shore_water
+
+        pre_on_dock = bool(detect_pier_ramp_or_dock(pre_f)[0])
+        if pre_on_dock:
+            runtime.log(f"【{label}】当前已在木码头平台上，无需远距寻路，直接压低视角下桥入滩……")
+            pitch_down_fn()
+            if runtime.stopped:
+                return None
+            return walk_off_pier_dock_to_beach(
+                runtime,
+                adapter,
+                label=label,
+                pitch_down_fn=pitch_down_fn,
+                scan_ocean_fn=scan_ocean_fn,
+                relative_camera_fn=relative_camera_fn,
+                on_dock=True,
+            )
+        if allow_shoreline_shortcut:
+            pre_sw_mask = segment_coastal_shore_water(pre_f)
+            pre_sw = int(np.count_nonzero(pre_sw_mask))
+            if pre_sw >= 140_000:
+                from coastal_vision import segment_dry_sand_mask, segment_inland_edge_mask
+                from river_vision import is_coastal_beach_scene
+
+                is_beach_ctx = bool(is_coastal_beach_scene(pre_f))
+                if not is_beach_ctx:
+                    # 兼容未知新色调海面（opx=0）：仅干沙滩充足且非草坡/雪岸高地时放行水线直扫。
+                    pre_lm = segment_inland_edge_mask(pre_f)
+                    pre_sm = segment_dry_sand_mask(
+                        pre_f, ocean_mask=pre_sw_mask, land_mask=pre_lm
+                    )
+                    is_beach_ctx = (
+                        int(np.count_nonzero(pre_sm)) >= 140_000
+                        and int(np.count_nonzero(pre_lm)) < 180_000
+                    )
+                if is_beach_ctx:
+                    runtime.log(f"【{label}】当前已在海边水线附近，无需远距寻路，直接压低视角扫视海岸……")
+                    pitch_down_fn()
+                    if runtime.stopped:
+                        return None
+                    side = scan_ocean_fn()
+                    if side is not None or runtime.stopped:
+                        return side
+                    return walk_off_pier_dock_to_beach(
+                        runtime,
+                        adapter,
+                        label=label,
+                        pitch_down_fn=pitch_down_fn,
+                        scan_ocean_fn=scan_ocean_fn,
+                        relative_camera_fn=relative_camera_fn,
+                        on_dock=False,
+                    )
+
     runtime.log(f"【{label}】当前视野未见海面，自动通过地图追踪海边「艾莎莎尼」返回海岸……")
     # 先抬回常规平视导航俯角，避免最俯视看不到前方 3D 青色信标。
     for _ in range(3):
@@ -922,12 +1194,46 @@ def navigate_return_to_coast(
         relative_camera_fn(runtime.controller, 0, -240)
         runtime.sleep(0.05)
 
+    def _arrived_open_beach(frm: np.ndarray) -> bool:
+        if (
+            frm is None
+            or getattr(frm, "ndim", 0) != 3
+            or frm.shape[0] < 360
+            or frm.shape[1] < 640
+            or int(frm.max()) <= 0
+        ):
+            return False
+        from coastal_vision import (
+            coastal_scene_motion,
+            detect_pier_ramp_or_dock,
+            segment_open_ocean,
+        )
+        from river_vision import is_coastal_beach_scene
+
+        if (
+            not allow_shoreline_shortcut
+            and pre_f_valid
+            and pre_f.shape == frm.shape
+            and float(coastal_scene_motion(pre_f, frm)) < 28.0
+        ):
+            return False
+        if detect_pier_ramp_or_dock(frm)[0]:
+            return False
+        oc = segment_open_ocean(frm)
+        if int(np.count_nonzero(oc)) < 70_000:
+            return False
+        return bool(is_coastal_beach_scene(frm, ocean_mask=oc))
+
     try:
         tracked = bool(start_map_tracking(runtime, "艾莎莎尼", category="友邻"))
         if not tracked:
             runtime.log(f"【{label}】未能在地图「友邻」中追踪到「艾莎莎尼」，无法自动返回海边。")
             return None
-        ok = BeaconNavigator(runtime).navigate_to("艾莎莎尼", timeout_s=75.0)
+        ok = BeaconNavigator(runtime).navigate_to(
+            "艾莎莎尼",
+            timeout_s=45.0,
+            arrival_check_fn=_arrived_open_beach,
+        )
     except (TaskStopped, GameWindowClosed):
         raise
     except NavigationError as err:
@@ -949,24 +1255,37 @@ def navigate_return_to_coast(
         detail=True,
     )
     pitch_down_fn()
-    side = scan_ocean_fn()
-    if side is not None or runtime.stopped:
-        return side
+    if runtime.stopped:
+        return None
+    arr_f = runtime.capture()
+    on_dock = False
+    if (
+        arr_f is not None
+        and getattr(arr_f, "ndim", 0) == 3
+        and arr_f.shape[0] >= 360
+        and arr_f.shape[1] >= 640
+        and int(arr_f.max()) > 0
+    ):
+        from coastal_vision import detect_pier_ramp_or_dock
 
-    # 若被栈桥木板遮挡，向沙滩侧短走 1.5s 后再压俯角扫一次。
-    fwd_b = (getattr(adapter, "bindings", {}) or {}).get("forward")
-    if fwd_b is not None:
-        relative_camera_fn(runtime.controller, 320, 0)
-        runtime.sleep(0.08)
-        adapter._down(fwd_b)
-        try:
-            adapter.wait(1.5, restore=False)
-        finally:
-            adapter._up(fwd_b)
-        if not runtime.stopped:
-            pitch_down_fn()
-            return scan_ocean_fn()
-    return None
+        on_dock = bool(detect_pier_ramp_or_dock(arr_f)[0])
+
+    side: str | None = None
+    if not on_dock:
+        side = scan_ocean_fn()
+        if side is not None or runtime.stopped:
+            return side
+
+    # 站在「艾莎莎尼」木码头平台上或被栈桥遮挡未扫到深海：复用闭环背海下桥入滩辅助函数。
+    return walk_off_pier_dock_to_beach(
+        runtime,
+        adapter,
+        label=label,
+        pitch_down_fn=pitch_down_fn,
+        scan_ocean_fn=scan_ocean_fn,
+        relative_camera_fn=relative_camera_fn,
+        on_dock=on_dock,
+    )
 
 
 def track_first_house_slot(runtime) -> str | None:

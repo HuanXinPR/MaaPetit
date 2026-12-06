@@ -913,6 +913,66 @@ def _resolve_tool_ring_vk(runtime) -> int:
     return VK_TAB
 
 
+# 右上角「友邻来电」奶油白胶囊浮窗 ROI（1280×720 归一化，基于实拍 20261206_0604 测量）。
+INCOMING_CALL_CAPSULE_ROI: tuple[int, int, int, int] = (884, 120, 353, 82)
+REWARD_CONTINUE_KEYWORDS: tuple[str, ...] = (
+    "点击屏幕继续",
+    "点击空白处继续",
+    "点击任意位置继续",
+    "获得物品",
+)
+REWARD_CONTINUE_ROI: tuple[int, int, int, int] = (380, 60, 520, 625)
+
+
+def detect_incoming_call_popup(bgr: np.ndarray | None) -> tuple[int, int] | None:
+    """纯 OpenCV 零延迟检测右上角「友邻来电」浮窗，命中返回归一化 `1280×720` 红色挂断钮中心 `(hx, hy)`。"""
+    if bgr is None or getattr(bgr, "ndim", 0) != 3 or bgr.size == 0 or bgr.shape[2] < 3:
+        return None
+    fh, fw = bgr.shape[:2]
+    if fh < 120 or fw < 160:
+        return None
+    rx, ry, rw, rh = INCOMING_CALL_CAPSULE_ROI
+    if fh == 720 and fw == 1280:
+        cap_bgr = bgr[ry : ry + rh, rx : rx + rw]
+    else:
+        sx = fw / 1280.0
+        sy = fh / 720.0
+        x0 = max(0, min(fw - 1, int(round(rx * sx))))
+        y0 = max(0, min(fh - 1, int(round(ry * sy))))
+        x1 = max(x0 + 1, min(fw, int(round((rx + rw) * sx))))
+        y1 = max(y0 + 1, min(fh, int(round((ry + rh) * sy))))
+        cap_bgr = cv2.resize(bgr[y0:y1, x0:x1], (rw, rh), interpolation=cv2.INTER_AREA)
+
+    hsv = cv2.cvtColor(cap_bgr, cv2.COLOR_BGR2HSV)
+    cream_ratio = float(np.mean((hsv[:, :, 1] <= 48) & (hsv[:, :, 2] >= 205)))
+    if cream_ratio < 0.35:
+        return None
+
+    # 红钮搜索窗 (1120, 134, 52, 52) -> 相对胶囊 (236:288, 14:66)
+    rr = hsv[14:66, 236:288]
+    red_mask = ((rr[:, :, 0] <= 12) | (rr[:, :, 0] >= 172)) & (rr[:, :, 1] >= 115) & (rr[:, :, 2] >= 175)
+    red_px = int(np.count_nonzero(red_mask))
+    if not (400 <= red_px <= 1600):
+        return None
+
+    # 绿钮搜索窗 (1178, 134, 52, 52) -> 相对胶囊 (294:346, 14:66)
+    gg = hsv[14:66, 294:346]
+    green_mask = (gg[:, :, 0] >= 28) & (gg[:, :, 0] <= 58) & (gg[:, :, 1] >= 115) & (gg[:, :, 2] >= 130)
+    green_px = int(np.count_nonzero(green_mask))
+    if not (380 <= green_px <= 1600):
+        return None
+
+    rys, rxs = np.nonzero(red_mask)
+    gys, gxs = np.nonzero(green_mask)
+    rcx = 1120.0 + float(rxs.mean())
+    rcy = 134.0 + float(rys.mean())
+    gcx = 1178.0 + float(gxs.mean())
+    gcy = 134.0 + float(gys.mean())
+    if not (42.0 <= (gcx - rcx) <= 72.0 and abs(gcy - rcy) <= 10.0):
+        return None
+    return (int(round(rcx)), int(round(rcy)))
+
+
 def ensure_fishing_rod_equipped(
     runtime,
     adapter,
@@ -931,8 +991,38 @@ def ensure_fishing_rod_equipped(
         return True
 
     curr = runtime.capture() if frame is None else frame
-    if vision.is_fishing_rod_equipped(curr):
+    if curr is not None and vision.is_fishing_rod_equipped(curr):
         return True
+
+    # 启动前先清理右上角「友邻来电」与全屏「获得物品 / 点击屏幕继续」奖励结算遮罩，防止切竿失败。
+    click_fn = getattr(runtime, "click", None)
+    if callable(click_fn) and curr is not None and not getattr(runtime, "stopped", False):
+        call_xy = detect_incoming_call_popup(curr)
+        if call_xy is not None:
+            runtime.log("启动时检测到右上角「友邻来电」弹窗，自动按住 Alt 点击挂断。", detail=True)
+            click_fn(call_xy[0], call_xy[1], post_delay=0.45, hold_alt=True)
+            if getattr(runtime, "stopped", False):
+                return False
+            curr = runtime.capture()
+            if curr is not None and vision.is_fishing_rod_equipped(curr):
+                return True
+
+        find_fn = getattr(runtime, "find_text", None)
+        if callable(find_fn):
+            for _ in range(2):
+                if getattr(runtime, "stopped", False) or curr is None:
+                    break
+                if find_fn(REWARD_CONTINUE_KEYWORDS, roi=REWARD_CONTINUE_ROI, frame=curr) is None:
+                    break
+                runtime.log("启动时检测到全屏奖励结算遮罩，自动点击屏幕继续。", detail=True)
+                click_fn(640, 645, post_delay=0.55)
+                if getattr(runtime, "stopped", False):
+                    return False
+                curr = runtime.capture()
+                if curr is not None and vision.is_fishing_rod_equipped(curr):
+                    return True
+    if curr is None:
+        return False
 
     # 若上次任务异常中止或启动前已处于瞄准（按住左键）/抛线入水态（Tab 隐藏且钓竿轮廓右移）：
     # 先释放可能残留的左键（遵循 allow_background），仍未回到待机持竿再收竿等待，绝不在弹窗误点。
