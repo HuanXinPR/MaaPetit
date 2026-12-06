@@ -111,6 +111,7 @@
   ],
   "import": [
     "options/GameKeys.json",
+    "options/Input.json",
     "options/Runtime.json",
     "tasks/StartGame.json",
     "tasks/Routine.json",

@@ -496,7 +496,7 @@ class ClaimBazaarDailyAction(CustomAction):
                 # Not in 星空街市 yet: auto-navigate to 艾莎莎尼 and teleport to 星空街市.
                 from navigation.beacon_nav import travel_to_bazaar
 
-                nav_runtime = Runtime(context, allow_background=False)
+                nav_runtime = Runtime(context)
                 if travel_to_bazaar(nav_runtime):
                     frame = runtime.capture()
                     hud_hit = runtime.find_text("街市导览", roi=(1060, 0, 180, 100), frame=frame)
@@ -1454,7 +1454,7 @@ class AutoNavigateAction(CustomAction):
         from navigation.beacon_nav import BeaconNavigator, start_map_tracking, travel_to_bazaar
         from telemetry import emit_event, record_task_metrics
 
-        runtime = Runtime(context, allow_background=False)
+        runtime = Runtime(context)
         params = parse_custom_param(argv.custom_action_param)
         mode = str(params.get("mode") or "bazaar").strip().lower()
         custom_npc = str(params.get("npc_name") or "").strip()

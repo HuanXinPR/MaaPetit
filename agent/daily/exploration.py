@@ -817,6 +817,8 @@ class Exploration(Runtime):
                 return adapter.click_mouse(binding.code, seconds=0.04)
             if binding.code == 0:
                 return adapter.click_window_pos(640, 620, self._assist_pause, seconds=0.06)
+            if binding.code in (1, 2, 3, 4) and callable(getattr(adapter, "bg_click_mouse", None)):
+                return bool(adapter.bg_click_mouse(binding.code, seconds=0.04))
             return False
         # Foreground uses native Maa key input (zero cursor movement).
         if foreground:
@@ -881,10 +883,28 @@ class Exploration(Runtime):
         sq_score = 1.0 - float(cv2.matchTemplate(patch, tpl, cv2.TM_SQDIFF_NORMED)[0, 0])
         return sq_score >= 0.75
 
+    @staticmethod
+    def _use_bg_assist(adapter: ForegroundInput) -> bool:
+        """检查当前会话是否启用后台输入模式（兼容精简测试桩）。"""
+        fn = getattr(adapter, "allow_background_input", None)
+        return bool(fn()) if callable(fn) else False
+
+    def _input_ready(self, adapter: ForegroundInput) -> bool:
+        """前台模式下要求 `adapter.foreground()`；后台模式下仅要求窗口可采集且未最小化。"""
+        if self._use_bg_assist(adapter):
+            return bool(adapter.capturable())
+        return bool(adapter.foreground())
+
+    def _assist_press_vk(self, adapter: ForegroundInput, vk: int, *, seconds: float = 0.05) -> bool:
+        if self._use_bg_assist(adapter) or not adapter.foreground():
+            return bool(adapter.click_window_key(vk, self._assist_pause, seconds=seconds))
+        return bool(self.controller.post_click_key(vk).wait().succeeded)
+
     def _assist_click(self, adapter: ForegroundInput, x: int, y: int, post_delay: float = 0.65) -> bool:
-        if self.stopped or not adapter.foreground():
+        if self.stopped or not self._input_ready(adapter):
             return False
-        ok = self._click_point(adapter, (x, y), True)
+        use_fg = adapter.foreground() and not self._use_bg_assist(adapter)
+        ok = self._click_point(adapter, (x, y), use_fg)
         if ok and post_delay > 0:
             self._assist_pause(post_delay)
         return ok
@@ -901,19 +921,29 @@ class Exploration(Runtime):
         *,
         end_hold_ms: int = 300,
     ) -> bool:
-        if self.stopped or not adapter.foreground():
+        if self.stopped or not self._input_ready(adapter):
             return False
-        ok = swipe_controller(
-            self.controller,
-            (x1, y1),
-            (x2, y2),
-            duration_ms=max(80, int(duration_ms)),
-            end_hold_ms=max(0, int(end_hold_ms)),
-            stopped=lambda: self.stopped,
-            ready=adapter.foreground,
-            sleep_fn=self._assist_pause,
-            release_fallback=lambda: adapter.force_release_mouse(0),
-        )
+        if self._use_bg_assist(adapter):
+            ok = bool(
+                adapter.swipe_window_pos(
+                    (x1, y1),
+                    (x2, y2),
+                    duration_ms=max(80, int(duration_ms)),
+                    end_hold_ms=max(0, int(end_hold_ms)),
+                )
+            )
+        else:
+            ok = swipe_controller(
+                self.controller,
+                (x1, y1),
+                (x2, y2),
+                duration_ms=max(80, int(duration_ms)),
+                end_hold_ms=max(0, int(end_hold_ms)),
+                stopped=lambda: self.stopped,
+                ready=adapter.foreground,
+                sleep_fn=self._assist_pause,
+                release_fallback=lambda: adapter.force_release_mouse(0),
+            )
         if ok and post_delay > 0:
             self._assist_pause(post_delay)
         return ok
@@ -927,30 +957,37 @@ class Exploration(Runtime):
         steps: int = 4,
         post_delay: float = 0.25,
     ) -> bool:
-        if self.stopped or not adapter.foreground():
+        if self.stopped or not self._input_ready(adapter):
             return False
-        ok = scroll_controller(
-            self.controller,
-            x,
-            y,
-            0,
-            int(dy),
-            steps=max(1, int(steps)),
-            stopped=lambda: self.stopped,
-            ready=adapter.foreground,
-            sleep_fn=self._assist_pause,
-        )
+        if self._use_bg_assist(adapter):
+            ok = bool(adapter.scroll_window_pos(x, y, 0, int(dy), steps=max(1, int(steps))))
+        else:
+            ok = scroll_controller(
+                self.controller,
+                x,
+                y,
+                0,
+                int(dy),
+                steps=max(1, int(steps)),
+                stopped=lambda: self.stopped,
+                ready=adapter.foreground,
+                sleep_fn=self._assist_pause,
+            )
         if ok and post_delay > 0:
             self._assist_pause(post_delay)
         return ok
 
     def _trigger_pickup(self, adapter: ForegroundInput, foreground: bool) -> bool:
-        # 3D world interact (`F`) requires foreground focus in 《星布谷地》.
-        if not foreground:
+        use_bg = self._use_bg_assist(adapter)
+        if not foreground and not (use_bg and adapter.capturable()):
             return False
         binding = self.game_keys.get("interact")
         if binding.kind == "mouse":
+            if use_bg or not foreground:
+                return bool(adapter.bg_click_mouse(binding.code, seconds=0.04))
             return adapter.click_mouse(binding.code, seconds=0.04)
+        if use_bg or not foreground:
+            return bool(adapter.click_window_key(binding.code, self._assist_pause, seconds=0.05))
         return bool(self.controller.post_click_key(binding.code).wait().succeeded)
 
     def _run_auto_reel(self, adapter: ForegroundInput, vision):
@@ -1273,40 +1310,42 @@ class Exploration(Runtime):
 
                 foreground = adapter.foreground()
                 can_bg_capture = not adapter.capture_requires_foreground
+                bg_assist_active = self._use_bg_assist(adapter) and can_bg_capture
+                active_rate = foreground or bg_assist_active
                 now = wall_time.monotonic()
                 if dialogue_on:
                     schedule.intervals["dialogue"] = (
                         self.FOREGROUND_INTERVAL if foreground else self.BACKGROUND_INTERVAL
                     )
                 if pickup_on:
-                    schedule.intervals["pickup"] = self.PICKUP_INTERVAL if foreground else 1.00
+                    schedule.intervals["pickup"] = self.PICKUP_INTERVAL if active_rate else 1.00
                 if fishing_on:
                     schedule.intervals["fishing"] = (
-                        self.FISHING_INTERVAL if foreground else (0.40 if can_bg_capture else 1.00)
+                        self.FISHING_INTERVAL if active_rate else (0.40 if can_bg_capture else 1.00)
                     )
                 if auto_eat_on:
-                    schedule.intervals["auto_eat"] = self.AUTO_EAT_INTERVAL if foreground else 1.20
+                    schedule.intervals["auto_eat"] = self.AUTO_EAT_INTERVAL if active_rate else 1.20
                 if auto_jump_on:
-                    schedule.intervals["auto_jump"] = self.AUTO_JUMP_INTERVAL if foreground else 1.00
+                    schedule.intervals["auto_jump"] = self.AUTO_JUMP_INTERVAL if active_rate else 1.00
                 if auto_catch_on:
-                    schedule.intervals["auto_catch"] = self.AUTO_CATCH_INTERVAL if foreground else 1.00
+                    schedule.intervals["auto_catch"] = self.AUTO_CATCH_INTERVAL if active_rate else 1.00
                 if auto_bug_on:
-                    schedule.intervals["auto_bug"] = self.AUTO_BUG_INTERVAL if foreground else 1.00
+                    schedule.intervals["auto_bug"] = self.AUTO_BUG_INTERVAL if active_rate else 1.00
                 if rhythm_on:
                     schedule.intervals["rhythm"] = (
-                        self.RHYTHM_INTERVAL if foreground else (0.40 if can_bg_capture else 1.00)
+                        self.RHYTHM_INTERVAL if active_rate else (0.40 if can_bg_capture else 1.00)
                     )
                 if cooking_on:
                     cook_fg_interval = (
                         self.COOKING_ARMED_INTERVAL if now <= cook_armed_until else self.COOKING_INTERVAL
                     )
                     schedule.intervals["cooking"] = (
-                        cook_fg_interval if foreground else (0.50 if can_bg_capture else 1.00)
+                        cook_fg_interval if active_rate else (0.50 if can_bg_capture else 1.00)
                     )
                 if footprints_on:
-                    schedule.intervals["footprints"] = self.FOOTPRINTS_INTERVAL if foreground else 1.00
+                    schedule.intervals["footprints"] = self.FOOTPRINTS_INTERVAL if active_rate else 1.00
                 if encyclopedia_on:
-                    schedule.intervals["encyclopedia"] = self.ENCYCLOPEDIA_INTERVAL if foreground else 1.00
+                    schedule.intervals["encyclopedia"] = self.ENCYCLOPEDIA_INTERVAL if active_rate else 1.00
 
                 due = schedule.due(now, coalesce_window=self.COALESCE_WINDOW)
                 if not due:
@@ -1315,10 +1354,10 @@ class Exploration(Runtime):
                         break
                     continue
 
-                # Skip screencap completely when unfocused if no due feature can act in background.
+                # 前台模式失焦时仅允许 bg_capable_names 触发只读后台截图；后台输入模式下放行全部子功能。
                 if not foreground and (
                     adapter.capture_requires_foreground
-                    or not any(name in bg_capable_names for name in due)
+                    or (not bg_assist_active and not any(name in bg_capable_names for name in due))
                 ):
                     now_skip = wall_time.monotonic()
                     for name in due:
@@ -1519,7 +1558,7 @@ class Exploration(Runtime):
                     in_eat_anim = last_eat_at > 0.0 and (now_e - last_eat_at) < self.AUTO_EAT_GUARD
                     if in_eat_anim:
                         eat_blocks_stamina_tools = True
-                    if frame is not None and adapter.foreground() and not self.stopped:
+                    if frame is not None and self._input_ready(adapter) and not self.stopped:
                         # The overeat prompt ("现在似乎还不是很饿，需要吃饭吗？" + 继续食用/取消)
                         # renders as a dialogue choice bubble, so `dialogue_active_now` is True
                         # while it is open. Check and cancel it BEFORE the `in_dialogue_guard`
@@ -1540,7 +1579,7 @@ class Exploration(Runtime):
                             food_st = self._food_vision.inspect(frame)
                             if food_st.should_eat:
                                 if now_e >= eat_cooldown_until:
-                                    eat_acted = bool(self.controller.post_click_key(VK_Z).wait().succeeded)
+                                    eat_acted = self._assist_press_vk(adapter, VK_Z)
                                     if eat_acted:
                                         eats += 1
                                         eat_stall_streak += 1
@@ -1649,14 +1688,14 @@ class Exploration(Runtime):
                     # Guard: 3D interact (`F`) requires foreground, never during or right after a dialogue bubble.
                     now_p = wall_time.monotonic()
                     in_dialogue_guard = dialogue_active_now or (now_p - last_dialogue_seen_at) < 0.55
-                    if not in_dialogue_guard and frame is not None and adapter.foreground() and not self.stopped:
+                    if not in_dialogue_guard and frame is not None and self._input_ready(adapter) and not self.stopped:
                         # If dialogue_on is disabled, still double-check no dialogue bubble is open.
                         if not dialogue_on and self._detector.ready and self._detector.detect(frame) is not None:
                             last_dialogue_seen_at = now_p
                         else:
                             p_hit = self._pickup.detect(frame, runtime=self)
-                            if p_hit is not None and adapter.foreground() and not self.stopped:
-                                pickup_acted = self._trigger_pickup(adapter, True)
+                            if p_hit is not None and self._input_ready(adapter) and not self.stopped:
+                                pickup_acted = self._trigger_pickup(adapter, adapter.foreground())
                                 if pickup_acted:
                                     pickups += 1
                                     if pickups == 1 or pickups % 20 == 0:
@@ -1670,12 +1709,12 @@ class Exploration(Runtime):
                     jump_acted = False
                     now_j = wall_time.monotonic()
                     in_dialogue_guard = dialogue_active_now or (now_j - last_dialogue_seen_at) < 0.55
-                    if not in_dialogue_guard and frame is not None and adapter.foreground() and not self.stopped:
+                    if not in_dialogue_guard and frame is not None and self._input_ready(adapter) and not self.stopped:
                         if has_jump_prompt(frame):
                             if jump_binding.kind == "mouse":
                                 jump_acted = adapter.click_mouse(jump_binding.code, seconds=0.04)
                             else:
-                                jump_acted = bool(self.controller.post_click_key(jump_binding.code).wait().succeeded)
+                                jump_acted = self._assist_press_vk(adapter, jump_binding.code)
                             if jump_acted:
                                 jumps += 1
                                 if jumps == 1 or jumps % 20 == 0:
@@ -1708,12 +1747,12 @@ class Exploration(Runtime):
                         not in_dialogue_guard
                         and not eat_blocks_stamina_tools
                         and frame is not None
-                        and adapter.foreground()
+                        and self._input_ready(adapter)
                         and not self.stopped
                     ):
                         cands = _get_yellow_candidates()
                         c_hit = self._tongs_vision.detect(frame, candidates=cands) if cands else None
-                        if c_hit is not None and not _check_auto_eat() and adapter.foreground() and not self.stopped:
+                        if c_hit is not None and not _check_auto_eat() and self._input_ready(adapter) and not self.stopped:
                             catch_acted = adapter.click_mouse(0, seconds=0.05)
                             if catch_acted:
                                 catches += 1
@@ -1733,12 +1772,12 @@ class Exploration(Runtime):
                         and not in_dialogue_guard
                         and not eat_blocks_stamina_tools
                         and frame is not None
-                        and adapter.foreground()
+                        and self._input_ready(adapter)
                         and not self.stopped
                     ):
                         cands = _get_yellow_candidates()
                         b_hit = self._bug_vision.detect(frame, candidates=cands) if cands else None
-                        if b_hit is not None and not _check_auto_eat() and adapter.foreground() and not self.stopped:
+                        if b_hit is not None and not _check_auto_eat() and self._input_ready(adapter) and not self.stopped:
                             bug_acted = adapter.click_mouse(0, seconds=0.05)
                             if bug_acted:
                                 bugs += 1
@@ -1835,7 +1874,7 @@ class Exploration(Runtime):
                     ui_claim_due
                     and not dialogue_active_now
                     and frame is not None
-                    and adapter.foreground()
+                    and self._input_ready(adapter)
                     and not self.stopped
                     and _get_tab_visible() is not True
                 ):
@@ -1852,7 +1891,7 @@ class Exploration(Runtime):
                     if (
                         shared_badges is not None
                         and frame is not None
-                        and adapter.foreground()
+                        and self._input_ready(adapter)
                         and not self.stopped
                         and self._collection_vision.has_footprints_cue(frame, badges=shared_badges)
                     ):
@@ -1897,7 +1936,7 @@ class Exploration(Runtime):
                                     ),
                                     sleep_fn=self._assist_pause,
                                     now_fn=wall_time.monotonic,
-                                    is_stopped=lambda: self.stopped or not adapter.foreground(),
+                                    is_stopped=lambda: self.stopped or not self._input_ready(adapter),
                                 )
                                 total_fp = perm_got + daily_got
                                 if total_fp > 0:
@@ -1928,7 +1967,7 @@ class Exploration(Runtime):
                     if (
                         shared_badges is not None
                         and frame is not None
-                        and adapter.foreground()
+                        and self._input_ready(adapter)
                         and not self.stopped
                         and self._collection_vision.has_encyclopedia_cue(frame, badges=shared_badges)
                     ):
@@ -1988,7 +2027,7 @@ class Exploration(Runtime):
                                         swipe_fn=lambda x1, y1, x2, y2, dur, d: self._assist_swipe(
                                             adapter, x1, y1, x2, y2, dur, d
                                         ),
-                                        is_stopped=lambda: self.stopped or not adapter.foreground(),
+                                        is_stopped=lambda: self.stopped or not self._input_ready(adapter),
                                     )
                                 elif in_value_page:
                                     got = claim_helpers.claim_encyclopedia_collection_value_page(
@@ -1997,7 +2036,7 @@ class Exploration(Runtime):
                                         return_to_main=False,
                                         capture_fn=self._capture_assist,
                                         click_fn=lambda x, y, d: self._assist_click(adapter, x, y, d),
-                                        is_stopped=lambda: self.stopped or not adapter.foreground(),
+                                        is_stopped=lambda: self.stopped or not self._input_ready(adapter),
                                     )
                                 else:
                                     got = claim_helpers.claim_encyclopedia_category_page(
@@ -2012,7 +2051,7 @@ class Exploration(Runtime):
                                         swipe_fn=lambda x1, y1, x2, y2, dur, d: self._assist_swipe(
                                             adapter, x1, y1, x2, y2, dur, d
                                         ),
-                                        is_stopped=lambda: self.stopped or not adapter.foreground(),
+                                        is_stopped=lambda: self.stopped or not self._input_ready(adapter),
                                     )
                                 if got > 0:
                                     enc_acted = True

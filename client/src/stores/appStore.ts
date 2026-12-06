@@ -926,6 +926,17 @@ export const useAppStore = create<AppState>()(
 
       set((state) => {
         const newValues = { ...state.globalOptionValues, [optionKey]: value };
+        // 旧版兼容：用户手动将 InputMode 切回 Foreground 时，同步把残留的 FocusLostBehavior=Background 复位为 Pause，
+        // 避免兼容逻辑继续判定为后台模式而让用户误以为切回前台未生效。
+        if (
+          optionKey === 'InputMode' &&
+          value.type === 'select' &&
+          value.caseName === 'Foreground' &&
+          newValues.FocusLostBehavior?.type === 'select' &&
+          newValues.FocusLostBehavior.caseName === 'Background'
+        ) {
+          newValues.FocusLostBehavior = { type: 'select', caseName: 'Pause' };
+        }
         initializeNestedOptionsForChange(optionKey, value, pi?.option, newValues);
 
         return { globalOptionValues: newValues };

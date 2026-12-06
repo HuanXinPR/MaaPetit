@@ -397,7 +397,14 @@ class BeaconNavigator:
         return self.runtime.find_text(tuple(keywords), roi=pill_roi, frame=frame) is not None
 
     def _tap_key(self, adapter: ForegroundInput, vk: int, hold_s: float = 0.05) -> None:
-        if self.runtime.stopped or not adapter.foreground():
+        if self.runtime.stopped:
+            return
+        bg_fn = getattr(adapter, "allow_background_input", None)
+        if callable(bg_fn) and bg_fn():
+            if adapter.capturable():
+                adapter.click_window_key(vk, seconds=max(0.01, min(1.0, float(hold_s))))
+            return
+        if not adapter.foreground():
             return
         self.runtime.controller.post_key_down(vk).wait()
         wall_time.sleep(hold_s)
@@ -510,7 +517,7 @@ class BeaconNavigator:
             self.runtime.log("缺少寻路信标模板（nav/beacon_bullseye.png），无法执行自动寻路。")
             return False
 
-        self.runtime._foreground_guard(require_foreground=True)
+        self.runtime._foreground_guard()
         adapter = self.runtime._foreground_input()
         fwd_b = Binding("key", VK_W)
 
@@ -535,7 +542,7 @@ class BeaconNavigator:
 
         try:
             while not self.runtime.stopped and task_time.monotonic() < deadline:
-                self.runtime._foreground_guard(require_foreground=True)
+                self.runtime._foreground_guard()
                 frame = self.runtime.capture()
 
                 # 1. Arrival check: `[F] <target_name>` visible!

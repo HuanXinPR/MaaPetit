@@ -9,24 +9,37 @@ import re
 import time as wall_time
 from task_control import task_time as time
 
+from .bg_input import (
+    BACKGROUND_INPUT_MODES,
+    CAMERA_STEP_INTERVAL_S,
+    DEFAULT_SEND_TIMEOUT_MS,
+    MOUSE_BUTTON_MESSAGES,
+    MOUSE_XBUTTON_IDS,
+    SMTO_SAFE_FLAGS,
+    activate_window_no_zorder,
+    bind_bg_user32,
+    dispatch_window_message,
+    input_window_text as _bg_input_window_text,
+    key_message_pair,
+    make_key_lparam,
+    make_key_wparam,
+    mouse_buttons_wparam,
+    pack_lparam_point,
+    plan_camera_steps,
+    resolve_channel_api,
+    window_under_cursor,
+)
 from .models import GameWindowClosed, NavigationError
 from game_keys import Binding, GameKeys, MACRO_KEYS
 
 
 MAX_CAMERA_PIXELS = 8192
-_WM_ACTIVATE = 0x0006
-_WM_SETFOCUS = 0x0007
-_WA_ACTIVE = 1
-_WM_CHAR = 0x0102
 _WM_MOUSEMOVE = 0x0200
 _WM_LBUTTONDOWN = 0x0201
 _WM_LBUTTONUP = 0x0202
 _WM_MOUSEWHEEL = 0x020A
 _WM_MOUSEHWHEEL = 0x020E
 _MK_LBUTTON = 0x0001
-_SMTO_NORMAL = 0x0000
-_ERROR_TIMEOUT = 1460
-_WINDOW_SEND_TIMEOUT_MS = 2000
 _MONITOR_DEFAULTTONEAREST = 2
 _LOGGER = logging.getLogger(__name__)
 
@@ -72,6 +85,9 @@ class ForegroundInput:
         self.buttons = set()
         self._bg_left_held = False
         self._bg_left_lparam = 0
+        self._bg_keys_held: set[int] = set()
+        self._bg_buttons_held: dict[int, int] = {}
+        self._bg_cursor_xy: tuple[int, int] | None = None
         self.bindings = bindings or GameKeys()
         if os.name != "nt":
             raise NavigationError("前台导航仅支持 Windows 游戏窗口。")
@@ -139,6 +155,7 @@ class ForegroundInput:
         self.user32.MonitorFromWindow.restype = wintypes.HMONITOR
         self.user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(_MONITORINFO)]
         self.user32.GetMonitorInfoW.restype = wintypes.BOOL
+        bind_bg_user32(self.user32)
         try:
             self.user32.SetThreadDpiAwarenessContext.argtypes = [wintypes.HANDLE]
             self.user32.SetThreadDpiAwarenessContext.restype = wintypes.HANDLE
@@ -177,13 +194,28 @@ class ForegroundInput:
     def foreground(self):
         return bool(self.user32.IsWindow(self.hwnd) and self.user32.GetForegroundWindow() == self.hwnd)
 
+    def allow_background_input(self) -> bool:
+        """当前会话已启用后台模式且截图方式支持后台采集时返回 True。"""
+        if self.capture_requires_foreground:
+            return False
+        from task_control import active_session
+        session = active_session()
+        if session is None:
+            return False
+        fn = getattr(session, "background_allowed", None)
+        return bool(fn()) if callable(fn) else bool(getattr(session, "background_mode", lambda: False)())
+
     def check(self):
         if self.stopped():
             raise NavigationError("已停止导航。")
         from task_control import active_session
         session = active_session()
         if session is not None:
-            session.wait(self, require_foreground=True)
+            if self.allow_background_input():
+                # 后台模式下仅在窗口最小化时暂停等待，绝不切前台或因失焦暂停。
+                session.wait(self, require_foreground=False, allow_background=True)
+            else:
+                session.wait(self, require_foreground=True)
         elif not self.foreground():
             self.release()
             while not self.foreground():
@@ -320,6 +352,62 @@ class ForegroundInput:
         ) as lease:
             yield lease
 
+    def _active_input_settings(self) -> tuple[str, str]:
+        """读取当前会话的 `(input_mode, message_api)`；无会话或前台模式下回退 `('bg_cursor', api)` 保单测兼容。"""
+        from task_control import active_session
+
+        session = active_session()
+        if session is None:
+            return ("bg_cursor", "auto")
+        mode = session.input_mode() if callable(getattr(session, "input_mode", None)) else "bg_cursor"
+        api = session.message_api() if callable(getattr(session, "message_api", None)) else "auto"
+        return (mode if mode in BACKGROUND_INPUT_MODES else "bg_cursor", api)
+
+    def _resolve_bg_mode_api(
+        self,
+        mode: str | None,
+        message_api: str | None,
+        *,
+        with_cursor_pos: bool | None = None,
+    ) -> tuple[str, str]:
+        """解析本次后台操作使用的输入模式与消息 API（显式 `with_cursor_pos=False` 强制纯消息模式）。"""
+        default_mode, default_api = self._active_input_settings()
+        eff_api = default_api if message_api is None else str(message_api).strip().lower()
+        if mode is not None:
+            eff_mode = str(mode).strip().lower()
+            if eff_mode not in BACKGROUND_INPUT_MODES:
+                raise ValueError(f"不支持的后台输入模式：{mode!r}（可选：{', '.join(BACKGROUND_INPUT_MODES)}）。")
+            return (eff_mode, eff_api)
+        if with_cursor_pos is False:
+            # 仅作内部纯消息签名兼容保留，不再作为对外 InputMode 配置值暴露。
+            return ("_pure_msg", eff_api)
+        if with_cursor_pos is True:
+            return ("bg_cursor", eff_api)
+        return (default_mode, eff_api)
+
+    def _client_point_coords(
+        self,
+        x,
+        y,
+        *,
+        ref_size: tuple[int, int] = (1280, 720),
+    ) -> tuple[int, int, int] | None:
+        """仅按 `GetClientRect` 缩放客户区坐标，跳过工作区裁剪（供移窗与纯消息模式使用）。"""
+        if (type(x) not in (int, float) or type(y) not in (int, float)
+                or not (x == x and y == y) or not self.user32.IsWindow(self.hwnd)):
+            return None
+        with self._per_monitor_dpi():
+            rc = wintypes.RECT()
+            if not self.user32.GetClientRect(self.hwnd, ctypes.byref(rc)):
+                return None
+            width, height = int(rc.right - rc.left), int(rc.bottom - rc.top)
+            if width <= 0 or height <= 0:
+                return None
+            ref_w, ref_h = ref_size
+            cx = max(0, min(width - 1, int(round(float(x) * width / ref_w))))
+            cy = max(0, min(height - 1, int(round(float(y) * height / ref_h))))
+            return (pack_lparam_point(cx, cy), cx, cy)
+
     def _send_window_message(
         self,
         msg: int,
@@ -327,46 +415,42 @@ class ForegroundInput:
         lparam: int,
         error_label: str,
         *,
+        api: str = "send",
         allow_post_fallback: bool = False,
         ignore_stop: bool = False,
     ) -> bool:
-        if not self.hwnd or not self.user32.IsWindow(self.hwnd):
-            return False
-        if not ignore_stop and self.stopped():
-            return False
-        result = ctypes.c_size_t(0)
-        ctypes.set_last_error(0)
-        ok = self.user32.SendMessageTimeoutW(
+        return dispatch_window_message(
+            self.user32,
             self.hwnd,
             msg,
             wparam,
             lparam,
-            _SMTO_NORMAL,
-            _WINDOW_SEND_TIMEOUT_MS,
-            ctypes.byref(result),
+            error_label,
+            api=api,
+            timeout_ms=DEFAULT_SEND_TIMEOUT_MS,
+            flags=SMTO_SAFE_FLAGS,
+            allow_post_fallback=allow_post_fallback,
+            ignore_stop=ignore_stop,
+            stopped=self.stopped,
         )
-        if ok:
-            return True
-        err = ctypes.get_last_error()
-        if allow_post_fallback and err in (0, _ERROR_TIMEOUT) and self.user32.IsWindow(self.hwnd):
-            ctypes.set_last_error(0)
-            if self.user32.PostMessageW(self.hwnd, msg, wparam, lparam):
-                return True
-            err = ctypes.get_last_error() or err
-        if self.stopped() or not self.user32.IsWindow(self.hwnd):
-            return False
-        if err in (0, _ERROR_TIMEOUT):
-            return False
-        raise NavigationError(f"无法向游戏窗口发送{error_label}（错误 {err}）。")
 
-    def _wake_background_window(self, pause=None) -> bool:
+    def _wake_background_window(self, pause=None, *, message_api: str | None = None) -> bool:
         """Notify an unfocused Unity window via WM_ACTIVATE + WM_SETFOCUS without stealing OS focus."""
         if not self.user32.IsWindow(self.hwnd) or self.user32.IsIconic(self.hwnd):
             return False
         if not self.foreground():
-            if not self._send_window_message(_WM_ACTIVATE, _WA_ACTIVE, 0, "后台激活通知", allow_post_fallback=True):
+            _, eff_api = self._active_input_settings()
+            act_api = resolve_channel_api(eff_api if message_api is None else message_api, "activate")
+            if not activate_window_no_zorder(
+                self.user32,
+                self.hwnd,
+                api=act_api,
+                with_setfocus=True,
+                timeout_ms=DEFAULT_SEND_TIMEOUT_MS,
+                allow_post_fallback=True,
+                stopped=self.stopped,
+            ):
                 return False
-            self._send_window_message(_WM_SETFOCUS, 0, 0, "后台焦点通知", allow_post_fallback=True)
             if pause is not None:
                 pause(0.015)
             else:
@@ -483,24 +567,35 @@ class ForegroundInput:
                     wall_time.sleep(0.03)
         return succeeded
 
-    def click_window_key(self, key, pause=None, seconds=.05):
-        """Post an atomic window-scoped key pulse (back-to-back PostMessageW, zero gap)."""
+    def click_window_key(self, key, pause=None, seconds=.05, *, message_api: str | None = None):
+        """Post/send an atomic window-scoped key pulse normalized for Unity 6+."""
         if type(key) is not int or not 0 < key < 256 or not .01 <= seconds <= 1:
             raise NavigationError("后台按键参数无效。")
         if self.stopped() or not self.user32.IsWindow(self.hwnd) or self.user32.IsIconic(self.hwnd):
             return False
-        # Queue WM_ACTIVATE + WM_SETFOCUS + WM_KEYDOWN back-to-back in the same Win32
-        # message-pump burst (matching verified commit 88c7537) so Unity consumes focus
-        # and keydown before the next frame boundary can clear focus.
+        _, default_api = self._active_input_settings()
+        key_api = resolve_channel_api(default_api if message_api is None else message_api, "key")
+        # 在同一消息突发内连续投递 WM_ACTIVATE + WM_SETFOCUS + WM_KEYDOWN，防 Unity 帧边界清除焦点。
         if not self.foreground():
-            self.user32.PostMessageW(self.hwnd, _WM_ACTIVATE, _WA_ACTIVE, 0)
-            self.user32.PostMessageW(self.hwnd, _WM_SETFOCUS, 0, 0)
-        scan = self.user32.MapVirtualKeyW(key, 4)  # MAPVK_VK_TO_VSC_EX
-        extended = (scan >> 8) in (0xE0, 0xE1)
-        flags = 1 | ((scan & 0xFF) << 16) | (int(extended) << 24)
-        down, up = (0x0104, 0x0105) if key in (18, 164, 165) else (0x0100, 0x0101)
-        if not self.user32.PostMessageW(self.hwnd, down, key, flags):
-            raise NavigationError(f"无法向游戏窗口发送后台按键（错误 {ctypes.get_last_error()}）。")
+            activate_window_no_zorder(
+                self.user32,
+                self.hwnd,
+                api=key_api,
+                with_setfocus=True,
+                allow_post_fallback=True,
+                stopped=self.stopped,
+            )
+        wparam = make_key_wparam(key)
+        is_alt = key in (0x12, 0xA4, 0xA5)
+        down_lp = make_key_lparam(self.user32, key, key_up=False, alt_down=is_alt)
+        # 原生 WM_SYSKEYUP 仅在仍有其他 Alt 键处于按下态时置位 bit 29。
+        other_alt_held = bool((set(getattr(self, "_bg_keys_held", ())) - {key}) & {0x12, 0xA4, 0xA5})
+        up_lp = make_key_lparam(self.user32, key, key_up=True, alt_down=other_alt_held)
+        down_msg, up_msg = key_message_pair(key)
+        if not self._send_window_message(
+            down_msg, wparam, down_lp, "后台按键", api=key_api, allow_post_fallback=(key_api == "send")
+        ):
+            return False
         try:
             if pause is not None:
                 return bool(pause(seconds))
@@ -508,7 +603,15 @@ class ForegroundInput:
             return not self.stopped()
         finally:
             if self.user32.IsWindow(self.hwnd):
-                self.user32.PostMessageW(self.hwnd, up, key, flags | 0xC0000000)
+                self._send_window_message(
+                    up_msg,
+                    wparam,
+                    up_lp,
+                    "后台按键释放",
+                    api=key_api,
+                    allow_post_fallback=True,
+                    ignore_stop=True,
+                )
 
     def click_window_pos(
         self,
@@ -517,60 +620,97 @@ class ForegroundInput:
         pause=None,
         seconds=.06,
         *,
-        with_cursor_pos: bool = True,
+        with_cursor_pos: bool | None = None,
         hold_alt: bool = False,
         ref_size: tuple[int, int] = (1280, 720),
+        mode: str | None = None,
+        message_api: str | None = None,
     ):
-        """Send a synchronous background left click without stealing focus; briefly borrows OS cursor."""
+        """按当前后台输入模式（`bg_cursor` / `bg_window_move`）投递左键点击。"""
         if not .01 <= seconds <= 1:
             raise NavigationError("后台点击时长参数无效。")
         if self.stopped() or not self.capturable():
             return False
-        coords = self._window_point_coords(x, y, ref_size=ref_size, check_work_area=bool(with_cursor_pos))
-        if coords is None:
-            return False
-        lparam, screen_x, screen_y, _, _ = coords
-        if not self._wake_background_window(pause):
-            return False
-        alt_scan = self.user32.MapVirtualKeyW(18, 4) if hold_alt else 0
-        alt_down_lp = (1 | ((alt_scan & 0xFF) << 16) | (1 << 29)) if hold_alt else 0
-        alt_up_lp = (alt_down_lp | 0xC0000000) if hold_alt else 0
-        alt_sent = False
-        with self._borrowed_cursor(screen_x, screen_y, enabled=with_cursor_pos, lease_ms=450) as cursor_ok:
-            if not cursor_ok:
+        eff_mode, eff_api = self._resolve_bg_mode_api(mode, message_api, with_cursor_pos=with_cursor_pos)
+        mouse_api = resolve_channel_api(eff_api, "mouse")
+        key_api = resolve_channel_api(eff_api, "key")
+        use_cursor = eff_mode == "bg_cursor"
+        use_win_move = eff_mode == "bg_window_move"
+
+        if use_cursor:
+            coords = self._window_point_coords(x, y, ref_size=ref_size, check_work_area=True)
+            if coords is None:
                 return False
+            lparam, screen_x, screen_y, cx, cy = coords
+        else:
+            # 移窗与纯消息模式不移动 OS 光标，跳过原屏幕位置的工作区裁剪限制。
+            ccoords = self._client_point_coords(x, y, ref_size=ref_size)
+            if ccoords is None:
+                return False
+            lparam, cx, cy = ccoords
+            screen_x = screen_y = 0
+
+        if not self._wake_background_window(pause, message_api=eff_api):
+            return False
+        alt_down_lp = make_key_lparam(self.user32, 18, key_up=False, alt_down=True) if hold_alt else 0
+        alt_up_lp = make_key_lparam(self.user32, 18, key_up=True, alt_down=True) if hold_alt else 0
+        alt_sent = False
+
+        def _dispatch_click(cursor_lease=None) -> bool:
+            nonlocal alt_sent
             try:
                 if hold_alt:
-                    self.user32.PostMessageW(self.hwnd, 0x0104, 18, alt_down_lp)
+                    self._send_window_message(
+                        0x0104, 18, alt_down_lp, "后台 Alt 按下", api=key_api, allow_post_fallback=True
+                    )
                     alt_sent = True
                     wall_time.sleep(0.045)
-                if with_cursor_pos:
+                if use_cursor or use_win_move:
                     wall_time.sleep(0.002)
-                if not self._send_window_message(_WM_MOUSEMOVE, 0, lparam, "后台鼠标移动", allow_post_fallback=True):
+                if not self._send_window_message(
+                    _WM_MOUSEMOVE, 0, lparam, "后台鼠标移动", api=mouse_api, allow_post_fallback=True
+                ):
                     return False
-                # Let unfocused Unity EventSystem / InputSystem update hover coordinates before DOWN.
-                wall_time.sleep(0.06 if with_cursor_pos else 0.01)
-                if with_cursor_pos and hasattr(cursor_ok, "renew"):
-                    cursor_ok.renew(350)
-                if not self._send_window_message(_WM_LBUTTONDOWN, _MK_LBUTTON, lparam, "后台鼠标点击"):
+                # 给未聚焦 Unity EventSystem / InputSystem 留出刷新悬停坐标的窗口期。
+                wall_time.sleep(0.06 if (use_cursor or use_win_move) else 0.01)
+                if cursor_lease is not None and hasattr(cursor_lease, "renew"):
+                    cursor_lease.renew(350)
+                if not self._send_window_message(_WM_LBUTTONDOWN, _MK_LBUTTON, lparam, "后台鼠标点击", api=mouse_api):
                     return False
                 try:
-                    if with_cursor_pos:
+                    if use_cursor or use_win_move:
                         wall_time.sleep(seconds)
                         pressed = not self.stopped()
                     else:
                         pressed = bool(pause(seconds)) if pause is not None else (wall_time.sleep(seconds), not self.stopped())[1]
                 finally:
+                    # 必须在 window_under_cursor 复位窗口之前发出 WM_LBUTTONUP。
                     self._send_window_message(
-                        _WM_LBUTTONUP, 0, lparam, "后台鼠标点击释放", allow_post_fallback=True, ignore_stop=True
+                        _WM_LBUTTONUP, 0, lparam, "后台鼠标点击释放", api=mouse_api, allow_post_fallback=True, ignore_stop=True
                     )
-                if with_cursor_pos:
+                if use_cursor or use_win_move:
                     wall_time.sleep(0.025)
                     return pressed and not self.stopped()
                 return pressed
             finally:
                 if alt_sent and self.user32.IsWindow(self.hwnd):
-                    self.user32.PostMessageW(self.hwnd, 0x0105, 18, alt_up_lp)
+                    self._send_window_message(
+                        0x0105, 18, alt_up_lp, "后台 Alt 释放", api=key_api, allow_post_fallback=True, ignore_stop=True
+                    )
+
+        if use_cursor:
+            with self._borrowed_cursor(screen_x, screen_y, enabled=True, lease_ms=450) as cursor_ok:
+                if not cursor_ok:
+                    return False
+                return _dispatch_click(cursor_ok)
+        if use_win_move:
+            with window_under_cursor(
+                self.user32, self.hwnd, cx, cy, per_monitor_dpi=self._per_monitor_dpi
+            ) as wm_handle:
+                if wm_handle is None:
+                    return False
+                return _dispatch_click(None)
+        return _dispatch_click(None)
 
     def swipe_window_pos(
         self,
@@ -580,31 +720,49 @@ class ForegroundInput:
         *,
         end_hold_ms: int = 0,
         ref_size: tuple[int, int] = (1280, 720),
+        mode: str | None = None,
+        message_api: str | None = None,
     ) -> bool:
-        """Send a synchronous bounded drag between two points in background by briefly borrowing the cursor."""
+        """按当前后台输入模式（`bg_cursor` / `bg_window_move`）投递平滑拖拽。"""
         if self.stopped() or not self.capturable():
             return False
-        c0 = self._window_point_coords(begin[0], begin[1], ref_size=ref_size, check_work_area=True)
-        c1 = self._window_point_coords(end[0], end[1], ref_size=ref_size, check_work_area=True)
-        if c0 is None or c1 is None:
-            return False
-        lp0, sx0, sy0, cx0, cy0 = c0
-        lp1, sx1, sy1, cx1, cy1 = c1
-        if not self._wake_background_window():
+        eff_mode, eff_api = self._resolve_bg_mode_api(mode, message_api)
+        mouse_api = resolve_channel_api(eff_api, "mouse")
+        use_cursor = eff_mode == "bg_cursor"
+        use_win_move = eff_mode == "bg_window_move"
+
+        if use_cursor:
+            c0 = self._window_point_coords(begin[0], begin[1], ref_size=ref_size, check_work_area=True)
+            c1 = self._window_point_coords(end[0], end[1], ref_size=ref_size, check_work_area=True)
+            if c0 is None or c1 is None:
+                return False
+            lp0, sx0, sy0, cx0, cy0 = c0
+            lp1, sx1, sy1, cx1, cy1 = c1
+        else:
+            c0_c = self._client_point_coords(begin[0], begin[1], ref_size=ref_size)
+            c1_c = self._client_point_coords(end[0], end[1], ref_size=ref_size)
+            if c0_c is None or c1_c is None:
+                return False
+            lp0, cx0, cy0 = c0_c
+            lp1, cx1, cy1 = c1_c
+            sx0 = sy0 = sx1 = sy1 = 0
+
+        if not self._wake_background_window(message_api=eff_api):
             return False
         duration_s = max(0.08, min(1.5, float(duration_ms or 160) / 1000.0))
         hold_s = max(0.0, min(1.0, float(end_hold_ms or 0) / 1000.0))
         use_eased = hold_s > 0.0
-        last_lp = lp0
-        pressed = False
-        with self._borrowed_cursor(sx0, sy0, enabled=True, lease_ms=500) as cursor_lease:
-            if not cursor_lease:
-                return False
+
+        def _run_drag(cursor_lease=None, wm_handle=None) -> bool:
+            last_lp = lp0
+            pressed = False
             wall_time.sleep(0.002)
-            if not self._send_window_message(_WM_MOUSEMOVE, 0, lp0, "后台拖动起点", allow_post_fallback=True):
+            if not self._send_window_message(
+                _WM_MOUSEMOVE, 0, lp0, "后台拖动起点", api=mouse_api, allow_post_fallback=True
+            ):
                 return False
             wall_time.sleep(0.02)
-            if not self._send_window_message(_WM_LBUTTONDOWN, _MK_LBUTTON, lp0, "后台拖动按下"):
+            if not self._send_window_message(_WM_LBUTTONDOWN, _MK_LBUTTON, lp0, "后台拖动按下", api=mouse_api):
                 return False
             pressed = True
             try:
@@ -612,21 +770,23 @@ class ForegroundInput:
 
                 def _move_bg(cx: int, cy: int, sx: int, sy: int) -> bool:
                     nonlocal last_lp
-                    if not self._screen_point_clickable(sx, sy, margin_px=2, check_work_area=True):
-                        return False
-                    last_lp = ((cy & 0xFFFF) << 16) | (cx & 0xFFFF)
-                    cursor_lease.renew(400)
-                    with self._per_monitor_dpi():
-                        self.user32.SetCursorPos(sx, sy)
+                    if use_cursor:
+                        if not self._screen_point_clickable(sx, sy, margin_px=2, check_work_area=True):
+                            return False
+                        cursor_lease.renew(400)
+                        with self._per_monitor_dpi():
+                            self.user32.SetCursorPos(sx, sy)
+                    elif use_win_move:
+                        if wm_handle.move_client_point(cx, cy) is None:
+                            return False
+                    last_lp = pack_lparam_point(cx, cy)
                     return self._send_window_message(
-                        _WM_MOUSEMOVE, _MK_LBUTTON, last_lp, "后台拖动轨迹", allow_post_fallback=True
+                        _WM_MOUSEMOVE, _MK_LBUTTON, last_lp, "后台拖动轨迹", api=mouse_api, allow_post_fallback=True
                     )
 
                 start_cx, start_cy, start_sx, start_sy = cx0, cy0, sx0, sy0
                 dist_px = ((end[0] - begin[0]) ** 2 + (end[1] - begin[1]) ** 2) ** 0.5
                 if use_eased and dist_px >= 40.0:
-                    # Cross Unity's pixelDragThreshold cleanly right near start so OnBeginDrag
-                    # anchors before the main fast drag instead of eating the first large jump.
                     prime_frac = min(14.0, dist_px * 0.10) / dist_px
                     start_cx = round(cx0 + (cx1 - cx0) * prime_frac)
                     start_cy = round(cy0 + (cy1 - cy0) * prime_frac)
@@ -671,7 +831,8 @@ class ForegroundInput:
                     while True:
                         if self.stopped() or not self.capturable():
                             return False
-                        cursor_lease.renew(400)
+                        if cursor_lease is not None:
+                            cursor_lease.renew(400)
                         remaining = hold_deadline - wall_time.monotonic()
                         if remaining <= 0.0:
                             break
@@ -681,10 +842,25 @@ class ForegroundInput:
                 return not self.stopped()
             finally:
                 if pressed:
+                    # 必须在 window_under_cursor 退出复位窗口之前释放左键。
                     self._send_window_message(
-                        _WM_LBUTTONUP, 0, last_lp, "后台拖动释放", allow_post_fallback=True, ignore_stop=True
+                        _WM_LBUTTONUP, 0, last_lp, "后台拖动释放", api=mouse_api, allow_post_fallback=True, ignore_stop=True
                     )
                     wall_time.sleep(0.02)
+
+        if use_cursor:
+            with self._borrowed_cursor(sx0, sy0, enabled=True, lease_ms=500) as cursor_lease:
+                if not cursor_lease:
+                    return False
+                return _run_drag(cursor_lease=cursor_lease)
+        if use_win_move:
+            with window_under_cursor(
+                self.user32, self.hwnd, cx0, cy0, per_monitor_dpi=self._per_monitor_dpi
+            ) as wm_handle:
+                if wm_handle is None:
+                    return False
+                return _run_drag(wm_handle=wm_handle)
+        return _run_drag()
 
     def scroll_window_pos(
         self,
@@ -696,43 +872,82 @@ class ForegroundInput:
         steps: int = 1,
         step_interval: float = 0.025,
         ref_size: tuple[int, int] = (1280, 720),
+        mode: str | None = None,
+        message_api: str | None = None,
     ) -> bool:
-        """Send synchronous WM_MOUSEWHEEL in background by briefly borrowing the cursor."""
+        """按当前后台输入模式（`bg_cursor` / `bg_window_move`）投递滚轮消息。"""
         if self.stopped() or not self.capturable():
             return False
-        coords = self._window_point_coords(x, y, ref_size=ref_size, check_work_area=True)
-        if coords is None:
+        eff_mode, eff_api = self._resolve_bg_mode_api(mode, message_api)
+        mouse_api = resolve_channel_api(eff_api, "mouse")
+        use_cursor = eff_mode == "bg_cursor"
+        use_win_move = eff_mode == "bg_window_move"
+
+        if use_cursor:
+            coords = self._window_point_coords(x, y, ref_size=ref_size, check_work_area=True)
+            if coords is None:
+                return False
+            lparam, screen_x, screen_y, cx, cy = coords
+        else:
+            ccoords = self._client_point_coords(x, y, ref_size=ref_size)
+            if ccoords is None:
+                return False
+            lparam, cx, cy = ccoords
+            screen_x, screen_y = cx, cy
+            if not use_win_move:
+                with self._per_monitor_dpi():
+                    pt = wintypes.POINT(cx, cy)
+                    if self.user32.ClientToScreen(self.hwnd, ctypes.byref(pt)):
+                        screen_x, screen_y = int(pt.x), int(pt.y)
+
+        if not self._wake_background_window(message_api=eff_api):
             return False
-        lparam, screen_x, screen_y, _, _ = coords
-        if not self._wake_background_window():
-            return False
-        screen_lparam = ((screen_y & 0xFFFF) << 16) | (screen_x & 0xFFFF)
         repeat = max(1, min(12, int(steps or 1)))
         gap = max(0.0, min(0.2, float(step_interval)))
-        with self._borrowed_cursor(screen_x, screen_y, enabled=True, lease_ms=450) as cursor_ok:
-            if not cursor_ok:
-                return False
+
+        def _dispatch_scroll(screen_lparam: int, cursor_ok=None) -> bool:
             wall_time.sleep(0.002)
-            if not self._send_window_message(_WM_MOUSEMOVE, 0, lparam, "后台鼠标移动", allow_post_fallback=True):
+            if not self._send_window_message(
+                _WM_MOUSEMOVE, 0, lparam, "后台鼠标移动", api=mouse_api, allow_post_fallback=True
+            ):
                 return False
             wall_time.sleep(0.04)
             for idx in range(repeat):
                 if self.stopped() or not self.capturable():
                     return False
-                if hasattr(cursor_ok, "renew"):
+                if cursor_ok is not None and hasattr(cursor_ok, "renew"):
                     cursor_ok.renew(350)
                 if dy:
                     delta_y = max(-32768, min(32767, round(dy)))
-                    if not self._send_window_message(_WM_MOUSEWHEEL, (delta_y & 0xFFFF) << 16, screen_lparam, "后台滚轮消息"):
+                    if not self._send_window_message(
+                        _WM_MOUSEWHEEL, (delta_y & 0xFFFF) << 16, screen_lparam, "后台滚轮消息", api=mouse_api
+                    ):
                         return False
                 if dx:
                     delta_x = max(-32768, min(32767, round(dx)))
-                    if not self._send_window_message(_WM_MOUSEHWHEEL, (delta_x & 0xFFFF) << 16, screen_lparam, "后台横向滚轮消息"):
+                    if not self._send_window_message(
+                        _WM_MOUSEHWHEEL, (delta_x & 0xFFFF) << 16, screen_lparam, "后台横向滚轮消息", api=mouse_api
+                    ):
                         return False
                 if idx + 1 < repeat and gap > 0.0:
                     wall_time.sleep(gap)
             wall_time.sleep(0.03)
-        return not self.stopped()
+            return not self.stopped()
+
+        if use_cursor:
+            with self._borrowed_cursor(screen_x, screen_y, enabled=True, lease_ms=450) as cursor_ok:
+                if not cursor_ok:
+                    return False
+                return _dispatch_scroll(pack_lparam_point(screen_x, screen_y), cursor_ok)
+        if use_win_move:
+            with window_under_cursor(
+                self.user32, self.hwnd, cx, cy, per_monitor_dpi=self._per_monitor_dpi
+            ) as wm_handle:
+                if wm_handle is None:
+                    return False
+                # WM_MOUSEWHEEL 的 lParam 为屏幕坐标；移窗后目标客户区像素正位于实时光标下方。
+                return _dispatch_scroll(pack_lparam_point(wm_handle.cursor_x, wm_handle.cursor_y))
+        return _dispatch_scroll(pack_lparam_point(screen_x, screen_y))
 
     @property
     def generation(self):
@@ -794,7 +1009,421 @@ class ForegroundInput:
         """Release any background Left Mouse hold posted by `bg_left_down`."""
         if not self._bg_left_held:
             return True
-        return self._post_bg_left_up(self._bg_left_lparam)
+        ok = self._post_bg_left_up(self._bg_left_lparam)
+        if ok:
+            held_btns = getattr(self, "_bg_buttons_held", None)
+            if held_btns is not None:
+                held_btns.pop(0, None)
+        return ok
+
+    def bg_key_down(self, key: int, *, message_api: str | None = None) -> bool:
+        """向目标窗口投递后台按键按下并登记到 `_bg_keys_held`（`release()` 自动防卡键）。"""
+        if type(key) is not int or not 0 < key < 256:
+            raise NavigationError("后台按键参数无效。")
+        if self.stopped() or not self.user32.IsWindow(self.hwnd) or self.user32.IsIconic(self.hwnd):
+            return False
+        held_keys = getattr(self, "_bg_keys_held", None)
+        if held_keys is None:
+            held_keys = self._bg_keys_held = set()
+        if key in held_keys:
+            return True
+        _, default_api = self._active_input_settings()
+        key_api = resolve_channel_api(default_api if message_api is None else message_api, "key")
+        if not self.foreground():
+            activate_window_no_zorder(
+                self.user32, self.hwnd, api=key_api, with_setfocus=True, allow_post_fallback=True, stopped=self.stopped
+            )
+        down_msg, _ = key_message_pair(key)
+        wparam = make_key_wparam(key)
+        alt_down = key in (0x12, 0xA4, 0xA5) or bool(held_keys & {0x12, 0xA4, 0xA5})
+        lparam = make_key_lparam(self.user32, key, key_up=False, alt_down=alt_down)
+        if not self._send_window_message(
+            down_msg, wparam, lparam, "后台按键按下", api=key_api, allow_post_fallback=(key_api == "send")
+        ):
+            return False
+        held_keys.add(key)
+        return True
+
+    def bg_key_up(self, key: int, *, message_api: str | None = None) -> bool:
+        """释放已按下的后台按键（失败重试一次，仍失败保留登记状态待后续 `release()` 重试）。"""
+        if type(key) is not int or not 0 < key < 256:
+            raise NavigationError("后台按键参数无效。")
+        held_keys = getattr(self, "_bg_keys_held", None)
+        if held_keys is not None and key not in held_keys:
+            return True
+        if not self.user32.IsWindow(self.hwnd):
+            if held_keys is not None:
+                held_keys.discard(key)
+            return True
+        _, default_api = self._active_input_settings()
+        key_api = resolve_channel_api(default_api if message_api is None else message_api, "key")
+        _, up_msg = key_message_pair(key)
+        wparam = make_key_wparam(key)
+        # 释放 Alt 自身时，仅在仍有其他 Alt 键处于按下态时置位 bit 29。
+        alt_down = bool((set(held_keys or ()) - {key}) & {0x12, 0xA4, 0xA5})
+        lparam = make_key_lparam(self.user32, key, key_up=True, alt_down=alt_down)
+        sent = self._send_window_message(
+            up_msg, wparam, lparam, "后台按键释放", api=key_api, allow_post_fallback=True, ignore_stop=True
+        )
+        if not sent and self.user32.IsWindow(self.hwnd):
+            sent = self._send_window_message(
+                up_msg, wparam, lparam, "后台按键释放", api="post", ignore_stop=True
+            )
+        if sent:
+            if held_keys is not None:
+                held_keys.discard(key)
+            return True
+        _LOGGER.warning("后台按键释放失败（hwnd=%s, vk=%d），保留按住状态待后续重试。", self.hwnd, key)
+        return False
+
+    def _current_bg_mouse_mask(self, *, add: int | None = None, remove: int | None = None) -> int:
+        held = set(getattr(self, "_bg_buttons_held", None) or ())
+        if getattr(self, "_bg_left_held", False):
+            held.add(0)
+        if add is not None:
+            held.add(add)
+        if remove is not None:
+            held.discard(remove)
+        return mouse_buttons_wparam(held)
+
+    def bg_mouse_down(
+        self,
+        button: int = 0,
+        x: int | float | None = None,
+        y: int | float | None = None,
+        *,
+        ref_size: tuple[int, int] = (1280, 720),
+        message_api: str | None = None,
+    ) -> bool:
+        """通过纯窗口消息长按鼠标键（0..4 含侧键 X1/X2），不长期锁死实体鼠标或保持窗口偏移。"""
+        if button not in MOUSE_BUTTON_MESSAGES:
+            raise NavigationError("后台鼠标按键仅支持 0..4（左/右/中/X1/X2）。")
+        if self.stopped() or not self.capturable():
+            return False
+        held_btns = getattr(self, "_bg_buttons_held", None)
+        if held_btns is None:
+            held_btns = self._bg_buttons_held = {}
+        if button in held_btns or (button == 0 and self._bg_left_held):
+            return True
+        if x is not None and y is not None:
+            ccoords = self._client_point_coords(x, y, ref_size=ref_size)
+            if ccoords is None:
+                return False
+            lparam, cx, cy = ccoords
+        else:
+            rect = wintypes.RECT()
+            if not self.user32.GetClientRect(self.hwnd, ctypes.byref(rect)):
+                return False
+            width, height = int(rect.right - rect.left), int(rect.bottom - rect.top)
+            if width <= 0 or height <= 0:
+                return False
+            cx, cy = width // 2, height // 2
+            lparam = pack_lparam_point(cx, cy)
+        _, default_api = self._active_input_settings()
+        eff_api = default_api if message_api is None else message_api
+        mouse_api = resolve_channel_api(eff_api, "mouse")
+        if not self.foreground():
+            activate_window_no_zorder(
+                self.user32,
+                self.hwnd,
+                api=resolve_channel_api(eff_api, "activate"),
+                with_setfocus=True,
+                allow_post_fallback=True,
+                stopped=self.stopped,
+            )
+        down_msg, _, _ = MOUSE_BUTTON_MESSAGES[button]
+        xbtn_hi = MOUSE_XBUTTON_IDS.get(button, 0) << 16
+        move_wp = self._current_bg_mouse_mask()
+        down_wp = xbtn_hi | self._current_bg_mouse_mask(add=button)
+        if not self._send_window_message(
+            _WM_MOUSEMOVE, move_wp, lparam, "后台鼠标移动", api=mouse_api, allow_post_fallback=True
+        ):
+            return False
+        if not self._send_window_message(
+            down_msg, down_wp, lparam, "后台鼠标按下", api=mouse_api, allow_post_fallback=(mouse_api == "send")
+        ):
+            return False
+        held_btns[button] = lparam
+        self._bg_cursor_xy = (cx, cy)
+        if button == 0:
+            self._bg_left_held = True
+            self._bg_left_lparam = lparam
+        return True
+
+    def bg_mouse_up(self, button: int = 0, *, message_api: str | None = None) -> bool:
+        """释放已按下的后台鼠标键（0..4 含侧键 X1/X2），失败自动重试一次并防卡键。"""
+        if button not in MOUSE_BUTTON_MESSAGES:
+            raise NavigationError("后台鼠标按键仅支持 0..4（左/右/中/X1/X2）。")
+        held_btns = getattr(self, "_bg_buttons_held", None)
+        if button == 0 and self._bg_left_held and (held_btns is None or 0 not in held_btns):
+            return self.bg_left_up()
+        if held_btns is None or button not in held_btns:
+            return True
+        lparam = held_btns[button]
+        if not self.user32.IsWindow(self.hwnd):
+            held_btns.pop(button, None)
+            if button == 0:
+                self._bg_left_held = False
+                self._bg_left_lparam = 0
+            return True
+        _, default_api = self._active_input_settings()
+        mouse_api = resolve_channel_api(default_api if message_api is None else message_api, "mouse")
+        _, up_msg, _ = MOUSE_BUTTON_MESSAGES[button]
+        up_wp = (MOUSE_XBUTTON_IDS.get(button, 0) << 16) | self._current_bg_mouse_mask(remove=button)
+        sent = self._send_window_message(
+            up_msg, up_wp, lparam, "后台鼠标释放", api=mouse_api, allow_post_fallback=True, ignore_stop=True
+        )
+        if not sent and self.user32.IsWindow(self.hwnd):
+            sent = self._send_window_message(
+                up_msg, up_wp, lparam, "后台鼠标释放", api="post", ignore_stop=True
+            )
+        if sent:
+            held_btns.pop(button, None)
+            if button == 0:
+                self._bg_left_held = False
+                self._bg_left_lparam = 0
+            return True
+        _LOGGER.warning("后台鼠标释放失败（hwnd=%s, button=%d, lparam=0x%x），保留按住状态待重试。", self.hwnd, button, lparam)
+        return False
+
+    def bg_click_mouse(
+        self,
+        button: int = 0,
+        x: int | float | None = None,
+        y: int | float | None = None,
+        seconds: float = 0.05,
+        *,
+        ref_size: tuple[int, int] = (1280, 720),
+        mode: str | None = None,
+        message_api: str | None = None,
+    ) -> bool:
+        """执行一次后台短按鼠标点击（支持 0..4 含侧键；指定坐标时按 `bg_cursor`/`bg_window_move` 定位，`finally` 必释放）。"""
+        if button not in MOUSE_BUTTON_MESSAGES or not 0.01 <= seconds <= 1.0:
+            raise NavigationError("后台鼠标点击参数无效。")
+        if x is None or y is None:
+            if not self.bg_mouse_down(button, message_api=message_api):
+                return False
+            try:
+                wall_time.sleep(seconds)
+                return not self.stopped()
+            finally:
+                self.bg_mouse_up(button, message_api=message_api)
+        if self.stopped() or not self.capturable():
+            return False
+        eff_mode, eff_api = self._resolve_bg_mode_api(mode, message_api)
+        if eff_mode == "bg_cursor":
+            coords = self._window_point_coords(x, y, ref_size=ref_size, check_work_area=True)
+            if coords is None:
+                return False
+            _, sx, sy, cx, cy = coords
+            with self._borrowed_cursor(sx, sy, enabled=True, lease_ms=450) as ok_c:
+                if not ok_c or not self.bg_mouse_down(button, x=x, y=y, ref_size=ref_size, message_api=eff_api):
+                    return False
+                try:
+                    wall_time.sleep(seconds)
+                    return not self.stopped()
+                finally:
+                    self.bg_mouse_up(button, message_api=eff_api)
+        ccoords = self._client_point_coords(x, y, ref_size=ref_size)
+        if ccoords is None:
+            return False
+        _, cx, cy = ccoords
+        with window_under_cursor(self.user32, self.hwnd, cx, cy, per_monitor_dpi=self._per_monitor_dpi) as wm_h:
+            if wm_h is None or not self.bg_mouse_down(button, x=x, y=y, ref_size=ref_size, message_api=eff_api):
+                return False
+            try:
+                wall_time.sleep(seconds)
+                return not self.stopped()
+            finally:
+                self.bg_mouse_up(button, message_api=eff_api)
+
+    @contextmanager
+    def bg_hover_window_pos(
+        self,
+        x: int | float,
+        y: int | float,
+        *,
+        ref_size: tuple[int, int] = (1280, 720),
+        lease_ms: int = 600,
+        mode: str | None = None,
+        message_api: str | None = None,
+    ):
+        """保持指针后台悬停至目标客户区点，待调用方完成按键释放后再归还光标或还原窗口。"""
+        if self.stopped() or not self.capturable():
+            yield False
+            return
+        eff_mode, eff_api = self._resolve_bg_mode_api(mode, message_api)
+        mouse_api = resolve_channel_api(eff_api, "mouse")
+        btn_wp = self._current_bg_mouse_mask()
+        if not self._wake_background_window(message_api=eff_api):
+            yield False
+            return
+        if eff_mode == "bg_cursor":
+            coords = self._window_point_coords(x, y, ref_size=ref_size, check_work_area=True)
+            if coords is None:
+                yield False
+                return
+            lparam, sx, sy, cx, cy = coords
+            with self._borrowed_cursor(sx, sy, enabled=True, lease_ms=lease_ms) as ok_c:
+                if not ok_c:
+                    yield False
+                    return
+                ok = self._send_window_message(_WM_MOUSEMOVE, btn_wp, lparam, "后台悬停移动", api=mouse_api, allow_post_fallback=True)
+                if ok:
+                    self._bg_cursor_xy = (cx, cy)
+                yield bool(ok)
+            return
+        ccoords = self._client_point_coords(x, y, ref_size=ref_size)
+        if ccoords is None:
+            yield False
+            return
+        lparam, cx, cy = ccoords
+        with window_under_cursor(self.user32, self.hwnd, cx, cy, per_monitor_dpi=self._per_monitor_dpi) as wm_h:
+            if wm_h is None:
+                yield False
+                return
+            ok = self._send_window_message(_WM_MOUSEMOVE, btn_wp, lparam, "后台悬停移动", api=mouse_api, allow_post_fallback=True)
+            if ok:
+                self._bg_cursor_xy = (cx, cy)
+            yield bool(ok)
+
+    def bg_move_window_pos(
+        self,
+        x: int | float,
+        y: int | float,
+        *,
+        ref_size: tuple[int, int] = (1280, 720),
+        mode: str | None = None,
+        message_api: str | None = None,
+    ) -> bool:
+        """按当前 `bg_cursor`/`bg_window_move` 将指针后台悬停至目标客户区点（供工具轮盘切竿使用）。"""
+        with self.bg_hover_window_pos(x, y, ref_size=ref_size, lease_ms=350, mode=mode, message_api=message_api) as hovered:
+            if hovered:
+                wall_time.sleep(0.025)
+            return bool(hovered)
+
+    def bg_mouse_delta(
+        self,
+        dx: int,
+        dy: int,
+        *,
+        mode: str | None = None,
+        message_api: str | None = None,
+    ) -> bool:
+        """按 `bg_cursor` 或 `bg_window_move` 分步投递相对指针位移（支持按住左键瞄准拖圈与边缘回中）。"""
+        if type(dx) is not int or type(dy) is not int or abs(dx) > MAX_CAMERA_PIXELS or abs(dy) > 300:
+            return False
+        if dx == 0 and dy == 0:
+            return True
+        if self.stopped() or not self.capturable():
+            return False
+        with self._per_monitor_dpi():
+            rc = wintypes.RECT()
+            if not self.user32.GetClientRect(self.hwnd, ctypes.byref(rc)):
+                return False
+            width, height = int(rc.right - rc.left), int(rc.bottom - rc.top)
+        if width <= 4 or height <= 4:
+            return False
+
+        eff_mode, eff_api = self._resolve_bg_mode_api(mode, message_api)
+        mouse_api = resolve_channel_api(eff_api, "mouse")
+        steps = plan_camera_steps(dx, dy)
+        mid_x, mid_y = width // 2, height // 2
+        margin = min(24, max(2, min(width, height) // 10))
+        prev_xy = getattr(self, "_bg_cursor_xy", None)
+        if prev_xy is not None and margin <= prev_xy[0] < width - margin and margin <= prev_xy[1] < height - margin:
+            cx, cy = int(prev_xy[0]), int(prev_xy[1])
+        else:
+            cx, cy = mid_x, mid_y
+        btn_wp = self._current_bg_mouse_mask()
+        if not self._wake_background_window(message_api=eff_api):
+            return False
+
+        def _post_mm(px: int, py: int) -> bool:
+            return self._send_window_message(
+                _WM_MOUSEMOVE, btn_wp, pack_lparam_point(px, py), "后台视角移动", api=mouse_api, allow_post_fallback=True
+            )
+
+        if eff_mode == "bg_cursor":
+            with self._per_monitor_dpi():
+                origin = wintypes.POINT(0, 0)
+                if not self.user32.ClientToScreen(self.hwnd, ctypes.byref(origin)):
+                    return False
+                ox, oy = int(origin.x), int(origin.y)
+            if not self._screen_point_clickable(ox + cx, oy + cy, margin_px=2, check_work_area=True):
+                cx, cy = mid_x, mid_y
+                if not self._screen_point_clickable(ox + cx, oy + cy, margin_px=2, check_work_area=True):
+                    return False
+            with self._borrowed_cursor(ox + cx, oy + cy, enabled=True, lease_ms=500) as lease:
+                if not lease:
+                    return False
+                if not _post_mm(cx, cy):
+                    return False
+                for step_dx, step_dy in steps:
+                    if self.stopped() or not self.capturable():
+                        return False
+                    nx, ny = cx + step_dx, cy + step_dy
+                    if nx < margin or nx >= width - margin or ny < margin or ny >= height - margin:
+                        cx, cy = mid_x, mid_y
+                        with self._per_monitor_dpi():
+                            self.user32.SetCursorPos(ox + cx, oy + cy)
+                        if not _post_mm(cx, cy):
+                            return False
+                        nx = max(0, min(width - 1, cx + step_dx))
+                        ny = max(0, min(height - 1, cy + step_dy))
+                    if hasattr(lease, "renew"):
+                        lease.renew(400)
+                    with self._per_monitor_dpi():
+                        self.user32.SetCursorPos(ox + nx, oy + ny)
+                    if not _post_mm(nx, ny):
+                        return False
+                    cx, cy = nx, ny
+                    self._bg_cursor_xy = (cx, cy)
+                    wall_time.sleep(CAMERA_STEP_INTERVAL_S)
+            return not self.stopped()
+
+        # bg_window_move：绝不移动实体鼠标，通过连续平移游戏窗口产生相对光标位移，finally 必还原原位。
+        with window_under_cursor(self.user32, self.hwnd, cx, cy, per_monitor_dpi=self._per_monitor_dpi) as wm_h:
+            if wm_h is None:
+                return False
+            if not _post_mm(cx, cy):
+                return False
+            for step_dx, step_dy in steps:
+                if self.stopped() or not self.capturable():
+                    return False
+                nx, ny = cx + step_dx, cy + step_dy
+                if nx < margin or nx >= width - margin or ny < margin or ny >= height - margin:
+                    cx, cy = mid_x, mid_y
+                    if wm_h.move_client_point(cx, cy) is None or not _post_mm(cx, cy):
+                        return False
+                    nx = max(0, min(width - 1, cx + step_dx))
+                    ny = max(0, min(height - 1, cy + step_dy))
+                if wm_h.move_client_point(nx, ny) is None or not _post_mm(nx, ny):
+                    return False
+                cx, cy = nx, ny
+                self._bg_cursor_xy = (cx, cy)
+                wall_time.sleep(CAMERA_STEP_INTERVAL_S)
+        return not self.stopped()
+
+    def input_window_text(
+        self,
+        text: str,
+        char_delay_s: float = 0.01,
+        *,
+        message_api: str | None = None,
+    ) -> bool:
+        """向目标窗口后台逐字符投递 `WM_CHAR`（支持 BMP 与 UTF-16 代理对）。"""
+        _, default_api = self._active_input_settings()
+        char_api = resolve_channel_api(default_api if message_api is None else message_api, "char")
+        return _bg_input_window_text(
+            self.user32,
+            self.hwnd,
+            text,
+            api=char_api,
+            char_delay_s=char_delay_s,
+            timeout_ms=DEFAULT_SEND_TIMEOUT_MS,
+            stopped=self.stopped,
+        )
 
     def release(self):
         # Maa Seize's key_up can refocus the game. Direct ups on focus loss avoid
@@ -803,6 +1432,16 @@ class ForegroundInput:
             self.release_key(key)
         for button in list(self.buttons):
             self.release_mouse(button)
+        for key in list(getattr(self, "_bg_keys_held", ())):
+            try:
+                self.bg_key_up(key)
+            except NavigationError as err:
+                _LOGGER.warning("release() 释放后台按键 vk=%s 失败：%s", key, err)
+        for button in list(getattr(self, "_bg_buttons_held", ())):
+            try:
+                self.bg_mouse_up(button)
+            except NavigationError as err:
+                _LOGGER.warning("release() 释放后台鼠标 button=%s 失败：%s", button, err)
         self.bg_left_up()
 
     def face_camera(self):
@@ -893,6 +1532,11 @@ class ForegroundInput:
         if button not in (0, 1, 2, 3, 4) or not .01 <= seconds <= 1:
             raise NavigationError("鼠标点击参数无效。")
         self.check()
+        if self.allow_background_input():
+            held_btns = getattr(self, "_bg_buttons_held", None) or {}
+            if button in held_btns or (button == 0 and self._bg_left_held):
+                raise NavigationError("该鼠标按键正在按住，不能重复点击。")
+            return bool(self.bg_click_mouse(button, seconds=seconds))
         if button in self.buttons:
             raise NavigationError("该鼠标按键正在按住，不能重复点击。")
         try:
@@ -929,6 +1573,14 @@ class ForegroundInput:
 
     def _down(self, binding):
         self.check()
+        if self.allow_background_input():
+            if binding.kind == "mouse":
+                if not self.bg_mouse_down(binding.code) and not self.stopped() and not self.minimized():
+                    raise NavigationError("后台鼠标动作输入失败。")
+                return
+            if not self.bg_key_down(binding.code) and not self.stopped() and not self.minimized():
+                raise NavigationError("后台按键输入失败。")
+            return
         if binding.kind == "key" and binding.code in self.held:
             return
         if binding.kind == "mouse":
@@ -943,24 +1595,32 @@ class ForegroundInput:
     def key_up(self, key):
         if key not in MACRO_KEYS:
             raise NavigationError("宏按键未登记。")
-        self.check()
         binding = self.bindings.get(key)
-        if binding.kind == "mouse":
-            if binding.code in self.buttons:
-                self.mouse_up(binding.code)
-            return
-        if binding.code not in self.held:
-            return
-        if not self.controller.post_key_up(binding.code).wait().succeeded:
-            raise NavigationError("宏按键释放失败。")
-        self.held.discard(binding.code)
+        self._up(binding)
 
     def _up(self, binding):
-        self.check()
+        held_bg_keys = getattr(self, "_bg_keys_held", None) or ()
+        held_bg_btns = getattr(self, "_bg_buttons_held", None) or ()
+        # 优先按实际按下通道释放，避免中途切焦点/切模式导致卡键。
         if binding.kind == "mouse":
+            if binding.code in held_bg_btns or (binding.code == 0 and self._bg_left_held):
+                self.bg_mouse_up(binding.code)
+                return
+            if binding.code in self.buttons and self.allow_background_input():
+                self.release_mouse(binding.code)
+                return
+            self.check()
             if binding.code in self.buttons:
                 self.mouse_up(binding.code)
-        elif binding.code in self.held:
+            return
+        if binding.code in held_bg_keys:
+            self.bg_key_up(binding.code)
+            return
+        if binding.code in self.held and self.allow_background_input():
+            self.release_key(binding.code)
+            return
+        self.check()
+        if binding.code in self.held:
             if not self.controller.post_key_up(binding.code).wait().succeeded:
                 raise NavigationError("按键释放失败。")
             self.held.discard(binding.code)
@@ -969,6 +1629,10 @@ class ForegroundInput:
         if button not in (0, 1, 2, 3, 4):
             raise NavigationError("鼠标按键未登记。")
         self.check()
+        if self.allow_background_input():
+            if not self.bg_mouse_down(button) and not self.stopped() and not self.minimized():
+                raise NavigationError("后台鼠标动作输入失败。")
+            return
         self.buttons.add(button)
         # Maa Seize touch_down relocates the cursor before pressing. Scene
         # buttons must only press, otherwise that warp can turn the camera.
@@ -977,8 +1641,15 @@ class ForegroundInput:
             raise NavigationError("鼠标动作输入失败。")
 
     def mouse_up(self, button=0):
+        held_bg_btns = getattr(self, "_bg_buttons_held", None) or ()
+        if button in held_bg_btns or (button == 0 and self._bg_left_held):
+            self.bg_mouse_up(button)
+            return
         if button not in self.buttons:
             raise NavigationError("鼠标按键尚未按下。")
+        if self.allow_background_input():
+            self.release_mouse(button)
+            return
         self.check()
         if not self.controller.post_touch_up(button).wait().succeeded:
             raise NavigationError("鼠标动作释放失败。")
@@ -987,16 +1658,17 @@ class ForegroundInput:
     def wait(self, seconds, *, restore=True):
         if not 0 <= seconds <= 8:
             raise NavigationError("动作等待时间超出限制。")
-        keys, buttons = set(self.held), set(self.buttons)
+        keys = set(self.held) | set(getattr(self, "_bg_keys_held", ()))
+        buttons = set(self.buttons) | set(getattr(self, "_bg_buttons_held", ()))
+        if getattr(self, "_bg_left_held", False):
+            buttons.add(0)
         generation = self.generation
         deadline = time.monotonic()+seconds
         while time.monotonic() < deadline:
             self.check()
             if restore and self.generation != generation:
                 generation = self.generation
-                # A bounded macro/ability hold resumes only its remaining
-                # active duration. Navigation movement replans separately.
-                from game_keys import Binding
+                # 恢复暂停前按住的键鼠；_down/mouse_down 会自动按当前前/后台模式路由。
                 for key in keys:
                     self._down(Binding("key", key))
                 for button in buttons:
@@ -1005,23 +1677,45 @@ class ForegroundInput:
 
 
 def relative_camera(controller, dx: int, dy: int) -> bool:
-    """Prefer native Maa relative motion; bounded fallback for older Seize builds.
-
-    This is part of the application, not a computer-use testing workaround.
-    No background or arbitrary-window injection is supported.
-    """
+    """投递 3D 相对视角位移：前台优先 Maa 原生接口，后台模式经 `bg_mouse_delta`（借光标/移窗）投递。"""
     if (type(dx) is not int or type(dy) is not int
             or abs(dx) > MAX_CAMERA_PIXELS or abs(dy) > 300):
         return False
-    adapter = ForegroundInput(controller, lambda: False)
     from task_control import active_session
-    if active_session() is not None:
+    session = active_session()
+    adapter = None
+    if session is not None and getattr(session, "adapter", None) is not None:
+        if getattr(session.adapter, "controller", None) is controller:
+            adapter = session.adapter
+    if adapter is None and session is not None:
+        # 优先复用同 controller 已注册的 ForegroundInput，共享 _bg_left_held / _bg_buttons_held / _bg_cursor_xy。
+        for reg in list(getattr(session, "inputs", ())):
+            if getattr(reg, "controller", None) is controller:
+                adapter = reg
+                break
+    if adapter is None:
+        adapter = ForegroundInput(controller, session.stopped if session is not None else (lambda: False))
+        if session is not None and getattr(session, "adapter", None) is None:
+            session.adapter = adapter
+    if adapter.allow_background_input():
+        if session is not None and not getattr(session, "_bg_cam_warned", False):
+            session._bg_cam_warned = True
+            try:
+                session.notify(
+                    "当前以后台借光标/移窗 WM_MOUSEMOVE 投递视角移动；"
+                    "若游戏仅响应前台 RawInput 导致视角不动，请切回「前台输入」。"
+                )
+            except Exception:
+                pass
+        adapter.check()
+        return bool(adapter.bg_mouse_delta(dx, dy))
+    if session is not None:
         adapter.check()
     if not adapter.foreground():
         return False
     if controller.post_relative_move(dx, dy).wait().succeeded:
         return True
-    if active_session() is not None:
+    if session is not None:
         adapter.check()
     if not adapter.foreground():
         return False

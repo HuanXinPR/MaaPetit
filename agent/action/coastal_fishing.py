@@ -480,7 +480,7 @@ class CoastalFishingAction(CustomAction):
                 detect_dialogue=detector.detect,
                 detect_reticle=detect_reticle,
                 reel_timeout=reel_timeout,
-                allow_background=False,
+                allow_background=bool(getattr(adapter, "allow_background_input", lambda: False)()),
                 red_line_bounds=COAST_RED_LINE_ROI,
             )
             reel_outcome = reel_result.outcome

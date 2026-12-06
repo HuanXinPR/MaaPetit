@@ -2846,7 +2846,8 @@ def aim_and_cast_reticle(
                 pass
         return coastal.detect_cast_reticle(img)
 
-    set_left_hold(adapter, True, allow_background=False)
+    _bg_ok = bool(getattr(adapter, "allow_background_input", lambda: False)())
+    set_left_hold(adapter, True, allow_background=_bg_ok)
     try:
         runtime.sleep(max(0.18, min(0.25, fallback_hold_s)))
         aim_deadline = task_time.monotonic() + timeout_s
@@ -3563,7 +3564,7 @@ def aim_and_cast_reticle(
                             last_red_frame = chk
                             last_red_xy = (r_chk.cx, r_chk.cy)
     finally:
-        set_left_hold(adapter, False, allow_background=False)
+        set_left_hold(adapter, False, allow_background=_bg_ok)
 
     if runtime.stopped:
         return AimResult("stopped", last_frame, drop_xy)

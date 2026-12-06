@@ -941,19 +941,31 @@ class FishingVision:
         return cls.detect_red_line(frame, region=region) is not None
 
 
+def _adapter_bg_enabled(adapter) -> bool:
+    """安全查询 adapter 是否已启用后台输入（兼容精简测试桩）。"""
+    fn = getattr(adapter, "allow_background_input", None)
+    return bool(fn()) if callable(fn) else False
+
+
 def set_left_hold(adapter, held: bool, *, allow_background: bool = False) -> bool:
     """Idempotently hold or release Left Mouse without cursor warping.
 
-    Uses foreground `SendInput` when the game window is focused, and seamlessly
-    routes to `PostMessageW` (`bg_left_down` / `bg_left_up`) when unfocused and
-    `allow_background=True`.
+    Uses foreground `SendInput` when focused in foreground mode, and seamlessly
+    routes to window messages (`bg_left_down` / `bg_left_up`) when `allow_background=True`
+    or `adapter.allow_background_input()` is active.
     """
+    eff_bg = bool(allow_background or _adapter_bg_enabled(adapter))
     if not held:
         if 0 in adapter.buttons:
             adapter.release_mouse(0)
         if hasattr(adapter, "bg_left_up"):
             adapter.bg_left_up()
         return True
+
+    if _adapter_bg_enabled(adapter) and adapter.capturable() and hasattr(adapter, "bg_left_down"):
+        if 0 in adapter.buttons:
+            adapter.release_mouse(0)
+        return bool(adapter.bg_left_down())
 
     if adapter.foreground():
         if hasattr(adapter, "bg_left_up"):
@@ -962,7 +974,7 @@ def set_left_hold(adapter, held: bool, *, allow_background: bool = False) -> boo
             adapter.mouse_down(0)
         return True
 
-    if allow_background and adapter.capturable() and hasattr(adapter, "bg_left_down"):
+    if eff_bg and adapter.capturable() and hasattr(adapter, "bg_left_down"):
         if 0 in adapter.buttons:
             adapter.release_mouse(0)
         return bool(adapter.bg_left_down())
@@ -1196,7 +1208,7 @@ def run_reel_loop(
             return False
         if adapter.foreground():
             return True
-        return bool(allow_background and adapter.capturable())
+        return bool((allow_background or _adapter_bg_enabled(adapter)) and adapter.capturable())
 
     def _hold(want: bool) -> bool:
         nonlocal used_background, hold_started_at
@@ -1608,7 +1620,7 @@ def ensure_fishing_rod_equipped(
     is_active_fn = getattr(vision, "is_fishing_rod_active", None)
     if callable(is_active_fn) and is_active_fn(curr):
         if hasattr(adapter, "buttons"):
-            set_left_hold(adapter, False, allow_background=False)
+            set_left_hold(adapter, False, allow_background=_adapter_bg_enabled(adapter))
         runtime.sleep(0.35)
         chk = runtime.capture()
         if chk is not None and vision.is_fishing_rod_equipped(chk):
@@ -1668,9 +1680,15 @@ def ensure_fishing_rod_equipped(
 
         # Hold tool-ring key to open radial tool wheel, always releasing safely in finally.
         tab_held = False
+        tab_held_bg = False
         slot_xy = WHEEL_ROD_DEFAULT_XY
+        use_bg_wheel = _adapter_bg_enabled(adapter)
         try:
-            if adapter.controller.post_key_down(tool_vk).wait().succeeded:
+            if use_bg_wheel and callable(getattr(adapter, "bg_key_down", None)):
+                if adapter.bg_key_down(tool_vk):
+                    tab_held = True
+                    tab_held_bg = True
+            elif adapter.controller.post_key_down(tool_vk).wait().succeeded:
                 adapter.held.add(tool_vk)
                 tab_held = True
             runtime.sleep(0.28)
@@ -1695,12 +1713,27 @@ def ensure_fishing_rod_equipped(
                 relative_camera(runtime.controller, int(round(vx * 1.4)), int(round(vy * 1.4)))
                 runtime.sleep(0.12)
                 sel_frame = runtime.capture()
-            if not _rod_highlighted(sel_frame, slot_xy):
-                runtime.controller.post_move(int(slot_xy[0]), int(slot_xy[1])).wait()
+            if use_bg_wheel and tab_held_bg and callable(getattr(adapter, "bg_hover_window_pos", None)):
+                # 环形工具轮盘在松开 Tab 瞬间按指针位置结算：必须在归还光标/还原窗口之前先发 bg_key_up(tool_vk)。
+                with adapter.bg_hover_window_pos(int(slot_xy[0]), int(slot_xy[1])) as hovered:
+                    if hovered:
+                        runtime.sleep(0.10)
+                        if tab_held and callable(getattr(adapter, "bg_key_up", None)):
+                            adapter.bg_key_up(tool_vk)
+                            tab_held = False
+                        runtime.sleep(0.03)
+            elif not _rod_highlighted(sel_frame, slot_xy):
+                if use_bg_wheel and callable(getattr(adapter, "bg_move_window_pos", None)):
+                    adapter.bg_move_window_pos(int(slot_xy[0]), int(slot_xy[1]))
+                else:
+                    runtime.controller.post_move(int(slot_xy[0]), int(slot_xy[1])).wait()
                 runtime.sleep(0.14)
         finally:
             if tab_held:
-                adapter.release_key(tool_vk)
+                if tab_held_bg and callable(getattr(adapter, "bg_key_up", None)):
+                    adapter.bg_key_up(tool_vk)
+                else:
+                    adapter.release_key(tool_vk)
 
         runtime.sleep(0.42)
         after_frame = runtime.capture()
@@ -1710,7 +1743,10 @@ def ensure_fishing_rod_equipped(
             runtime.click(int(slot_xy[0]), int(slot_xy[1]), post_delay=0.42)
             after_frame = runtime.capture()
             if runtime.find_text(("工具焕新", "工具换新"), roi=WHEEL_BADGE_ROI, frame=after_frame) is not None:
-                runtime.controller.post_click_key(tool_vk).wait()
+                if use_bg_wheel and callable(getattr(adapter, "click_window_key", None)):
+                    adapter.click_window_key(tool_vk)
+                else:
+                    runtime.controller.post_click_key(tool_vk).wait()
                 runtime.sleep(0.25)
                 after_frame = runtime.capture()
 

@@ -635,6 +635,25 @@ def run_rhythm_session(
         vk = VK_MAP.get(key)
         if vk is None or is_stopped():
             return False
+        bg_fn = getattr(adapter, "allow_background_input", None)
+        allow_bg = bool(bg_fn()) if callable(bg_fn) else False
+        if allow_bg and adapter.capturable():
+            if callable(getattr(adapter, "click_window_key", None)):
+                return bool(adapter.click_window_key(vk, sleep_fn, seconds=RHYTHM_KEY_HOLD_SEC))
+            if callable(getattr(adapter, "bg_key_down", None)) and callable(getattr(adapter, "bg_key_up", None)):
+                if not adapter.bg_key_down(vk):
+                    return False
+                try:
+                    _precision_wait(
+                        now_fn() + RHYTHM_KEY_HOLD_SEC,
+                        now_fn=now_fn,
+                        sleep_fn=sleep_fn,
+                        is_stopped=is_stopped,
+                        real_clock=real_clock,
+                    )
+                finally:
+                    adapter.bg_key_up(vk)
+                return True
         if adapter.foreground():
             if has_split_key:
                 down_job = controller.post_key_down(vk).wait()

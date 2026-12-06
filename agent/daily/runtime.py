@@ -90,13 +90,15 @@ def _clamp_point(x: int, y: int) -> tuple[int, int]:
 
 
 class Runtime:
-    def __init__(self, context, *, allow_background: bool = False):
+    def __init__(self, context, *, allow_background: bool = True):
         self.context = context
         session = active_session()
         bg_setting = bool(session.background_mode()) if session is not None else False
+        # 仅外置启动器（start_game.py）显式传 allow_background=False；前台模式下 bg_setting=False 行为零变化。
+        self._explicit_allow_background = bool(allow_background)
         self.allow_background = bool(allow_background and bg_setting)
         if session is not None:
-            session._allow_background = self.allow_background
+            session._allow_background = False if not allow_background else self.allow_background
         self.controller = session.controller if session else context.tasker.controller
         self.game_keys = GameKeys(context)
         self._evidence = session.evidence if session else FailureEvidence()
@@ -178,8 +180,9 @@ class Runtime:
         self._foreground_guard()
         cx, cy = _clamp_point(x, y)
         if self._use_background_input():
+            # 不写死 with_cursor_pos=True，交由 ForegroundInput 按当前 InputMode 自动路由。
             succeeded = bool(
-                self._foreground_input().click_window_pos(cx, cy, with_cursor_pos=True, hold_alt=hold_alt)
+                self._foreground_input().click_window_pos(cx, cy, hold_alt=hold_alt)
             )
         elif (
             hold_alt
@@ -329,12 +332,15 @@ class Runtime:
     ) -> bool:
         self._foreground_guard()
         use_bg = self._use_background_input()
+        session = active_session()
+        # 后台模式下禁止偷焦脉冲（pulse_key_brief_focus），避免打断用户前台窗口。
+        brief_focus_allowed = bool(allow_brief_focus and not (session is not None and session.background_mode()))
         if isinstance(target, int):
             if use_bg:
                 adapter = self._foreground_input()
                 succeeded = bool(
                     adapter.pulse_key_brief_focus(target)
-                    if allow_brief_focus
+                    if brief_focus_allowed
                     else adapter.click_window_key(target)
                 )
             else:
@@ -342,13 +348,16 @@ class Runtime:
         else:
             binding = self.game_keys.get(target) if target in DEFAULTS else parse_key(target)
             if binding.kind == "mouse":
-                self._foreground_guard(require_foreground=True)
-                succeeded = self._foreground_input().click_mouse(binding.code)
+                if use_bg and binding.code in (0, 1, 2, 3, 4):
+                    succeeded = bool(self._foreground_input().bg_click_mouse(binding.code))
+                else:
+                    self._foreground_guard(require_foreground=True)
+                    succeeded = self._foreground_input().click_mouse(binding.code)
             elif use_bg:
                 adapter = self._foreground_input()
                 succeeded = bool(
                     adapter.pulse_key_brief_focus(binding.code)
-                    if allow_brief_focus
+                    if brief_focus_allowed
                     else adapter.click_window_key(binding.code)
                 )
             else:

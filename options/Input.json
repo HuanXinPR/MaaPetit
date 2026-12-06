@@ -1,0 +1,102 @@
+{
+  "global_option": [
+    "InputMode",
+    "BackgroundMessageApi"
+  ],
+  "setting": [
+    {
+      "name": "input_method",
+      "label": "$setting.input_method.label",
+      "description": "$setting.input_method.description",
+      "option": [
+        "InputMode",
+        "BackgroundMessageApi"
+      ],
+      "default_expand": true
+    }
+  ],
+  "option": {
+    "InputMode": {
+      "type": "select",
+      "label": "$option.InputMode.label",
+      "description": "$option.InputMode.description",
+      "default_case": "Foreground",
+      "cases": [
+        {
+          "name": "Foreground",
+          "label": "$option.InputMode.case.Foreground",
+          "pipeline_override": {
+            "MaaPetit_InputMode": {
+              "custom_action_param": {
+                "mode": "foreground"
+              }
+            }
+          }
+        },
+        {
+          "name": "BackgroundCursor",
+          "label": "$option.InputMode.case.BackgroundCursor",
+          "pipeline_override": {
+            "MaaPetit_InputMode": {
+              "custom_action_param": {
+                "mode": "bg_cursor"
+              }
+            }
+          }
+        },
+        {
+          "name": "BackgroundWindowMove",
+          "label": "$option.InputMode.case.BackgroundWindowMove",
+          "pipeline_override": {
+            "MaaPetit_InputMode": {
+              "custom_action_param": {
+                "mode": "bg_window_move"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "BackgroundMessageApi": {
+      "type": "select",
+      "label": "$option.BackgroundMessageApi.label",
+      "description": "$option.BackgroundMessageApi.description",
+      "default_case": "Auto",
+      "cases": [
+        {
+          "name": "Auto",
+          "label": "$option.BackgroundMessageApi.case.Auto",
+          "pipeline_override": {
+            "MaaPetit_InputMode": {
+              "custom_action_param": {
+                "message_api": "auto"
+              }
+            }
+          }
+        },
+        {
+          "name": "PostMessage",
+          "label": "$option.BackgroundMessageApi.case.PostMessage",
+          "pipeline_override": {
+            "MaaPetit_InputMode": {
+              "custom_action_param": {
+                "message_api": "post"
+              }
+            }
+          }
+        },
+        {
+          "name": "SendMessage",
+          "label": "$option.BackgroundMessageApi.case.SendMessage",
+          "pipeline_override": {
+            "MaaPetit_InputMode": {
+              "custom_action_param": {
+                "message_api": "send"
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

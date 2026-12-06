@@ -8,7 +8,8 @@ import time as wall_time
 import traceback
 from weakref import WeakSet
 
-from client_config import node_action_params
+from client_config import node_action_params, resolve_input_settings
+from navigation.bg_input import BACKGROUND_INPUT_MODES
 from navigation.models import GameWindowClosed, NavigationError
 from game_view import GameFrameSizeError, require_game_frame
 from message_log import write_message
@@ -48,7 +49,10 @@ class ForegroundSession:
         self._stop_checked_at = None
         self._cached_stopping = False
         self._background_observation = False
-        self._allow_background = False
+        # None 表示跟随 background_mode()；仅外置启动器等显式 allow_background=False 时设为 False。
+        self._allow_background: bool | None = None
+        self._fg_capture_notified = False
+        self._bg_cam_warned = False
         self._observed_foreground = None
         self.frame_validated = False
         self.account_uid = None
@@ -101,19 +105,34 @@ class ForegroundSession:
             raise TaskStopped(message) from error
         self.frame_validated = True
 
-    def _focus_lost_mode(self):
+    def _resolved_input_settings(self) -> tuple[str, str, str]:
         try:
-            mode = str(node_action_params(self.context, "MaaPetit_FocusLost").get("mode") or "pause").strip().lower()
-            return mode if mode in {"pause", "return", "background"} else "pause"
+            input_params = node_action_params(self.context, "MaaPetit_InputMode")
+            focus_params = node_action_params(self.context, "MaaPetit_FocusLost")
+            return resolve_input_settings(input_params, focus_params)
         except Exception:
             traceback.print_exc()
-            return "pause"
+            return ("foreground", "auto", "pause")
+
+    def input_mode(self) -> str:
+        return self._resolved_input_settings()[0]
+
+    def message_api(self) -> str:
+        return self._resolved_input_settings()[1]
+
+    def _focus_lost_mode(self):
+        return self._resolved_input_settings()[2]
 
     def _returns_to_game(self):
         return self._focus_lost_mode() == "return"
 
     def background_mode(self):
-        return self._focus_lost_mode() == "background"
+        return self.input_mode() in BACKGROUND_INPUT_MODES
+
+    def background_allowed(self) -> bool:
+        """当前会话是否允许后台运行（`start_game` 等显式 `allow_background=False` 时强制前台）。"""
+        bg_on = self.background_mode()
+        return bg_on if self._allow_background is None else bool(self._allow_background and bg_on)
 
     def window_closed(self):
         """Stop the queue: every task after a closed game could only fail too.
@@ -187,11 +206,18 @@ class ForegroundSession:
             adapter = self.adapter
         if not adapter.user32.IsWindow(adapter.hwnd):
             self.window_closed()
+        effective_bg = bool(allow_background or self.background_allowed())
         bg_capable = bool(
-            (allow_background or self._allow_background)
+            effective_bg
             and not require_foreground
             and not adapter.capture_requires_foreground
         )
+        if effective_bg and not require_foreground and adapter.capture_requires_foreground and not self._fg_capture_notified:
+            self._fg_capture_notified = True
+            try:
+                self.notify("当前截图方式仅支持前台采集，已按失焦策略等待前台；请使用 FramePool / PrintWindow 以启用后台运行。")
+            except Exception:
+                traceback.print_exc()
         if not self.started:
             if self.stopped():
                 raise TaskStopped("任务已停止。")
@@ -316,7 +342,7 @@ def task_session(context, task_id):
             # Native proxy/context lifetimes end with the callback. Persist
             # only pause accounting across successive pipeline nodes.
             session.inputs.clear()
-            session._allow_background = False
+            session._allow_background = None
             session.evidence.release_frame()
             session.frame_validated = False
             session.adapter = session._controller = session.context = None

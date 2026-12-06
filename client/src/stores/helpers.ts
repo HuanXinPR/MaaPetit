@@ -374,21 +374,31 @@ export const isTaskCompatible = (
   resourceName: string | undefined,
 ): boolean => isScopeCompatible(taskDef, controllerName, resourceName, 'allow');
 
-/** 支持「后台运行」模式的纯界面领奖 / 进程控制任务 */
-const BACKGROUND_SUPPORTED_TASKS = new Set<string>([
-  'claim_mail',
-  'claim_events',
-  'claim_footprints',
-  'claim_encyclopedia',
-  'redeem_codes',
-  'close_game',
+/** 属于后台输入模式的 InputMode 选项值 */
+const BACKGROUND_INPUT_MODE_CASES = new Set<string>([
+  'BackgroundCursor',
+  'BackgroundWindowMove',
 ]);
 
-/** 判断当前全局设置是否启用了「后台运行」模式 */
+/** 判断当前全局设置是否启用了「后台运行」模式（优先读取 InputMode，兼容旧版 FocusLostBehavior=Background） */
 export const isBackgroundModeEnabled = (
   globalOptionValues: Record<string, OptionValue> | undefined,
   projectInterface: ProjectInterface | null | undefined,
 ): boolean => {
+  const inputVal = globalOptionValues?.InputMode;
+  if (inputVal && inputVal.type === 'select') {
+    if (BACKGROUND_INPUT_MODE_CASES.has(inputVal.caseName)) {
+      return true;
+    }
+  } else {
+    const inputDef = projectInterface?.option?.InputMode;
+    if (inputDef && (!inputDef.type || inputDef.type === 'select')) {
+      const defaultCase = inputDef.default_case || inputDef.cases?.[0]?.name || '';
+      if (BACKGROUND_INPUT_MODE_CASES.has(defaultCase)) {
+        return true;
+      }
+    }
+  }
   const value = globalOptionValues?.FocusLostBehavior;
   if (value && value.type === 'select') {
     return value.caseName === 'Background';
@@ -400,12 +410,8 @@ export const isBackgroundModeEnabled = (
   return false;
 };
 
-/** 判断任务在后台运行模式下是否允许执行（MXU 内置/前置任务及纯界面领奖任务允许，3D 寻路/钓鱼等仅限前台） */
+/** 保留导出签名以兼容任务面板/工具栏调用；现已对全部任务放开后台运行，不再灰显或跳过。 */
 export const isTaskBackgroundAllowed = (
-  taskName: string | undefined,
-  backgroundMode: boolean,
-): boolean => {
-  if (!backgroundMode || !taskName) return true;
-  if (taskName.startsWith('__MXU_')) return true;
-  return BACKGROUND_SUPPORTED_TASKS.has(taskName);
-};
+  _taskName: string | undefined,
+  _backgroundMode: boolean,
+): boolean => true;
