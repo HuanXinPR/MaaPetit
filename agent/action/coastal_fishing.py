@@ -1372,7 +1372,10 @@ class CoastalFishingAction(CustomAction):
                                     relative_camera(runtime.controller, -verify_yaw, 0)
                                     runtime.sleep(0.08)
                                 now_cancel = task_time.monotonic()
-                                is_clamped = getattr(aim_res, "reason", "") == "clamped"
+                                is_clamped = (
+                                    getattr(aim_res, "reason", "") == "clamped"
+                                    and best_fish.dist_to_player >= 280.0
+                                )
                                 already_retried = (
                                     clamped_retry_spot is not None
                                     and now_cancel < clamped_retry_spot[2]

@@ -4200,6 +4200,13 @@ class TestStage234CoastalVision(unittest.TestCase):
         self.assertEqual(int(np.count_nonzero(strict_oc[:, 460:640])), 0)
         self.assertGreater(int(np.count_nonzero(fish_w[:, 460:640])), 60000)
 
+        # 冷夜青绿萤火草坪/管状海葵滩（warm≈0, H≈84..89, B-G<0）绝不被吞入 fish_water
+        night_grass = np.full((720, 1280, 3), (94, 110, 33), dtype=np.uint8)
+        night_grass[:, :360] = (116, 89, 0)  # 左侧深蓝夜海
+        ng_oc = cv_mod.segment_open_ocean(night_grass)
+        ng_fw = cv_mod.segment_fish_water_candidates(night_grass, base_ocean=ng_oc)
+        self.assertEqual(int(np.count_nonzero(ng_fw[:, 520:])), 0)
+
     def test_sunset_demo_pier_boulder_and_coffee_ocean_if_present(self):
         import coastal_vision as cv_mod
 

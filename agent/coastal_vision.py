@@ -989,31 +989,40 @@ def segment_fish_water_candidates(
     g = small[:, :, 1].astype(np.float32)
     r = small[:, :, 2].astype(np.float32)
     r_mx = r / np.maximum(np.maximum(b, g), 1.0)
+    bg_diff = b - g
+    hud_s = cv2.resize(
+        _build_top_safe_hud_mask(fh, fw, 32), (sw, sh), interpolation=cv2.INTER_NEAREST
+    )
+    valid_s = hud_s == 0
+    # 区分暖光日间/清晨翡翠浅海（092824 warm=0.551, 100657 warm=0.281）与冷夜青绿萤火草坪/海葵滩（warm≈0.02）。
+    warm_ctx = float(np.mean(((r - b) >= 18.0) & (r >= 70.0) & valid_s))
+    has_warm_emerald_ctx = warm_ctx >= 0.10
 
+    # 全时段蓝绿浅海：严格要求 H>=91 且 B-G>=1.0，彻底拒判冷夜偏绿草坪/管状海葵滩（H=83..89, B-G=-16..-1）。
     raw_teal = (
-        (hh >= 88)
+        (hh >= 91)
         & (hh <= 125)
         & (ss >= 145)
         & (vv >= 38)
         & (r_mx <= 0.36)
-        & ((b - g) >= -14.0)
+        & (bg_diff >= 1.0)
         & ((b - r) >= 40.0)
     )
-    raw_emerald = (
-        (hh >= 80)
-        & (hh <= 92)
-        & (ss >= 140)
-        & (vv >= 55)
-        & (r_mx <= 0.41)
-        & ((b - r) >= 42.0)
-        & ((g - r) >= 48.0)
-    )
-    raw = (raw_teal | raw_emerald).astype(np.uint8) * 255
+    if has_warm_emerald_ctx:
+        raw_emerald = (
+            (hh >= 80)
+            & (hh <= 92)
+            & (ss >= 140)
+            & (vv >= 110)
+            & (r_mx <= 0.41)
+            & ((b - r) >= 42.0)
+            & ((g - r) >= 48.0)
+        )
+        raw = (raw_teal | raw_emerald).astype(np.uint8) * 255
+    else:
+        raw = raw_teal.astype(np.uint8) * 255
     if not np.any(raw):
         return base.copy()
-    hud_s = cv2.resize(
-        _build_top_safe_hud_mask(fh, fw, 32), (sw, sh), interpolation=cv2.INTER_NEAREST
-    )
     raw[hud_s > 0] = 0
     raw = cv2.morphologyEx(
         raw, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
@@ -1069,6 +1078,12 @@ def segment_fish_water_candidates(
                 continue
         elif med_lap > 6.5:
             continue
+        elif (not has_warm_emerald_ctx) and base_dil is not None:
+            # 冷夜邻接深海的外扩区单独复核色相与蓝绿差，防止岸边青绿草坪借贴近深海混入鱼区。
+            ext_cm = cm & (~base_s)
+            if int(np.count_nonzero(ext_cm)) >= 120:
+                if float(np.median(hh[ext_cm])) < 91.0 or float(np.median(bg_diff[ext_cm])) < 2.0:
+                    continue
         keep[cm] = 255
     if not np.any(keep):
         return base.copy()
