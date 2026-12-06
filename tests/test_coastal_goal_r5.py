@@ -52,7 +52,8 @@ class TestCoastalGoalRound5(unittest.TestCase):
         cold_img[160:460, 760:1140] = (116, 120, 36)
         self.assertEqual(int(np.count_nonzero(cvmod.segment_open_ocean(cold_img))), 0)
 
-        # 实拍样本核验（若存在）
+        # 实拍样本核验（先执行已存在样本，有缺失时显式 skipTest 避免静默 PASS）
+        missing: list[str] = []
         dawn_p = _DS_DIR / "20261206_0626_dawn_cyan_beach_right_ocean.png"
         if dawn_p.is_file():
             dawn_bgr = _load_bgr(dawn_p)
@@ -60,11 +61,15 @@ class TestCoastalGoalRound5(unittest.TestCase):
             self.assertGreaterEqual(int(np.count_nonzero(dawn_oc)), 300_000)
             self.assertTrue(bool(rv.is_coastal_beach_scene(dawn_bgr)))
             self.assertEqual(int(np.count_nonzero(rv.segment_river_water(dawn_bgr))), 0)
+        else:
+            missing.append(dawn_p.name)
 
         p0650 = _CAP_DIR / "20261206-065014-148_water_inspect.png"
         if p0650.is_file():
             bgr0650 = _load_bgr(p0650)
             self.assertGreaterEqual(int(np.count_nonzero(cvmod.segment_open_ocean(bgr0650))), 89_000)
+        else:
+            missing.append(p0650.name)
 
         for name, check_zero_oc in (
             ("20261206-003516-073_s10c_cp2.png", True),
@@ -76,9 +81,15 @@ class TestCoastalGoalRound5(unittest.TestCase):
                 self.assertFalse(bool(rv.is_coastal_beach_scene(im)), name)
                 if check_zero_oc:
                     self.assertEqual(int(np.count_nonzero(cvmod.segment_open_ocean(im))), 0, name)
+            else:
+                missing.append(name)
         slope_p = _DS_DIR / "20261206_0604_incoming_call_grass_slope.png"
         if slope_p.is_file():
             self.assertFalse(bool(rv.is_coastal_beach_scene(_load_bgr(slope_p))))
+        else:
+            missing.append(slope_p.name)
+        if missing:
+            self.skipTest(f"missing private live capture(s): {', '.join(missing)}")
 
     def test_r5_2_warm_wooden_dock_pier_detection(self):
         import coastal_vision as cvmod
@@ -90,7 +101,8 @@ class TestCoastalGoalRound5(unittest.TestCase):
         hit_syn, _ = cvmod.detect_pier_ramp_or_dock(syn_dock)
         self.assertTrue(hit_syn, "expected warm golden-brown plank dock to be detected")
 
-        # 实拍木码头正样本
+        # 实拍木码头正样本（有缺失时在执行完已存在样本后显式 skipTest）
+        missing: list[str] = []
         for p in (
             _DS_DIR / "20261206_0642_warm_dawn_aisashani_wooden_dock.png",
             _DS_DIR / "20261206_0546_late_afternoon_cyan_ocean.png",
@@ -99,6 +111,8 @@ class TestCoastalGoalRound5(unittest.TestCase):
             if p.is_file():
                 ok_p, sc_p = cvmod.detect_pier_ramp_or_dock(_load_bgr(p))
                 self.assertTrue(ok_p, f"missed pier/dock on {p.name} (score={sc_p})")
+            else:
+                missing.append(p.name)
 
         # 实拍非木码头负样本必须 False
         for p in (
@@ -111,6 +125,10 @@ class TestCoastalGoalRound5(unittest.TestCase):
             if p.is_file():
                 ok_n, sc_n = cvmod.detect_pier_ramp_or_dock(_load_bgr(p))
                 self.assertFalse(ok_n, f"false pier hit on {p.name} (score={sc_n})")
+            else:
+                missing.append(p.name)
+        if missing:
+            self.skipTest(f"missing private live capture(s): {', '.join(missing)}")
 
     def test_r5_3_navigate_return_to_coast_exits_wooden_dock_to_east_beach(self):
         import coastal_patrol as cp

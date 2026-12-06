@@ -15,7 +15,7 @@ import time as wall_time
 from maa.custom_action import CustomAction
 
 from client_config import parse_custom_param
-from daily.catalog import resident_name_candidates
+import daily.catalog as _daily_catalog
 from registration import agent_action
 from task_control import task_time
 
@@ -159,7 +159,13 @@ def _navigate_to_anchor(runtime, config: RiverFishingConfig) -> None:
     from navigation.models import GameWindowClosed, NavigationError
     from task_control import TaskStopped
 
-    candidates = resident_name_candidates(config.nav_target) if config.nav_mode == "resident" else (config.nav_target,)
+    # 友邻 OCR 别名表随 PR #33 合入 daily.catalog；存在时自动启用，缺失时退回原名称以解耦两 PR。
+    candidates_fn = getattr(_daily_catalog, "resident_name_candidates", None)
+    candidates = (
+        tuple(candidates_fn(config.nav_target))
+        if config.nav_mode == "resident" and callable(candidates_fn)
+        else (config.nav_target,)
+    )
     primary, aliases = candidates[0], candidates[1:]
     runtime.log(f"【河流巡逻钓鱼】通过地图「{category}」前往河边锚点「{primary}」……")
     try:
@@ -170,7 +176,11 @@ def _navigate_to_anchor(runtime, config: RiverFishingConfig) -> None:
         if not tracked:
             runtime.log(f"【河流巡逻钓鱼】未能在地图「{category}」追踪到「{primary}」，尝试原地扫视找河。")
             return
-        ok = BeaconNavigator(runtime).navigate_to(primary, timeout_s=70.0, aliases=aliases)
+        nav = BeaconNavigator(runtime)
+        try:
+            ok = nav.navigate_to(primary, timeout_s=70.0, **({"aliases": aliases} if aliases else {}))
+        except TypeError:
+            ok = nav.navigate_to(primary, timeout_s=70.0)
     except (TaskStopped, GameWindowClosed):
         raise
     except NavigationError as err:

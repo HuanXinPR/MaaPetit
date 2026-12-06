@@ -371,7 +371,7 @@ class TestMonthlyCardAndBlockingPopupRecovery(unittest.TestCase):
         self.assertEqual(rt.clicked_boxes, [cancel_box])
 
     def test_dismiss_blocking_popup_rejects_modal_forbid_keywords_even_with_safe_prompt(self) -> None:
-        for forbid_kw in ("确认购买", "星琼", "消耗"):
+        for forbid_kw in ("确认购买", "充值", "消耗"):
             class _RoiOCRRuntime(_FakeRuntime):
                 def __init__(self, kw: str) -> None:
                     super().__init__(frames=["hud_rod"], ocr_by_frame={})
@@ -791,6 +791,148 @@ class TestMonthlyCardAndBlockingPopupRecovery(unittest.TestCase):
         ok_real, latest_real = dismiss_fishing_blocking_popup(rt_real, static_frame, max_steps=4)
         self.assertTrue(ok_real)
         self.assertIs(latest_real, cleared_frame)
+
+    def test_perform_safe_eat_overeat_cancel_suppresses_double_z_while_toast_fades(self) -> None:
+        cancel_box = (480, 460, 110, 38)
+        overeat_ocr = {
+            "modal": [
+                _FakeOCRHit("现在似乎还不是很饿，需要吃饭吗？"),
+                _FakeOCRHit("取消", box=cancel_box),
+            ],
+        }
+
+        class _ToastFV:
+            def __init__(self, states: dict[str, FoodStatus]) -> None:
+                self._states = states
+
+            def is_hud_visible(self, frame) -> bool:
+                return self._states[str(frame)].hud_visible
+
+            def inspect(self, frame) -> FoodStatus:
+                return self._states[str(frame)]
+
+        fv_states = _ToastFV(
+            {
+                "toast_on": FoodStatus(hud_visible=True, hunger_zero=False, food_configured=True, low_stamina_toast=True),
+                "modal": FoodStatus(hud_visible=False, hunger_zero=False, food_configured=False),
+                "toast_off": FoodStatus(hud_visible=True, hunger_zero=False, food_configured=True, low_stamina_toast=False),
+            }
+        )
+
+        # (a) 取消「还不是很饿」后旧低体力吐司先残留 1 帧再淡出 -> 等待消退返回 True，且全程仅按 1 次 Z。
+        rt_fade = _FakeRuntime(frames=["modal", "toast_on", "toast_off"], ocr_by_frame=overeat_ocr)
+        ok_f, eats_f, latest_f = perform_safe_eat(
+            rt_fade,
+            fv_states,
+            "toast_on",
+            max_attempts=2,
+            settle_timeout_s=1.0,
+            poll_interval_s=0.15,
+        )
+        self.assertTrue(ok_f)
+        self.assertEqual(eats_f, 0)
+        self.assertEqual(latest_f, "toast_off")
+        self.assertEqual(rt_fade.keys, [VK_Z])
+        self.assertEqual(rt_fade.clicked_boxes, [cancel_box])
+
+        # (b) 取消「还不是很饿」后旧吐司在冷却期内仍未淡出 -> 返回 False，但绝不触发二次按 Z！
+        rt_persist = _FakeRuntime(frames=["modal"] + ["toast_on"] * 12, ocr_by_frame=overeat_ocr)
+        ok_p, eats_p, latest_p = perform_safe_eat(
+            rt_persist,
+            fv_states,
+            "toast_on",
+            max_attempts=2,
+            settle_timeout_s=1.0,
+            poll_interval_s=0.30,
+        )
+        self.assertFalse(ok_p)
+        self.assertEqual(eats_p, 0)
+        self.assertEqual(latest_p, "toast_on")
+        self.assertEqual(rt_persist.keys, [VK_Z])
+        self.assertEqual(rt_persist.clicked_boxes, [cancel_box])
+
+    def test_ensure_fishing_rod_equipped_retry_presses_esc_only_when_tool_hidden(self) -> None:
+        from _support import ensure_runtime_stubs
+
+        ensure_runtime_stubs()
+
+        class _WaitOK:
+            succeeded = True
+
+            def wait(self):
+                return self
+
+        class _FakeCtrl:
+            def post_key_down(self, _vk):
+                return _WaitOK()
+
+            def post_move(self, _x, _y):
+                return _WaitOK()
+
+            def post_click_key(self, _vk):
+                return _WaitOK()
+
+        class _FakeAdapter:
+            def __init__(self) -> None:
+                self.controller = _FakeCtrl()
+                self.held: set[int] = set()
+
+            def check(self) -> None:
+                pass
+
+            def release_key(self, vk: int) -> None:
+                self.held.discard(vk)
+
+        def _run_case(*, tool_visible: bool) -> list[int]:
+            pressed: list[int] = []
+
+            class _RetryRT:
+                stopped = False
+
+                def __init__(self) -> None:
+                    self.controller = _FakeCtrl()
+
+                def capture(self):
+                    return np.zeros((16, 16, 3), dtype=np.uint8)
+
+                def sleep(self, _s: float) -> None:
+                    pass
+
+                def find_text(self, *_a, **_kw):
+                    return None
+
+                def press_key(self, key: int, *, post_delay: float = 0.0) -> bool:
+                    del post_delay
+                    pressed.append(int(key))
+                    return True
+
+                def log(self, *_a, **_kw) -> None:
+                    pass
+
+            class _RetryVision:
+                rod_action_ready = True
+                tool_tab_ready = True
+
+                def is_fishing_rod_equipped(self, _f) -> bool:
+                    return False
+
+                def is_tool_visible(self, _f) -> bool:
+                    return tool_visible
+
+                def find_wheel_rod_slot(self, _f):
+                    return None
+
+                def is_wheel_slot_highlighted(self, _f, _xy) -> bool:
+                    return False
+
+            ok = ensure_fishing_rod_equipped(_RetryRT(), _FakeAdapter(), _RetryVision(), max_attempts=2)
+            self.assertFalse(ok)
+            return pressed
+
+        # Tab 工具栏可见时重试不得误按 Esc（避免打开手机遮挡轮盘）。
+        self.assertEqual(_run_case(tool_visible=True), [])
+        # Tab 工具栏不可见时（可能被手机/弹窗遮挡）允许按 Esc (27) 清理一次。
+        self.assertEqual(_run_case(tool_visible=False), [27])
 
 
 if __name__ == "__main__":

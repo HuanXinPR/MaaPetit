@@ -61,15 +61,16 @@ class TestCoastalGoalRound7(unittest.TestCase):
         self.assertTrue(bool(rv.is_coastal_beach_scene(syn)))
         self.assertEqual(int(np.count_nonzero(rv.segment_river_water(syn))), 0)
 
-        # 实拍第 25 张样本 20261206_0809_noon_glare_seaweed_ocean.png（若存在）
+        # 实拍第 25 张样本 20261206_0809_noon_glare_seaweed_ocean.png（缺失时显式 skipTest，避免静默 PASS）
         p0809 = _find_capture("noon_glare_seaweed_ocean")
-        if p0809 is not None:
-            bgr = _load_bgr(p0809)
-            oc_r = cvmod.segment_open_ocean(bgr)
-            self.assertGreaterEqual(int(np.count_nonzero(oc_r)), 150_000)
-            self.assertEqual(cvmod.detect_ocean_side(bgr), "left")
-            self.assertTrue(bool(rv.is_coastal_beach_scene(bgr)))
-            self.assertEqual(int(np.count_nonzero(rv.segment_river_water(bgr))), 0)
+        if p0809 is None:
+            self.skipTest("missing private live capture: *noon_glare_seaweed_ocean*")
+        bgr = _load_bgr(p0809)
+        oc_r = cvmod.segment_open_ocean(bgr)
+        self.assertGreaterEqual(int(np.count_nonzero(oc_r)), 150_000)
+        self.assertEqual(cvmod.detect_ocean_side(bgr), "left")
+        self.assertTrue(bool(rv.is_coastal_beach_scene(bgr)))
+        self.assertEqual(int(np.count_nonzero(rv.segment_river_water(bgr))), 0)
 
     def test_r7_2_inland_green_grass_riverbank_still_blocked(self):
         import coastal_vision as cvmod
@@ -96,15 +97,22 @@ class TestCoastalGoalRound7(unittest.TestCase):
             "grass-dominated scene (day_grass_r >= warm_ctx) must stay blocked",
         )
 
-        # (c) 实拍暖光冬河与草坡悬崖（若存在）
+        # (c) 实拍暖光冬河与草坡悬崖（先执行已存在样本，缺失时显式 skipTest）
+        missing: list[str] = []
         pw = _find_capture("winter_river_diag")
         if pw is not None:
             im_w = _load_bgr(pw)
             self.assertEqual(int(np.count_nonzero(cvmod.segment_open_ocean(im_w))), 0)
             self.assertFalse(bool(rv.is_coastal_beach_scene(im_w)))
+        else:
+            missing.append("*winter_river_diag*")
         pg = _find_capture("0604_incoming_call_grass_slope")
         if pg is not None:
             self.assertFalse(bool(rv.is_coastal_beach_scene(_load_bgr(pg))))
+        else:
+            missing.append("*0604_incoming_call_grass_slope*")
+        if missing:
+            self.skipTest(f"missing private live capture(s): {', '.join(missing)}")
 
     def test_r7_3_shallow_seaweed_reef_beach_scene_gate(self):
         import river_vision as rv
@@ -149,11 +157,16 @@ class TestCoastalGoalRound7(unittest.TestCase):
         with mock.patch.object(rv, "segment_open_ocean", return_value=oc_33k):
             self.assertFalse(bool(rv.is_coastal_beach_scene(snow_reef)))
 
-        # 实拍草坡与冬雪河全部 False
+        # 实拍草坡与冬雪河全部 False（先执行已存在样本，缺失时显式 skipTest）
+        missing: list[str] = []
         for tag in ("0604_incoming_call_grass_slope", "s10e_cp2", "s9_cp6_river", "s9_cp7", "winter_river_diag"):
             p = _find_capture(tag)
             if p is not None:
                 self.assertFalse(bool(rv.is_coastal_beach_scene(_load_bgr(p))), p.name)
+            else:
+                missing.append(f"*{tag}*")
+        if missing:
+            self.skipTest(f"missing private live capture(s): {', '.join(missing)}")
 
     def test_r7_4_multiview_verify_reject_defers_watchdog_from_loop_start(self):
         cf_mod = _import_coastal_fishing()

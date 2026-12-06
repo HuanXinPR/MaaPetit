@@ -3110,20 +3110,8 @@ def detect_fish_shadows(
                     )
                 )
 
-    if use_yolo and int(np.count_nonzero(ocean_bool_nc)) >= 8000:
-        try:
-            from fish_onnx import detect_fish_onnx, merge_fish_shadows
-        except ImportError:
-            detect_fish_onnx = None
-            merge_fish_shadows = None
-        if detect_fish_onnx is not None and merge_fish_shadows is not None:
-            yolo_hits = detect_fish_onnx(
-                bgr,
-                water_mask=ocean,
-                max_y=max_y,
-                player_xy=player_xy,
-            )
-            candidates = merge_fish_shadows(candidates, yolo_hits, dist_px=42.0)
+    # 保留 `use_yolo` 参数签名以兼容既有调用方与单测（当前仓库未内置 ONNX 鱼影模型）。
+    del use_yolo
 
     # Prefer closer, well-positioned targets within castable range.
     candidates.sort(key=lambda c: c.dist_to_player - min(c.area_px, 1800) * 0.04)

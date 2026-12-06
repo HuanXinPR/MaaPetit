@@ -139,35 +139,36 @@ class TestCoastalGoalRound4(unittest.TestCase):
         self.assertIsNone(fv.detect_incoming_call_popup(np.zeros((720, 1280, 3), dtype=np.uint8)))
         self.assertIsNone(fv.detect_incoming_call_popup(np.zeros((60, 80, 3), dtype=np.uint8)))
 
-        # 实拍验证（若本机样本目录存在）
-        if _CALL_IMG_PATH.is_file():
-            call_bgr = cv2.imdecode(np.fromfile(str(_CALL_IMG_PATH), dtype=np.uint8), cv2.IMREAD_COLOR)
-            live_xy = fv.detect_incoming_call_popup(call_bgr)
-            self.assertIsNotNone(live_xy, "failed to detect live incoming call popup")
-            self.assertLessEqual(abs(live_xy[0] - 1146), 4, live_xy)
-            self.assertLessEqual(abs(live_xy[1] - 160), 4, live_xy)
-            self.assertFalse(bool(rv.is_coastal_beach_scene(call_bgr)))
+        # 实拍验证（缺失私有样本时显式 skipTest，避免静默 PASS）
+        if not _CALL_IMG_PATH.is_file():
+            self.skipTest(f"missing private live capture: {_CALL_IMG_PATH.name}")
+        call_bgr = cv2.imdecode(np.fromfile(str(_CALL_IMG_PATH), dtype=np.uint8), cv2.IMREAD_COLOR)
+        live_xy = fv.detect_incoming_call_popup(call_bgr)
+        self.assertIsNotNone(live_xy, "failed to detect live incoming call popup")
+        self.assertLessEqual(abs(live_xy[0] - 1146), 4, live_xy)
+        self.assertLessEqual(abs(live_xy[1] - 160), 4, live_xy)
+        self.assertFalse(bool(rv.is_coastal_beach_scene(call_bgr)))
 
-            # 同目录其余全部归档图 + 19 张回归矩阵图必须 0 误报
-            checked_neg = 0
-            for p in sorted(list(_DATASET_DIR.glob("*.png")) + list(_DATASET_DIR.glob("*.jpg"))):
-                if p.name == _CALL_IMG_PATH.name:
-                    continue
-                im = cv2.imdecode(np.fromfile(str(p), dtype=np.uint8), cv2.IMREAD_COLOR)
-                self.assertIsNone(fv.detect_incoming_call_popup(im), f"false positive on {p.name}")
+        # 同目录其余全部归档图 + 19 张回归矩阵图必须 0 误报
+        checked_neg = 0
+        for p in sorted(list(_DATASET_DIR.glob("*.png")) + list(_DATASET_DIR.glob("*.jpg"))):
+            if p.name == _CALL_IMG_PATH.name:
+                continue
+            im = cv2.imdecode(np.fromfile(str(p), dtype=np.uint8), cv2.IMREAD_COLOR)
+            self.assertIsNone(fv.detect_incoming_call_popup(im), f"false positive on {p.name}")
+            checked_neg += 1
+        cap_root = _DATASET_DIR.parent
+        for tok in (
+            "s10c_cp2", "s10e_cp2", "s9_cp6_river", "s9_cp7", "winter_river_diag",
+            "r5_cp5", "r6_s1_cp1", "r6_s1_cp2", "r5_cp4", "185000", "192734",
+            "180825", "175953", "s10_cp2", "s10_cp3", "s10c_cp1",
+        ):
+            matches = sorted(cap_root.glob(f"*{tok}*.png"))
+            if matches:
+                im = cv2.imdecode(np.fromfile(str(matches[-1]), dtype=np.uint8), cv2.IMREAD_COLOR)
+                self.assertIsNone(fv.detect_incoming_call_popup(im), f"false positive on {matches[-1].name}")
                 checked_neg += 1
-            cap_root = _DATASET_DIR.parent
-            for tok in (
-                "s10c_cp2", "s10e_cp2", "s9_cp6_river", "s9_cp7", "winter_river_diag",
-                "r5_cp5", "r6_s1_cp1", "r6_s1_cp2", "r5_cp4", "185000", "192734",
-                "180825", "175953", "s10_cp2", "s10_cp3", "s10c_cp1",
-            ):
-                matches = sorted(cap_root.glob(f"*{tok}*.png"))
-                if matches:
-                    im = cv2.imdecode(np.fromfile(str(matches[-1]), dtype=np.uint8), cv2.IMREAD_COLOR)
-                    self.assertIsNone(fv.detect_incoming_call_popup(im), f"false positive on {matches[-1].name}")
-                    checked_neg += 1
-            self.assertGreaterEqual(checked_neg, 5)
+        self.assertGreaterEqual(checked_neg, 5)
 
     def test_r4_2_ensure_fishing_rod_equipped_clears_call_and_reward_overlay(self):
         import fishing_vision as fv

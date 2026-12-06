@@ -73,15 +73,16 @@ class TestCoastalGoalRound6(unittest.TestCase):
             "green-grass riverbank (day_grass_r >= 0.05) must not expand into open ocean",
         )
 
-        # 实拍 0723 无雪清晨翡翠海样本（若存在）
+        # 实拍 0723 无雪清晨翡翠海样本（缺失时显式 skipTest，避免静默 PASS）
         p0723 = _DS_DIR / "20261206_0723_emerald_dawn_nosnow_beach_fish.png"
-        if p0723.is_file():
-            bgr = _load_bgr(p0723)
-            oc_real = cvmod.segment_open_ocean(bgr)
-            self.assertGreaterEqual(int(np.count_nonzero(oc_real)), 130_000)
-            self.assertEqual(cvmod.detect_ocean_side(bgr), "right")
-            self.assertTrue(bool(rv.is_coastal_beach_scene(bgr)))
-            self.assertEqual(int(np.count_nonzero(rv.segment_river_water(bgr))), 0)
+        if not p0723.is_file():
+            self.skipTest(f"missing private live capture: {p0723.name}")
+        bgr = _load_bgr(p0723)
+        oc_real = cvmod.segment_open_ocean(bgr)
+        self.assertGreaterEqual(int(np.count_nonzero(oc_real)), 130_000)
+        self.assertEqual(cvmod.detect_ocean_side(bgr), "right")
+        self.assertTrue(bool(rv.is_coastal_beach_scene(bgr)))
+        self.assertEqual(int(np.count_nonzero(rv.segment_river_water(bgr))), 0)
 
     def test_r6_2_emerald_fish_shadow_recall_and_blue_ocean_no_regression(self):
         import coastal_vision as cvmod
@@ -97,7 +98,8 @@ class TestCoastalGoalRound6(unittest.TestCase):
             f"unexpected fish centroids: {[(f.cx, f.cy, f.area_px) for f in fishes_syn]}",
         )
 
-        # 实拍 0723 翡翠海大鱼影 (1051.4, 224.5)
+        # 实拍 0723 翡翠海大鱼影 (1051.4, 224.5) + 蓝海历史样本（先执行已存在样本，缺失时显式 skipTest）
+        missing: list[str] = []
         p0723 = _DS_DIR / "20261206_0723_emerald_dawn_nosnow_beach_fish.png"
         if p0723.is_file():
             bgr = _load_bgr(p0723)
@@ -111,6 +113,8 @@ class TestCoastalGoalRound6(unittest.TestCase):
                 ),
                 f"expected 0723 fish near (1051, 225) area>=500, got {[(f.cx, f.cy, f.area_px) for f in fishes_real]}",
             )
+        else:
+            missing.append(p0723.name)
 
         # 蓝海历史样本鱼影数 0 退化
         for tag in ("r5_cp4", "192734", "175953"):
@@ -120,6 +124,10 @@ class TestCoastalGoalRound6(unittest.TestCase):
                 oc_b = cvmod.segment_open_ocean(bgr_b)
                 fishes_b = cvmod.detect_fish_shadows(bgr_b, ocean_mask=oc_b, use_yolo=False)
                 self.assertGreaterEqual(len(fishes_b), 1, f"blue-ocean fish recall regressed on {p.name}")
+            else:
+                missing.append(f"*{tag}*")
+        if missing:
+            self.skipTest(f"missing private live capture(s): {', '.join(missing)}")
 
     def test_r6_3_navigate_return_to_coast_skips_beacon_at_shoreline(self):
         import coastal_patrol as cp

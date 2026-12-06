@@ -61,7 +61,7 @@ class TestCoastalGoalRound8(unittest.TestCase):
             nav = bn.BeaconNavigator.__new__(bn.BeaconNavigator)
             nav.runtime = _RT()
             nav._beacon_tpl = np.ones((12, 12), dtype=np.uint8)
-            nav._matches_target = lambda _img, _names: (
+            nav.detect_target_interact = lambda _img, _target: (
                 match_target_at is not None and t_cap["n"] >= match_target_at
             )
             nav.detect_beacon = lambda _img: (640.0, 360.0, 0.9)

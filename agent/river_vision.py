@@ -848,17 +848,9 @@ def detect_river_fish_shadows(
     candidates: list[FishShadow] = []
 
     # 分支 1：白天 / 黄昏 / 冬季绿水 / 月光暗色河鱼（相对局部水面压暗且色相向冷青/藏青偏移）。
-    # 冬季/暖光绿水（med_h < 68）中，若可选 YOLO 模型已就绪，优先由 YOLO 承担暗色河鱼检出
-    # （实测 12/12 真鱼命中且彻底排除河堤/踏脚石暗绿倒影误抛竿）；无模型或 use_yolo=False 时回退纯 OpenCV。
+    # 保留 `use_yolo` 参数签名以兼容既有调用方与单测（当前仓库仅走纯 OpenCV 路径）。
+    del use_yolo
     is_green_river = med_h < 68.0
-    yolo_ready = False
-    if use_yolo:
-        try:
-            from fish_onnx import is_fish_onnx_available
-
-            yolo_ready = bool(is_fish_onnx_available())
-        except ImportError:
-            yolo_ready = False
 
     min_ds = 12.0 if is_green_river else 6.0
     search1 = (ds >= min_ds) & (hud == 0)
@@ -871,9 +863,9 @@ def detect_river_fish_shadows(
     g_drop = bg_g - g
     g_rel = g_drop / np.maximum(bg_g, 1.0)
     h_shift = hh - bg_h
-    run_cv_green_dark = is_green_river and not yolo_ready
+    run_cv_green_dark = is_green_river
     if run_cv_green_dark:
-        # 无 ONNX 模型降级路径：冬季翠绿/暖光橄榄绿河水要求强压暗与冷青偏移，配合上半环校验排除倒影。
+        # 冬季翠绿/暖光橄榄绿河水要求强压暗与冷青偏移，配合上半环校验排除河堤/踏脚石倒影。
         dark_px = (
             search1
             & (g_drop >= 28.0)
@@ -1047,28 +1039,6 @@ def detect_river_fish_shadows(
                         dist_to_player=float(np.hypot(cx - px0, cy - py0)),
                     )
                 )
-
-    # 分支 4（可选互补）：内置 cv2.dnn 推理鱼影 ONNX（模型缺失时零开销返回 []），
-    # 显著提升冬季绿河/暖光黄昏/鱼群/贴岸大鱼召回率并抑制踏脚石阴影误报。
-    if use_yolo:
-        try:
-            from fish_onnx import detect_fish_onnx, merge_fish_shadows
-        except ImportError:
-            detect_fish_onnx = None
-            merge_fish_shadows = None
-        if detect_fish_onnx is not None and merge_fish_shadows is not None:
-            yolo_hits = detect_fish_onnx(
-                work_bgr,
-                water_mask=water,
-                conf=0.38,
-                min_y=95,
-                max_y=max_y,
-                margin_x=32,
-                water_pad_px=15,
-                min_box_water_ratio=0.22,
-                player_xy=player_xy,
-            )
-            candidates = merge_fish_shadows(candidates, yolo_hits, dist_px=42.0)
 
     candidates.sort(key=lambda c: c.dist_to_player - min(c.area_px, 1800) * 0.04)
     return candidates

@@ -439,7 +439,7 @@ class TestFishingHardeningAndPRInvariants(unittest.TestCase):
         self.assertEqual(events[-1], ("ku", events[0][1]))
 
     def test_bazaar_same_other_cast_and_river_onnx_optional_and_ocean_sanity(self) -> None:
-        """Verify bazaar 120px proximity dedupe, river_vision graceful ImportError without fish_onnx, and ocean sanity."""
+        """Verify bazaar 120px proximity dedupe, river_vision accepts use_yolo without importing ghost fish_onnx, and ocean sanity."""
         from action import bazaar_bridge_fishing as bbf
 
         c1 = SimpleNamespace(kind="bobber", cx=500.0, cy=300.0)
@@ -453,7 +453,7 @@ class TestFishingHardeningAndPRInvariants(unittest.TestCase):
         if not hasattr(cv_mod.cv2, "cvtColor"):
             self.skipTest("requires real OpenCV runtime")
 
-        # river_vision exercises try/except ImportError and still returns OpenCV river fish without fish_onnx.
+        # river_vision keeps `use_yolo` parameter compatibility without attempting per-frame ghost `fish_onnx` import.
         orig_import = builtins.__import__
         onnx_attempted = {"n": 0}
 
@@ -469,10 +469,10 @@ class TestFishingHardeningAndPRInvariants(unittest.TestCase):
         riv_mask = rv_mod.segment_river_water(riv_frame)
         with mock.patch.object(builtins, "__import__", side_effect=_block_onnx):
             riv_fishes = rv_mod.detect_river_fish_shadows(riv_frame, water_mask=riv_mask, use_yolo=True)
-        self.assertGreaterEqual(onnx_attempted["n"], 1)
+        self.assertEqual(onnx_attempted["n"], 0)
         self.assertTrue(
             any(abs(f.cx - 320) <= 20 and abs(f.cy - 330) <= 20 for f in riv_fishes),
-            f"OpenCV fallback fish missed when fish_onnx absent: {riv_fishes}",
+            f"OpenCV river fish missed when use_yolo=True: {riv_fishes}",
         )
 
         # Day/night ocean vs dark plaza negative (ported from split PR scope).
@@ -883,6 +883,108 @@ class TestFishingHardeningAndPRInvariants(unittest.TestCase):
         self.assertEqual(res.outcome, "stopped")
         self.assertEqual([k for _, k in adapter.events], ["down", "up"])
         self.assertNotIn(0, adapter.buttons)
+
+    def test_detect_red_line_sunset_high_v_min_165_and_reel_loop_caches_illuminant_and_reticle(self) -> None:
+        """Strong sunset accepts dim cool-mixed red line (V=172), rejects pink foam (V=138),
+        and run_reel_loop caches illuminant_est (~2s) without duplicate per-frame detect_reticle."""
+        import illuminant as ill
+
+        if hasattr(fv_mod.cv2, "cvtColor"):
+            # 1. 强橘红日落背景（R/B≈3.0, R-G=89）：保留偏暗冷混红线 (H=170, S=145, V=172)，拦截粉紫浪花 (V=138)。
+            sunset_bg = np.full((720, 1280, 3), (58, 86, 175), dtype=np.uint8)
+            est = ill.estimate_scene_illuminant(sunset_bg)
+            self.assertTrue(est.is_strong_sunset)
+            foam = sunset_bg.copy()
+            fv_mod.cv2.line(foam, (380, 380), (620, 390), (112, 74, 138), 2)
+            self.assertIsNone(fv_mod.FishingVision.detect_red_line(foam, illuminant_est=est))
+
+            dim_red = sunset_bg.copy()
+            dim_bgr = tuple(
+                int(x)
+                for x in fv_mod.cv2.cvtColor(np.uint8([[[170, 145, 172]]]), fv_mod.cv2.COLOR_HSV2BGR)[0, 0]
+            )
+            fv_mod.cv2.line(dim_red, (420, 260), (640, 340), dim_bgr, thickness=3)
+            self.assertIsNotNone(fv_mod.FishingVision.detect_red_line(dim_red, illuminant_est=est))
+
+            # 传入 cached illuminant_est 时不得再次调用 estimate_scene_illuminant。
+            with mock.patch.object(ill, "estimate_scene_illuminant", side_effect=AssertionError("should not recompute")):
+                self.assertIsNotNone(fv_mod.FishingVision.detect_red_line(dim_red, illuminant_est=est))
+
+        # 2. run_reel_loop 按 ~2s 缓存 illuminant_est，且同帧 not red_active 时 detect_reticle 仅调 1 次。
+        adapter = _FakeClockAdapter()
+        frames_seen: list[object] = []
+        reticle_per_frame: dict[int, int] = {}
+        seen_illums: list[object] = []
+
+        def _cap():
+            f = np.zeros((32, 32, 3), dtype=np.uint8)
+            frames_seen.append(f)
+            return f
+
+        def _slp(sec: float) -> bool:
+            adapter.now += sec
+            return True
+
+        def _det_ret(f):
+            fid = id(f)
+            reticle_per_frame[fid] = reticle_per_frame.get(fid, 0) + 1
+            return None
+
+        def _det_red(_f, region=None, illuminant_est=None):
+            del region
+            seen_illums.append(illuminant_est)
+            return None
+
+        vis = SimpleNamespace(
+            tool_tab_ready=True,
+            is_tool_visible=lambda _f: adapter.now >= 4.2,
+            detect_red_line=_det_red,
+        )
+        fake_est = ill.IlluminantEstimate((120.0, 120.0, 120.0), (120.0, 120.0, 120.0), "neutral", 0.0, False)
+        with mock.patch.object(ill, "estimate_scene_illuminant", return_value=fake_est) as m_illum:
+            res = fv_mod.run_reel_loop(
+                adapter,
+                vis,
+                capture_frame=_cap,
+                sleep_fn=_slp,
+                is_stopped=lambda: False,
+                now_fn=lambda: adapter.now,
+                detect_reticle=_det_ret,
+                reel_timeout=8.0,
+                initial_lift_s=0.0,
+                hdr_guard=True,
+                heartbeat_hold_s=0.40,
+                heartbeat_release_s=0.045,
+            )
+        self.assertEqual(res.outcome, "caught")
+        # ~4.2s 内约 60+ 帧 detect_red_line，但光源估计按 2.0s 刷新仅应调用 2~3 次。
+        self.assertGreater(len(seen_illums), 20)
+        self.assertTrue(all(x is fake_est for x in seen_illums))
+        self.assertLessEqual(m_illum.call_count, 3)
+        self.assertGreaterEqual(m_illum.call_count, 2)
+        # 任意单帧不得重复调用 detect_reticle。
+        self.assertTrue(reticle_per_frame)
+        self.assertEqual(max(reticle_per_frame.values()), 1)
+
+    def test_detect_bite_warm_sand_no_unconditional_full_res_fallback(self) -> None:
+        """Large sunlit warm sand without a near-threshold 0.5x peak must NOT run full-res crop matchTemplate."""
+        if not hasattr(fv_mod.cv2, "matchTemplate"):
+            self.skipTest("requires real OpenCV runtime")
+        vision = fv_mod.FishingVision()
+        if not vision.bite_ready:
+            self.skipTest("requires bite_icon.png resource")
+
+        # 1. 中等暖色日落沙滩 (BGR=70,130,185: 命中旧 158/115/48/22，但被恢复后的严格 200/150/65/35 零成本早退)。
+        warm_sand = np.full((720, 1280, 3), (70, 130, 185), dtype=np.uint8)
+        with mock.patch.object(vision, "_match_bite_in_crop", wraps=vision._match_bite_in_crop) as m_match:
+            self.assertIsNone(vision.detect_bite(warm_sand))
+        self.assertEqual(m_match.call_count, 0)
+
+        # 2. 极亮金沙铺满全屏（>20% 进 0.5x 金字塔分支）且无候选峰 -> 绝不回退全分辨率 _match_bite_in_crop。
+        bright_gold = np.full((720, 1280, 3), (90, 190, 240), dtype=np.uint8)
+        with mock.patch.object(vision, "_match_bite_in_crop", wraps=vision._match_bite_in_crop) as m_match:
+            self.assertIsNone(vision.detect_bite(bright_gold))
+        self.assertEqual(m_match.call_count, 0)
 
 
 if __name__ == "__main__":
