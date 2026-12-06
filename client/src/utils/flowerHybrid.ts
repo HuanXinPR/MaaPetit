@@ -207,7 +207,7 @@ export const FLOWER_FAMILIES: readonly FlowerFamilyDef[] = [
   { id: 'bellflower', name: '风铃草', category: 'starsea' },
   { id: 'violet', name: '紫罗兰', category: 'starsea' },
   { id: 'canna', name: '美人蕉', category: 'starsea' },
-  { id: 'portulaca', name: '马齿苋', category: 'starsea' },
+  { id: 'portulaca', name: '大花马齿苋', category: 'starsea' },
   { id: 'agapanthus', name: '百子莲', category: 'starsea' },
   { id: 'winter_adonis', name: '冰凌花', category: 'seasonal' },
 ];
@@ -231,8 +231,9 @@ const FAMILY_COLOR_NAMES: Partial<Record<FlowerFamilyId, Partial<Record<FlowerCo
   bellflower: { coral: '浅粉', sky_blue: '淡蓝', rose_pink: '绯粉', starlace: '星漫' },
   amaryllis: { orange: '橘' },
   winter_adonis: { sky_blue: '浅蓝' },
-  agapanthus: { baby_blue: '摇篮' },
-  violet: { fuchsia: '嫣红', primrose: '鹅黄', twilight: '嫣夜' },
+  agapanthus: { baby_blue: '摇蓝' },
+  portulaca: { sunset: '绮霞' },
+  violet: { fuchsia: '嫣红', primrose: '鹅黄', twilight: '嫣夜', black_velvet: '雾绒' },
 };
 
 const COLOR_NAMES: Record<FlowerColorId, string> = {
@@ -316,9 +317,9 @@ export const COLOR_SWATCHES: Record<FlowerColorId, { bg: string; fg: string; acc
 };
 
 const RAW_RECIPES: ReadonlyArray<[FlowerFamilyId, FlowerColorId, FlowerColorId, FlowerColorId]> = [
-  ['daisy', 'white', 'yellow', 'champagne'],
+  ['daisy', 'white', 'yellow', 'pastel_pink'],
   ['daisy', 'teal', 'teal', 'lime'],
-  ['daisy', 'champagne', 'lime', 'deep_violet'],
+  ['daisy', 'pastel_pink', 'lime', 'deep_violet'],
 
   ['moon_rose', 'pink', 'blue', 'mauve'],
   ['moon_rose', 'teal', 'teal', 'cream'],
@@ -420,7 +421,8 @@ const EN_FAMILY_COLOR_NAMES: Partial<Record<FlowerFamilyId, Partial<Record<Flowe
   amaryllis: { orange: 'Tangerine' },
   winter_adonis: { sky_blue: 'Ice Blue' },
   agapanthus: { baby_blue: 'Cradle Blue' },
-  violet: { fuchsia: 'Fuchsia', primrose: 'Primrose', twilight: 'Twilight' },
+  portulaca: { sunset: 'Rosy Sunset' },
+  violet: { fuchsia: 'Fuchsia', primrose: 'Primrose', twilight: 'Twilight', black_velvet: 'Mist Velvet' },
 };
 
 const EN_COLOR_NAMES: Record<FlowerColorId, string> = {
@@ -491,6 +493,9 @@ export function getColorName(family: FlowerFamilyId, color: FlowerColorId): stri
 export function getFlowerDisplayName(family: FlowerFamilyId, color: FlowerColorId): string {
   if (!isZhLocale()) {
     return `${getColorName(family, color)} ${getFamilyName(family)}`;
+  }
+  if (family === 'violet' && color === 'purple') {
+    return getFamilyDef(family).name;
   }
   return `${getColorName(family, color)}${getFamilyDef(family).name}`;
 }

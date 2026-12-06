@@ -15,8 +15,12 @@ class PeriodicSchedule:
         self.epoch = now
         self.next_check = dict.fromkeys(intervals, now)
 
-    def due(self, now):
-        return [name for name, deadline in self.next_check.items() if now >= deadline]
+    def due(self, now, *, coalesce_window: float = 0.0):
+        ready = [name for name, deadline in self.next_check.items() if now >= deadline]
+        if not ready or coalesce_window <= 0.0:
+            return ready
+        cutoff = now + float(coalesce_window)
+        return [name for name, deadline in self.next_check.items() if deadline <= cutoff]
 
     def checked(self, name, now, *, acted=False):
         if acted:

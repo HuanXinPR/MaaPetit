@@ -10,8 +10,13 @@ from .runtime import FULL_ROI, OCRHit
 EXIT_DIALOG_KEYWORDS = ("退出游戏", "返回登录", "确定退出", "离开游戏")
 CANCEL_KEYWORDS = ("取消", "继续游戏", "返回")
 POPUP_DISMISS_KEYWORDS = (
+    "点击任意处领取奖励",
+    "点击任意位置领取奖励",
+    "点击任意处领取",
+    "点击屏幕领取",
     "点击空白处继续",
     "点击任意位置继续",
+    "点击任意处继续",
     "点击屏幕继续",
     "点击继续",
     "我知道了",
@@ -86,7 +91,17 @@ class GameUI:
                         # Avoid clicking makeup sign-in or destructive buttons.
                         if any(danger in hit.text for danger in ("补签", "购买", "充值", "退出")):
                             continue
-                        if kw in ("点击空白处继续", "点击任意位置继续", "点击屏幕继续", "点击继续"):
+                        if kw in (
+                            "点击任意处领取奖励",
+                            "点击任意位置领取奖励",
+                            "点击任意处领取",
+                            "点击屏幕领取",
+                            "点击空白处继续",
+                            "点击任意位置继续",
+                            "点击任意处继续",
+                            "点击屏幕继续",
+                            "点击继续",
+                        ):
                             self.runtime.click(*SAFE_EMPTY_POINT, post_delay=0.55)
                         else:
                             self.runtime.click_box(hit.box, post_delay=0.55)
@@ -166,7 +181,7 @@ class GameUI:
         if hit is not None:
             return True
         # Phone desktop may have a second page; try one horizontal swipe.
-        self.runtime.swipe(960, 360, 320, 360, duration_ms=350, post_delay=0.6)
+        self.runtime.swipe(960, 360, 320, 360, duration_ms=350, end_hold_ms=0, post_delay=0.6)
         return self.runtime.click_text(labels, post_delay=post_delay) is not None
 
     def close_page(self, steps: int = 1) -> None:

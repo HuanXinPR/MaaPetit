@@ -355,6 +355,66 @@
           }
         }
       ]
+    },
+    "AssistFootprints": {
+      "type": "switch",
+      "label": "足迹手册自动领取",
+      "description": "手动打开足迹手册时自动领取可见的常驻卡片与每日绕圈奖励，领完留在当前页面不强制关闭。",
+      "default_case": "No",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "开启",
+          "pipeline_override": {
+            "MaaPetit_Assist_Footprints": {
+              "custom_action_param": {
+                "value": true
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "关闭",
+          "pipeline_override": {
+            "MaaPetit_Assist_Footprints": {
+              "custom_action_param": {
+                "value": false
+              }
+            }
+          }
+        }
+      ]
+    },
+    "AssistEncyclopedia": {
+      "type": "switch",
+      "label": "万象收藏自动领取",
+      "description": "手动打开万象收藏或分类子页时自动领取带橙色礼物角标的收集度与分类奖励，领完不强制关闭页面。",
+      "default_case": "No",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "开启",
+          "pipeline_override": {
+            "MaaPetit_Assist_Encyclopedia": {
+              "custom_action_param": {
+                "value": true
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "关闭",
+          "pipeline_override": {
+            "MaaPetit_Assist_Encyclopedia": {
+              "custom_action_param": {
+                "value": false
+              }
+            }
+          }
+        }
+      ]
     }
   }
 }

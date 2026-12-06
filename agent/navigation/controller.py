@@ -665,8 +665,9 @@ class ForegroundInput:
         self,
         begin: tuple[int, int],
         end: tuple[int, int],
-        duration_ms: int = 350,
+        duration_ms: int = 160,
         *,
+        end_hold_ms: int = 0,
         ref_size: tuple[int, int] = (1280, 720),
     ) -> bool:
         """Send a bounded background drag; pure `PostMessageW` (zero Hook/cursor borrow) under `auto`/`background`."""
@@ -682,9 +683,11 @@ class ForegroundInput:
         if c0 is None or c1 is None:
             return False
         lp0, sx0, sy0, cx0, cy0 = c0
-        _, sx1, sy1, cx1, cy1 = c1
-        duration_s = max(0.12, min(1.5, float(duration_ms or 350) / 1000.0))
-        steps = max(8, min(30, round(duration_s / 0.02)))
+        lp1, sx1, sy1, cx1, cy1 = c1
+        duration_s = max(0.08, min(1.5, float(duration_ms or 160) / 1000.0))
+        hold_s = max(0.0, min(1.0, float(end_hold_ms or 0) / 1000.0))
+        use_eased = hold_s > 0.0
+        dist_px = ((end[0] - begin[0]) ** 2 + (end[1] - begin[1]) ** 2) ** 0.5
         last_lp = lp0
         if pure_bg:
             pressed = False
@@ -699,55 +702,150 @@ class ForegroundInput:
                 return False
             pressed = True
             try:
-                for step in range(1, steps + 1):
-                    if self.stopped() or not self.capturable():
-                        return False
-                    ratio = step / steps
-                    cx = round(cx0 + (cx1 - cx0) * ratio)
-                    cy = round(cy0 + (cy1 - cy0) * ratio)
+                def _move_pure_bg(cx: int, cy: int) -> bool:
+                    nonlocal last_lp
                     last_lp = ((cy & 0xFFFF) << 16) | (cx & 0xFFFF)
-                    if not self.user32.PostMessageW(self.hwnd, _WM_MOUSEMOVE, self._bg_wparam_buttons() | _MK_LBUTTON, last_lp):
+                    if not self.user32.PostMessageW(
+                        self.hwnd, _WM_MOUSEMOVE, self._bg_wparam_buttons() | _MK_LBUTTON, last_lp
+                    ):
                         return False
                     self._bg_cursor_xy = (cx, cy)
-                    wall_time.sleep(duration_s / steps)
-                wall_time.sleep(0.02)
-                return not self.stopped()
+                    return True
+
+                start_cx, start_cy = cx0, cy0
+                if use_eased and dist_px >= 40.0:
+                    prime_frac = min(14.0, dist_px * 0.10) / dist_px
+                    start_cx = round(cx0 + (cx1 - cx0) * prime_frac)
+                    start_cy = round(cy0 + (cy1 - cy0) * prime_frac)
+                    if not _move_pure_bg(start_cx, start_cy):
+                        return False
+                    wall_time.sleep(0.014)
+
+                step_interval = 0.014
+                t0 = wall_time.monotonic()
+                last_c = (start_cx, start_cy)
+                while True:
+                    if self.stopped() or not self.capturable():
+                        return False
+                    elapsed = wall_time.monotonic() - t0
+                    if elapsed <= 0.0:
+                        wall_time.sleep(min(step_interval, duration_s))
+                        continue
+                    u = min(1.0, elapsed / duration_s)
+                    ratio = (1.0 - (1.0 - u) ** 3) if use_eased else u
+                    cx = round(start_cx + (cx1 - start_cx) * ratio)
+                    cy = round(start_cy + (cy1 - start_cy) * ratio)
+                    if (cx, cy) != last_c or u >= 1.0:
+                        if not _move_pure_bg(cx, cy):
+                            return False
+                        last_c = (cx, cy)
+                    if u >= 1.0:
+                        break
+                    remaining = duration_s - (wall_time.monotonic() - t0)
+                    if remaining > 0.0:
+                        wall_time.sleep(min(step_interval, remaining))
+
+                if last_lp != lp1 and not _move_pure_bg(cx1, cy1):
+                    return False
+
+                if hold_s > 0.0:
+                    hold_deadline = wall_time.monotonic() + hold_s
+                    while True:
+                        if self.stopped() or not self.capturable():
+                            return False
+                        remaining = hold_deadline - wall_time.monotonic()
+                        if remaining <= 0.0:
+                            break
+                        wall_time.sleep(min(0.025, remaining))
+                else:
+                    wall_time.sleep(0.02)
+                alive_before = bool(self.user32.IsWindow(self.hwnd))
+                ok_up = self._post_bg_left_up(last_lp)
+                pressed = False
+                return alive_before and ok_up and not self.stopped()
             finally:
-                if pressed and self.user32.IsWindow(self.hwnd):
-                    self.user32.PostMessageW(self.hwnd, _WM_LBUTTONUP, self._bg_wparam_buttons(), last_lp)
+                if pressed:
+                    self._post_bg_left_up(last_lp)
         if not self._wake_background_window():
             return False
         pressed = False
-        with self._borrowed_cursor(sx0, sy0, enabled=True, lease_ms=450) as cursor_lease:
+        with self._borrowed_cursor(sx0, sy0, enabled=True, lease_ms=500) as cursor_lease:
             if not cursor_lease:
                 return False
             wall_time.sleep(0.002)
             if not self._send_window_message(_WM_MOUSEMOVE, 0, lp0, "后台拖动起点", allow_post_fallback=True):
                 return False
-            wall_time.sleep(0.025)
+            wall_time.sleep(0.02)
             if not self._send_window_message(_WM_LBUTTONDOWN, _MK_LBUTTON, lp0, "后台拖动按下"):
                 return False
             pressed = True
             try:
-                wall_time.sleep(0.02)
-                for step in range(1, steps + 1):
-                    if self.stopped() or not self.capturable():
-                        return False
-                    ratio = step / steps
-                    cx = round(cx0 + (cx1 - cx0) * ratio)
-                    cy = round(cy0 + (cy1 - cy0) * ratio)
-                    sx = round(sx0 + (sx1 - sx0) * ratio)
-                    sy = round(sy0 + (sy1 - sy0) * ratio)
+                wall_time.sleep(0.015)
+
+                def _move_bg(cx: int, cy: int, sx: int, sy: int) -> bool:
+                    nonlocal last_lp
                     if not self._screen_point_clickable(sx, sy, margin_px=2, check_work_area=True):
                         return False
                     last_lp = ((cy & 0xFFFF) << 16) | (cx & 0xFFFF)
-                    cursor_lease.renew(350)
+                    cursor_lease.renew(400)
                     with self._per_monitor_dpi():
                         self.user32.SetCursorPos(sx, sy)
-                    if not self._send_window_message(_WM_MOUSEMOVE, _MK_LBUTTON, last_lp, "后台拖动轨迹", allow_post_fallback=True):
+                    return self._send_window_message(
+                        _WM_MOUSEMOVE, _MK_LBUTTON, last_lp, "后台拖动轨迹", allow_post_fallback=True
+                    )
+
+                start_cx, start_cy, start_sx, start_sy = cx0, cy0, sx0, sy0
+                if use_eased and dist_px >= 40.0:
+                    prime_frac = min(14.0, dist_px * 0.10) / dist_px
+                    start_cx = round(cx0 + (cx1 - cx0) * prime_frac)
+                    start_cy = round(cy0 + (cy1 - cy0) * prime_frac)
+                    start_sx = round(sx0 + (sx1 - sx0) * prime_frac)
+                    start_sy = round(sy0 + (sy1 - sy0) * prime_frac)
+                    if not _move_bg(start_cx, start_cy, start_sx, start_sy):
                         return False
-                    wall_time.sleep(duration_s / steps)
-                wall_time.sleep(0.03)
+                    wall_time.sleep(0.014)
+
+                step_interval = 0.014
+                t0 = wall_time.monotonic()
+                last_c = (start_cx, start_cy)
+                while True:
+                    if self.stopped() or not self.capturable():
+                        return False
+                    elapsed = wall_time.monotonic() - t0
+                    if elapsed <= 0.0:
+                        wall_time.sleep(min(step_interval, duration_s))
+                        continue
+                    u = min(1.0, elapsed / duration_s)
+                    ratio = (1.0 - (1.0 - u) ** 3) if use_eased else u
+                    cx = round(start_cx + (cx1 - start_cx) * ratio)
+                    cy = round(start_cy + (cy1 - start_cy) * ratio)
+                    sx = round(start_sx + (sx1 - start_sx) * ratio)
+                    sy = round(start_sy + (sy1 - start_sy) * ratio)
+                    if (cx, cy) != last_c or u >= 1.0:
+                        if not _move_bg(cx, cy, sx, sy):
+                            return False
+                        last_c = (cx, cy)
+                    if u >= 1.0:
+                        break
+                    remaining = duration_s - (wall_time.monotonic() - t0)
+                    if remaining > 0.0:
+                        wall_time.sleep(min(step_interval, remaining))
+
+                if last_lp != lp1 and not _move_bg(cx1, cy1, sx1, sy1):
+                    return False
+
+                if hold_s > 0.0:
+                    hold_deadline = wall_time.monotonic() + hold_s
+                    while True:
+                        if self.stopped() or not self.capturable():
+                            return False
+                        cursor_lease.renew(400)
+                        remaining = hold_deadline - wall_time.monotonic()
+                        if remaining <= 0.0:
+                            break
+                        wall_time.sleep(min(0.025, remaining))
+                else:
+                    wall_time.sleep(0.03)
                 return not self.stopped()
             finally:
                 if pressed:
@@ -763,6 +861,8 @@ class ForegroundInput:
         dx: int,
         dy: int,
         *,
+        steps: int = 1,
+        step_interval: float = 0.025,
         ref_size: tuple[int, int] = (1280, 720),
     ) -> bool:
         """Send WM_MOUSEWHEEL in background; pure `PostMessageW` (zero Hook/cursor borrow) under `auto`/`background`."""
@@ -776,6 +876,8 @@ class ForegroundInput:
             return False
         lparam, screen_x, screen_y, cx, cy = coords
         screen_lparam = ((screen_y & 0xFFFF) << 16) | (screen_x & 0xFFFF)
+        repeat = max(1, min(12, int(steps or 1)))
+        gap = max(0.0, min(0.2, float(step_interval)))
         if pure_bg:
             self._bg_post_focus_burst()
             if not self.user32.PostMessageW(self.hwnd, _WM_MOUSEMOVE, self._bg_wparam_buttons(), lparam):
@@ -785,33 +887,45 @@ class ForegroundInput:
             if dy or dx:
                 # 紧贴滚轮消息前补发焦点 burst，避免跨帧悬停等待后丢失内部焦点。
                 self._bg_post_focus_burst()
-            if dy:
-                delta_y = max(-32768, min(32767, round(dy)))
-                if not self.user32.PostMessageW(self.hwnd, _WM_MOUSEWHEEL, (delta_y & 0xFFFF) << 16, screen_lparam):
+            for idx in range(repeat):
+                if self.stopped() or not self.capturable():
                     return False
-            if dx:
-                delta_x = max(-32768, min(32767, round(dx)))
-                if not self.user32.PostMessageW(self.hwnd, _WM_MOUSEHWHEEL, (delta_x & 0xFFFF) << 16, screen_lparam):
-                    return False
+                if dy:
+                    delta_y = max(-32768, min(32767, round(dy)))
+                    if not self.user32.PostMessageW(self.hwnd, _WM_MOUSEWHEEL, (delta_y & 0xFFFF) << 16, screen_lparam):
+                        return False
+                if dx:
+                    delta_x = max(-32768, min(32767, round(dx)))
+                    if not self.user32.PostMessageW(self.hwnd, _WM_MOUSEHWHEEL, (delta_x & 0xFFFF) << 16, screen_lparam):
+                        return False
+                if idx + 1 < repeat and gap > 0.0:
+                    wall_time.sleep(gap)
             wall_time.sleep(0.02)
             return not self.stopped()
         if not self._wake_background_window():
             return False
-        with self._borrowed_cursor(screen_x, screen_y, enabled=True) as cursor_ok:
+        with self._borrowed_cursor(screen_x, screen_y, enabled=True, lease_ms=450) as cursor_ok:
             if not cursor_ok:
                 return False
             wall_time.sleep(0.002)
             if not self._send_window_message(_WM_MOUSEMOVE, 0, lparam, "后台鼠标移动", allow_post_fallback=True):
                 return False
             wall_time.sleep(0.04)
-            if dy:
-                delta_y = max(-32768, min(32767, round(dy)))
-                if not self._send_window_message(_WM_MOUSEWHEEL, (delta_y & 0xFFFF) << 16, screen_lparam, "后台滚轮消息"):
+            for idx in range(repeat):
+                if self.stopped() or not self.capturable():
                     return False
-            if dx:
-                delta_x = max(-32768, min(32767, round(dx)))
-                if not self._send_window_message(_WM_MOUSEHWHEEL, (delta_x & 0xFFFF) << 16, screen_lparam, "后台横向滚轮消息"):
-                    return False
+                if hasattr(cursor_ok, "renew"):
+                    cursor_ok.renew(350)
+                if dy:
+                    delta_y = max(-32768, min(32767, round(dy)))
+                    if not self._send_window_message(_WM_MOUSEWHEEL, (delta_y & 0xFFFF) << 16, screen_lparam, "后台滚轮消息"):
+                        return False
+                if dx:
+                    delta_x = max(-32768, min(32767, round(dx)))
+                    if not self._send_window_message(_WM_MOUSEHWHEEL, (delta_x & 0xFFFF) << 16, screen_lparam, "后台横向滚轮消息"):
+                        return False
+                if idx + 1 < repeat and gap > 0.0:
+                    wall_time.sleep(gap)
             wall_time.sleep(0.03)
         return not self.stopped()
 
@@ -920,16 +1034,38 @@ class ForegroundInput:
         self._bg_held_buttons.add(0)
         return True
 
-    def bg_left_up(self) -> None:
+    def _post_bg_left_up(self, lparam: int) -> bool:
+        """Post `WM_LBUTTONUP` with one retry; preserve pending held state if both attempts fail."""
+        if not self.user32.IsWindow(self.hwnd):
+            self._bg_held_buttons.discard(0)
+            self._bg_left_held = False
+            self._bg_left_lparam = 0
+            return True
+        wparam = self._bg_wparam_buttons() & ~_MK_LBUTTON
+        posted = bool(self.user32.PostMessageW(self.hwnd, _WM_LBUTTONUP, wparam, lparam))
+        if not posted:
+            posted = bool(self.user32.PostMessageW(self.hwnd, _WM_LBUTTONUP, wparam, lparam))
+        if posted:
+            self._bg_held_buttons.discard(0)
+            self._bg_left_held = False
+            self._bg_left_lparam = 0
+            return True
+        self._bg_left_held = True
+        self._bg_left_lparam = lparam
+        self._bg_held_buttons.add(0)
+        _LOGGER.warning(
+            "后台 PostMessageW WM_LBUTTONUP 投递失败（hwnd=%s, lparam=0x%x），保留按住状态待后续重试。",
+            self.hwnd,
+            lparam,
+        )
+        return False
+
+    def bg_left_up(self) -> bool:
         """Release any background Left Mouse hold posted by `bg_left_down`."""
-        self._bg_held_buttons.discard(0)
         if not self._bg_left_held:
-            return
-        lparam = self._bg_left_lparam
-        self._bg_left_held = False
-        self._bg_left_lparam = 0
-        if self.user32.IsWindow(self.hwnd):
-            self.user32.PostMessageW(self.hwnd, _WM_LBUTTONUP, self._bg_wparam_buttons(), lparam)
+            self._bg_held_buttons.discard(0)
+            return True
+        return self._post_bg_left_up(self._bg_left_lparam)
 
     def bg_mouse_down(self, button: int = 0) -> bool:
         """通过标准 Win32 `PostMessageW` 投递后台鼠标按下（左键 0 复用 `bg_left_down`，支持右键 1 / 中键 2）。"""
@@ -1106,25 +1242,29 @@ class ForegroundInput:
                 if not released:
                     self.force_mouse_up(button)
             else:
-                self.force_mouse_up(button)
-                # SendInput 仅投递 WM_LBUTTONUP 到当前前台窗口；窗口失焦时同步补发给游戏 HWND 防止左键卡住。
-                if button == 0 and self.user32.IsWindow(self.hwnd):
-                    lparam = self._bg_left_lparam
-                    if not lparam:
-                        rect = ctypes.wintypes.RECT()
-                        if self.user32.GetClientRect(self.hwnd, ctypes.byref(rect)):
-                            cx = max(1, (rect.right - rect.left) // 2)
-                            cy = max(1, (rect.bottom - rect.top) // 2)
-                            lparam = ((cy & 0xFFFF) << 16) | (cx & 0xFFFF)
-                    posted = bool(self.user32.PostMessageW(self.hwnd, _WM_LBUTTONUP, 0, lparam))
-                    if not posted:
-                        _LOGGER.warning(
-                            "失焦补发 WM_LBUTTONUP 失败（hwnd=%s, lparam=0x%x）。",
-                            self.hwnd,
-                            lparam,
-                        )
+                self.force_release_mouse(button)
         finally:
             self.buttons.discard(button)
+
+    def force_release_mouse(self, button: int = 0) -> None:
+        """Release a mouse button without refocusing the game window, also clearing game-side LMB state."""
+        self.force_mouse_up(button)
+        # SendInput 仅投递 WM_LBUTTONUP 到当前前台窗口；窗口失焦时同步补发给游戏 HWND 防止左键卡住。
+        if button == 0 and self.user32.IsWindow(self.hwnd):
+            lparam = self._bg_left_lparam
+            if not lparam:
+                rect = ctypes.wintypes.RECT()
+                if self.user32.GetClientRect(self.hwnd, ctypes.byref(rect)):
+                    cx = max(1, (rect.right - rect.left) // 2)
+                    cy = max(1, (rect.bottom - rect.top) // 2)
+                    lparam = ((cy & 0xFFFF) << 16) | (cx & 0xFFFF)
+            posted = bool(self.user32.PostMessageW(self.hwnd, _WM_LBUTTONUP, 0, lparam))
+            if not posted:
+                _LOGGER.warning(
+                    "失焦补发 WM_LBUTTONUP 失败（hwnd=%s, lparam=0x%x）。",
+                    self.hwnd,
+                    lparam,
+                )
 
     def click_mouse(self, button, seconds=.05):
         """Pulse a scene button without moving the cursor or releasing movement."""
@@ -1400,4 +1540,180 @@ def relative_camera(controller, dx: int, dy: int) -> bool:
         if idx + 1 < len(steps):
             wall_time.sleep(CAMERA_STEP_INTERVAL_S)
     return True
+
+
+def swipe_controller(
+    controller,
+    begin: tuple[int, int],
+    end: tuple[int, int],
+    *,
+    duration_ms: int = 160,
+    end_hold_ms: int = 0,
+    contact: int = 0,
+    stopped=None,
+    ready=None,
+    now_fn=None,
+    sleep_fn=None,
+    release_fallback=None,
+) -> bool:
+    """Perform a foreground swipe; when `end_hold_ms > 0`, use fast ease-out drag + hold to cancel ScrollRect inertia."""
+    is_stopped = stopped or (lambda: False)
+    is_ready = ready or (lambda: True)
+    now = now_fn or wall_time.monotonic
+    slp = sleep_fn or wall_time.sleep
+
+    if is_stopped() or not is_ready():
+        return False
+
+    sx1 = max(0, min(1279, int(begin[0])))
+    sy1 = max(0, min(719, int(begin[1])))
+    sx2 = max(0, min(1279, int(end[0])))
+    sy2 = max(0, min(719, int(end[1])))
+    dur_ms = max(80, min(1500, int(duration_ms or 160)))
+    hold_ms = max(0, min(1000, int(end_hold_ms or 0)))
+
+    can_touch = (
+        hasattr(controller, "post_touch_down")
+        and hasattr(controller, "post_touch_move")
+        and hasattr(controller, "post_touch_up")
+    )
+    if hold_ms <= 0 or not can_touch:
+        return bool(controller.post_swipe(sx1, sy1, sx2, sy2, max(100, dur_ms)).wait().succeeded)
+
+    # Hover start point first so Unity EventSystem updates pointer position before LMB down.
+    if not controller.post_touch_move(sx1, sy1, contact).wait().succeeded:
+        return False
+    if slp(0.015) is False or is_stopped() or not is_ready():
+        return False
+
+    down_attempted = False
+    pressed = False
+    try:
+        down_attempted = True
+        # 即使 wait().succeeded 返回 False，按下消息也可能已投递后等待超时；保留 down_attempted=True 由 finally 幂等释放。
+        if not controller.post_touch_down(sx1, sy1, contact).wait().succeeded:
+            return False
+        pressed = True
+        if slp(0.015) is False or is_stopped() or not is_ready():
+            return False
+
+        start_x, start_y = sx1, sy1
+        dist = ((sx2 - sx1) ** 2 + (sy2 - sy1) ** 2) ** 0.5
+        if dist >= 40.0:
+            # Prime drag just past Unity's pixelDragThreshold so OnBeginDrag anchors near start
+            # instead of absorbing the first high-speed ease-out step.
+            prime_frac = min(14.0, dist * 0.10) / dist
+            start_x = round(sx1 + (sx2 - sx1) * prime_frac)
+            start_y = round(sy1 + (sy2 - sy1) * prime_frac)
+            if not controller.post_touch_move(start_x, start_y, contact).wait().succeeded:
+                return False
+            if slp(0.014) is False or is_stopped() or not is_ready():
+                return False
+
+        duration_s = dur_ms / 1000.0
+        step_interval = 0.014
+        t0 = now()
+        last_pt = (start_x, start_y)
+        while True:
+            if is_stopped() or not is_ready():
+                return False
+            elapsed = now() - t0
+            if elapsed <= 0.0:
+                if slp(min(step_interval, duration_s)) is False:
+                    return False
+                continue
+            u = min(1.0, elapsed / duration_s)
+            ratio = 1.0 - (1.0 - u) ** 3
+            nx = round(start_x + (sx2 - start_x) * ratio)
+            ny = round(start_y + (sy2 - start_y) * ratio)
+            if (nx, ny) != last_pt or u >= 1.0:
+                if not controller.post_touch_move(nx, ny, contact).wait().succeeded:
+                    return False
+                last_pt = (nx, ny)
+            if u >= 1.0:
+                break
+            remaining = duration_s - (now() - t0)
+            if remaining > 0.0:
+                if slp(min(step_interval, remaining)) is False:
+                    return False
+
+        if last_pt != (sx2, sy2):
+            if not controller.post_touch_move(sx2, sy2, contact).wait().succeeded:
+                return False
+
+        # Hold stationary at destination while LMB stays pressed so Unity ScrollRect decays
+        # m_Velocity toward zero before OnEndDrag (preventing post-release inertial coasting).
+        hold_deadline = now() + (hold_ms / 1000.0)
+        while True:
+            if is_stopped() or not is_ready():
+                return False
+            remaining = hold_deadline - now()
+            if remaining <= 0.0:
+                break
+            if slp(min(0.025, remaining)) is False:
+                return False
+
+        return not is_stopped() and bool(is_ready())
+    finally:
+        if pressed or down_attempted:
+            still_ready = bool(is_ready())
+            released = False
+            if still_ready:
+                try:
+                    released = bool(controller.post_touch_up(contact).wait().succeeded)
+                except (OSError, RuntimeError, ValueError):
+                    released = False
+            if not released and release_fallback is not None:
+                release_fallback()
+            elif not released and not still_ready:
+                try:
+                    controller.post_touch_up(contact).wait()
+                except (OSError, RuntimeError, ValueError):
+                    pass
+
+
+def scroll_controller(
+    controller,
+    x: int,
+    y: int,
+    dx: int = 0,
+    dy: int = -120,
+    *,
+    steps: int = 1,
+    step_interval: float = 0.025,
+    stopped=None,
+    ready=None,
+    sleep_fn=None,
+) -> bool:
+    """Hover `(x, y)` inside the target scroll viewport and send foreground mouse-wheel ticks (zero inertia)."""
+    is_stopped = stopped or (lambda: False)
+    is_ready = ready or (lambda: True)
+    slp = sleep_fn or wall_time.sleep
+
+    if is_stopped() or not is_ready() or not hasattr(controller, "post_scroll"):
+        return False
+
+    sx = max(0, min(1279, int(x)))
+    sy = max(0, min(719, int(y)))
+    if hasattr(controller, "post_touch_move"):
+        if not controller.post_touch_move(sx, sy).wait().succeeded:
+            return False
+        # Give Unity EventSystem ~2 frames to update pointer hover over the scrollable viewport.
+        if slp(0.03) is False or is_stopped() or not is_ready():
+            return False
+
+    repeat = max(1, min(12, int(steps or 1)))
+    gap = max(0.0, min(0.2, float(step_interval)))
+    scroll_dx = int(dx)
+    scroll_dy = int(dy)
+    for idx in range(repeat):
+        if is_stopped() or not is_ready():
+            return False
+        if not controller.post_scroll(scroll_dx, scroll_dy).wait().succeeded:
+            return False
+        if idx + 1 < repeat and gap > 0.0:
+            if slp(gap) is False:
+                return False
+
+    return not is_stopped() and bool(is_ready())
 

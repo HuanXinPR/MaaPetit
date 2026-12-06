@@ -9,7 +9,7 @@ from diagnostics import FailureEvidence
 from game_keys import DEFAULTS, GameKeys, parse_key
 from game_view import require_game_frame
 from message_log import write_message
-from navigation.controller import ForegroundInput
+from navigation.controller import ForegroundInput, scroll_controller, swipe_controller
 from task_control import active_session, task_time
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -219,8 +219,9 @@ class Runtime:
         x2: int,
         y2: int,
         *,
-        duration_ms: int = 350,
-        post_delay: float = 0.5,
+        duration_ms: int = 160,
+        end_hold_ms: int = 300,
+        post_delay: float = 0.35,
     ) -> bool:
         self._foreground_guard()
         sx1, sy1 = _clamp_point(x1, y1)
@@ -228,12 +229,78 @@ class Runtime:
         if self._use_background_input():
             succeeded = bool(
                 self._foreground_input().swipe_window_pos(
-                    (sx1, sy1), (sx2, sy2), duration_ms=max(120, int(duration_ms))
+                    (sx1, sy1),
+                    (sx2, sy2),
+                    duration_ms=max(80, int(duration_ms)),
+                    end_hold_ms=max(0, int(end_hold_ms)),
                 )
             )
         else:
+            adapter = self._input
+            if adapter is None:
+                try:
+                    adapter = self._foreground_input()
+                except Exception:
+                    adapter = None
             succeeded = bool(
-                self.controller.post_swipe(sx1, sy1, sx2, sy2, max(100, int(duration_ms))).wait().succeeded
+                swipe_controller(
+                    self.controller,
+                    (sx1, sy1),
+                    (sx2, sy2),
+                    duration_ms=max(80, int(duration_ms)),
+                    end_hold_ms=max(0, int(end_hold_ms)),
+                    stopped=lambda: self.stopped,
+                    ready=(adapter.foreground if adapter is not None else None),
+                    release_fallback=(lambda: adapter.force_release_mouse(0)) if adapter is not None else None,
+                )
+            )
+        if succeeded and post_delay > 0:
+            self.sleep(post_delay)
+        return succeeded
+
+    def scroll(
+        self,
+        x: int,
+        y: int,
+        *,
+        dx: int = 0,
+        dy: int = -120,
+        steps: int = 1,
+        step_interval: float = 0.025,
+        post_delay: float = 0.25,
+    ) -> bool:
+        self._foreground_guard()
+        sx, sy = _clamp_point(x, y)
+        if self._use_background_input():
+            succeeded = bool(
+                self._foreground_input().scroll_window_pos(
+                    sx,
+                    sy,
+                    int(dx),
+                    int(dy),
+                    steps=max(1, int(steps)),
+                    step_interval=float(step_interval),
+                )
+            )
+        else:
+            adapter = self._input
+            if adapter is None:
+                try:
+                    adapter = self._foreground_input()
+                except Exception:
+                    adapter = None
+            succeeded = bool(
+                scroll_controller(
+                    self.controller,
+                    sx,
+                    sy,
+                    int(dx),
+                    int(dy),
+                    steps=max(1, int(steps)),
+                    step_interval=float(step_interval),
+                    stopped=lambda: self.stopped,
+                    ready=(adapter.foreground if adapter is not None else None),
+                )
             )
         if succeeded and post_delay > 0:
             self.sleep(post_delay)

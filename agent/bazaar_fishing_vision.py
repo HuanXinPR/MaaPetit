@@ -99,9 +99,10 @@ def build_bazaar_hud_mask(h: int, w: int) -> np.ndarray:
     """Mask static HUD corners in 1280x720 Galactic Bazaar without clipping canal fish."""
     hud = np.zeros((h, w), dtype=np.uint8)
     hud[:92, :] = 255
-    # Left memo/quest panel spans y<226, x<300 (active quest titles extend past x=204);
-    # keep y>=226 open so far-left canal fish stay visible.
-    hud[:226, :300] = 255
+    # Left memo/quest panel spans y<270, x<384 (multi-line active quest text like "5000碎钱",
+    # "(0/5000)", "简木栈桥 (0/1)", and orange bag icons extend past x=300, y=226); this
+    # entire top-left corner sits outside the reachable Bazaar cast ellipse.
+    hud[:270, :384] = 255
     hud[615:, :215] = 255
     hud[520:, 960:] = 255
     return hud

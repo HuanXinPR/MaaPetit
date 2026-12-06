@@ -69,13 +69,14 @@ from fishing_vision import (
     NO_STAMINA_KEYWORDS,
     REJECT_CAST_KEYWORDS,
     detect_incoming_call_popup,
+    dismiss_fishing_blocking_popup,
     ensure_fishing_rod_equipped,
     extract_catch_name,
     format_harvest_summary,
     retract_cast_and_wait,
     run_reel_loop,
 )
-from food_vision import FoodVision, VK_Z
+from food_vision import FoodVision, dismiss_overeat_confirm, perform_safe_eat
 from jump_vision import has_jump_prompt
 from coastal_patrol import (
     CoastalBridgeState,
@@ -161,17 +162,17 @@ class CoastalFishingAction(CustomAction):
             runtime.log("检测到饥饿值为 0，但快捷栏未配置食物，海岸巡逻钓鱼安全停止。")
             return (False, 0, frame)
 
-        latest = frame
-        for attempt in range(1, MAX_EAT_ATTEMPTS + 1):
-            if runtime.stopped:
-                return (False, 0, latest)
-            runtime.press_key(VK_Z, post_delay=1.45)
-            latest = runtime.capture()
-            if not self._is_zero_hunger(food_vision, latest):
+        ate_ok, eaten_now, latest = perform_safe_eat(
+            runtime,
+            food_vision,
+            frame,
+            max_attempts=MAX_EAT_ATTEMPTS,
+        )
+        if ate_ok:
+            if eaten_now > 0:
                 runtime.log("检测到饥饿值为 0，已自动按 Z 补充食物。", detail=True)
-                return (True, 1, latest)
-            if attempt >= MAX_EAT_ATTEMPTS:
-                runtime.log("连续 2 次按 Z 后饥饿值仍为 0（餐食已耗尽或处于冷却），海岸巡逻钓鱼安全停止。")
+            return (True, eaten_now, latest)
+        runtime.log("连续 2 次按 Z 后饥饿值仍为 0（餐食已耗尽或处于冷却），海岸巡逻钓鱼安全停止。")
         return (False, 0, latest)
 
     def _try_fallback_eat(
@@ -192,9 +193,18 @@ class CoastalFishingAction(CustomAction):
             runtime.log("检测到角色没有力气且快捷栏未配置食物，海岸巡逻钓鱼安全停止。")
             return (False, False, exhausted_recoveries)
         next_recoveries = exhausted_recoveries + 1
-        runtime.press_key(VK_Z, post_delay=1.45)
-        after_eat = runtime.capture()
-        ate_ok = not self._is_zero_hunger(food_vision, after_eat)
+        toast_chk = (
+            (lambda f: runtime.find_text(NO_STAMINA_KEYWORDS, roi=CENTER_TOAST_ROI, frame=f) is not None)
+            if callable(getattr(runtime, "find_text", None))
+            else None
+        )
+        ate_ok, _, _ = perform_safe_eat(
+            runtime,
+            food_vision,
+            ref_frame,
+            max_attempts=1,
+            stamina_toast_active_fn=toast_chk,
+        )
         return (True, ate_ok, next_recoveries)
 
     def _pitch_to_top_down(
@@ -962,11 +972,19 @@ class CoastalFishingAction(CustomAction):
                         runtime.log("检测到背包已满或钓具状态提示，海岸巡逻钓鱼安全停止。")
                         break
 
-                # 2. Dismiss lingering catch/dialogue bubble.
-                if detector.detect(frame) is not None:
+                # 2. Dismiss lingering catch/dialogue bubble or "还不是很饿" overeat confirmation choice.
+                d_hit = detector.detect(frame)
+                if d_hit is not None:
                     if walking:
                         adapter._up(fwd_b)
                         walking = False
+                    if d_hit.kind == "choice" and dismiss_overeat_confirm(runtime, frame):
+                        prev_motion_frame = None
+                        place_history.clear()
+                        place_warned = False
+                        stall_grace_until = task_time.monotonic() + 2.0
+                        _defer_healthy_ocean(now)
+                        continue
                     runtime.press_key("skip", post_delay=0.45)
                     prev_motion_frame = None
                     place_history.clear()
@@ -1038,6 +1056,21 @@ class CoastalFishingAction(CustomAction):
                             fish_confirm_streak = 0
                             _defer_healthy_ocean(now)
                             continue
+                        # 清理 06:00 月卡每日福利 / 获得物品 / 残留过饱确认遮罩后再判断是否抛线卡竿。
+                        if (
+                            detector.detect(rechk) is None
+                            and not fishing_vision.is_tool_visible(rechk)
+                            and callable(getattr(runtime, "ocr", None))
+                        ):
+                            cleared, _ = dismiss_fishing_blocking_popup(runtime, rechk)
+                            if cleared:
+                                retract_attempts = 0
+                                prev_motion_frame = None
+                                place_history.clear()
+                                place_warned = False
+                                stall_grace_until = task_time.monotonic() + 2.5
+                                _defer_healthy_ocean(now)
+                                continue
                     cast_icon_ok = (
                         (not getattr(fishing_vision, "rod_action_ready", False))
                         or (

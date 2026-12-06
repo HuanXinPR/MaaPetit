@@ -26,6 +26,44 @@ CATCH_SEARCH_ROI = (240, 100, 800, 460)
 CATCH_ICON_THRESHOLD = 0.82
 CATCH_SCALES = (0.82, 0.90, 1.00, 1.10, 1.18)
 
+_YELLOW_LOWER = np.array([18, 110, 160], dtype=np.uint8)
+_YELLOW_UPPER = np.array([35, 255, 255], dtype=np.uint8)
+
+
+def extract_yellow_catch_candidates(frame: np.ndarray | None) -> list[tuple[int, int, int, int]]:
+    """Extract padded candidate boxes inside `CATCH_SEARCH_ROI` at half resolution (4x faster).
+
+    Returns coordinates `(px0, py0, px1, py1)` relative to `CATCH_SEARCH_ROI` so multiple
+    detectors (`TongsVision`, `BugNetVision`) can share a single HSV + connected-components
+    pass per frame.
+    """
+    if frame is None or frame.ndim != 3:
+        return []
+    rx, ry, rw, rh = CATCH_SEARCH_ROI
+    if frame.shape[0] < ry + rh or frame.shape[1] < rx + rw:
+        return []
+    half = frame[ry : ry + rh : 2, rx : rx + rw : 2]
+    hsv = cv2.cvtColor(half, cv2.COLOR_BGR2HSV)
+    yel = cv2.inRange(hsv, _YELLOW_LOWER, _YELLOW_UPPER)
+    if int(cv2.countNonZero(yel)) < 55:
+        return []
+    num, _, stats, _ = cv2.connectedComponentsWithStats(yel)
+    boxes: list[tuple[int, int, int, int]] = []
+    for idx in range(1, num):
+        cx, cy, cw, ch, area = (int(v) for v in stats[idx])
+        # Full-res target is area 280..4500, size 24..90 x 24..95 -> half-res ~70..1125, 12..45 x 12..48.
+        if area < 55 or area > 1350 or cw < 10 or ch < 10 or cw > 48 or ch > 50:
+            continue
+        aspect = cw / max(1, ch)
+        if not (0.60 <= aspect <= 1.45):
+            continue
+        px0 = max(0, cx * 2 - 12)
+        py0 = max(0, cy * 2 - 12)
+        px1 = min(rw, (cx + cw) * 2 + 12)
+        py1 = min(rh, (cy + ch) * 2 + 12)
+        boxes.append((px0, py0, px1, py1))
+    return boxes
+
 
 @dataclass(frozen=True)
 class CatchHit:
@@ -68,36 +106,27 @@ class ToolCatchVision:
     def ready(self) -> bool:
         return bool(self._catch_templates)
 
-    def detect(self, frame: np.ndarray) -> CatchHit | None:
+    def detect(
+        self,
+        frame: np.ndarray,
+        *,
+        candidates: list[tuple[int, int, int, int]] | None = None,
+    ) -> CatchHit | None:
         """Detect the yellow teardrop catch-ready icon in the central screen."""
         if not self._catch_templates or frame is None or frame.ndim != 3:
             return None
         rx, ry, rw, rh = CATCH_SEARCH_ROI
         if frame.shape[0] < ry + rh or frame.shape[1] < rx + rw:
             return None
+        boxes = extract_yellow_catch_candidates(frame) if candidates is None else candidates
+        if not boxes:
+            return None
         crop = frame[ry : ry + rh, rx : rx + rw]
-        hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
-        yel = cv2.inRange(
-            hsv,
-            np.array([18, 110, 160], dtype=np.uint8),
-            np.array([35, 255, 255], dtype=np.uint8),
-        )
-        num, _, stats, _ = cv2.connectedComponentsWithStats(yel)
         best_score = 0.0
         best_scale = 1.0
         best_box: tuple[int, int, int, int] | None = None
 
-        for idx in range(1, num):
-            cx, cy, cw, ch, area = (int(v) for v in stats[idx])
-            if area < 280 or area > 4500 or cw < 24 or ch < 24 or cw > 90 or ch > 95:
-                continue
-            aspect = cw / max(1, ch)
-            if not (0.65 <= aspect <= 1.35):
-                continue
-            px0 = max(0, cx - 10)
-            py0 = max(0, cy - 10)
-            px1 = min(rw, cx + cw + 10)
-            py1 = min(rh, cy + ch + 10)
+        for px0, py0, px1, py1 in boxes:
             sub = crop[py0:py1, px0:px1]
             for scale, tpl_bgr, tpl_mask in self._catch_templates:
                 sh, sw = tpl_bgr.shape[:2]

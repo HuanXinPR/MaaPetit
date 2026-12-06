@@ -21,6 +21,22 @@ import numpy as np
 from maa.custom_action import CustomAction
 
 from account_state import load_account_state, save_account_state
+from claim_assist import (
+    FOOTPRINTS_SCROLL_DURATION_MS,
+    FOOTPRINTS_SCROLL_END,
+    FOOTPRINTS_SCROLL_END_HOLD_MS,
+    FOOTPRINTS_SCROLL_POST_DELAY,
+    FOOTPRINTS_SCROLL_PT,
+    FOOTPRINTS_SCROLL_START,
+    FOOTPRINTS_SCROLL_WHEEL_DELTA,
+    FOOTPRINTS_SCROLL_WHEEL_STEPS,
+    claim_encyclopedia_category_page,
+    claim_encyclopedia_collection_value_page,
+    dismiss_reward_popup as _shared_dismiss_reward_popup,
+    is_footprints_open,
+    verify_footprints_claim_disappeared,
+    viewport_scrolled_vertically,
+)
 from client_config import parse_custom_param
 from daily.runtime import RESOURCE, Runtime
 from registration import agent_action
@@ -698,6 +714,7 @@ class ClaimFootprintsAction(CustomAction):
                 runtime.click_box(perm_tab.box, post_delay=0.7)
 
         claimed = 0
+        stall_count = 0
         consecutive_jumps = 0
         scroll_steps = 0
         just_scrolled = False
@@ -709,24 +726,41 @@ class ClaimFootprintsAction(CustomAction):
             if runtime.stopped:
                 return False
             frame = runtime.capture()
+            if frame is None:
+                break
 
             # 1. Claim all visible golden 领取 cards first.
             hit = runtime.find_text("领取", roi=FOOTPRINTS_CARDS_ROI, frame=frame, exact=True)
             if hit is not None:
-                runtime.click_box(hit.box, post_delay=0.75)
-                _dismiss_reward_popup(runtime, FOOTPRINTS_HEADER_KEYWORDS, FOOTPRINTS_HEADER_ROI)
-                claimed += 1
-                consecutive_jumps = 0
-                scroll_steps = 0
-                just_scrolled = False
-                last_jump_frame = None
-                last_scroll_frame = None
-                tried_badges.clear()
+                if runtime.click_box(hit.box, post_delay=0.75) is False:
+                    break
+                dismissed = _shared_dismiss_reward_popup(
+                    runtime, FOOTPRINTS_HEADER_KEYWORDS, FOOTPRINTS_HEADER_ROI
+                )
+                after_f = runtime.capture()
+                still_open = after_f is not None and is_footprints_open(runtime, after_f)
+                verified = dismissed
+                if not verified and still_open:
+                    verified = verify_footprints_claim_disappeared(runtime, frame, after_f, hit.box)
+                if verified:
+                    claimed += 1
+                    stall_count = 0
+                    consecutive_jumps = 0
+                    scroll_steps = 0
+                    just_scrolled = False
+                    last_jump_frame = None
+                    last_scroll_frame = None
+                    tried_badges.clear()
+                else:
+                    stall_count += 1
+                    if stall_count >= 2:
+                        break
                 continue
 
             # 2. Primary navigation: click right-side floating orange gift jump button (up or down).
             # If we just scrolled down and overshot a partially-clipped card, the upper-right prompt
             # appears immediately — click it first so nothing is missed.
+            stall_count = 0
             has_up = _has_orange_jump_btn(frame, FOOTPRINTS_JUMP_UP_ROI)
             has_down = _has_orange_jump_btn(frame, FOOTPRINTS_JUMP_DOWN_ROI)
             jump_stalled = last_jump_frame is not None and not _frame_changed(
@@ -740,7 +774,8 @@ class ClaimFootprintsAction(CustomAction):
                 else:
                     pt = FOOTPRINTS_JUMP_UP_PT
                 last_jump_frame = frame
-                runtime.click(pt[0], pt[1], post_delay=0.75)
+                if runtime.click(pt[0], pt[1], post_delay=0.75) is False:
+                    break
                 consecutive_jumps += 1
                 just_scrolled = False
                 scroll_steps = 0
@@ -751,12 +786,47 @@ class ClaimFootprintsAction(CustomAction):
             if not badges and not (has_up or has_down):
                 break
 
-            # 3. Gentle downward scroll to bring partially-clipped claimable cards into view.
+            # 3. Prefer instant zero-inertia mouse wheel scroll over the cards viewport;
+            #    fall back to fast ease-out drag + end-hold only if wheel scroll is unavailable.
             # If scrolling overshoots a card, step 2 catches the upper-right orange prompt next turn.
-            can_scroll = scroll_steps < 3 and _frame_changed(last_scroll_frame, frame, FOOTPRINTS_CARDS_ROI)
+            can_scroll = scroll_steps < 5 and _frame_changed(last_scroll_frame, frame, FOOTPRINTS_CARDS_ROI)
             if can_scroll:
                 last_scroll_frame = frame
-                runtime.swipe(640, 520, 640, 280, duration_ms=350, post_delay=0.55)
+                checked_open_after_scr = False
+                scrolled = bool(
+                    runtime.scroll(
+                        FOOTPRINTS_SCROLL_PT[0],
+                        FOOTPRINTS_SCROLL_PT[1],
+                        dy=FOOTPRINTS_SCROLL_WHEEL_DELTA,
+                        steps=FOOTPRINTS_SCROLL_WHEEL_STEPS,
+                        post_delay=FOOTPRINTS_SCROLL_POST_DELAY,
+                    )
+                )
+                if runtime.stopped:
+                    break
+                if scrolled:
+                    after_scr = runtime.capture()
+                    if after_scr is None or not is_footprints_open(runtime, after_scr):
+                        break
+                    checked_open_after_scr = True
+                    if not viewport_scrolled_vertically(frame, after_scr, FOOTPRINTS_CARDS_ROI):
+                        scrolled = False
+                if not scrolled:
+                    if not checked_open_after_scr:
+                        if runtime.stopped:
+                            break
+                        check_frame = runtime.capture()
+                        if check_frame is None or not is_footprints_open(runtime, check_frame):
+                            break
+                    runtime.swipe(
+                        FOOTPRINTS_SCROLL_START[0],
+                        FOOTPRINTS_SCROLL_START[1],
+                        FOOTPRINTS_SCROLL_END[0],
+                        FOOTPRINTS_SCROLL_END[1],
+                        duration_ms=FOOTPRINTS_SCROLL_DURATION_MS,
+                        end_hold_ms=FOOTPRINTS_SCROLL_END_HOLD_MS,
+                        post_delay=FOOTPRINTS_SCROLL_POST_DELAY,
+                    )
                 scroll_steps += 1
                 just_scrolled = True
                 last_jump_frame = None
@@ -1291,146 +1361,25 @@ def _dismiss_encyclopedia_reward(runtime: Runtime) -> bool:
     return dismissed
 
 
+def _is_encyclopedia_main_header(runtime: Runtime, frame: np.ndarray) -> bool:
+    """Return True only on the 万象收藏 main desk header (never on the 万象收藏值 sub-page)."""
+    hit = runtime.find_text("万象收藏", roi=ENCYCLOPEDIA_HEADER_ROI, frame=frame)
+    if hit is None:
+        return False
+    return "收藏值" not in (getattr(hit, "text", "") or "")
+
+
 @agent_action("maapetit.claim_encyclopedia")
 class ClaimEncyclopediaAction(CustomAction):
     """Open 万象收藏 via Phone and claim all milestone / collection rewards without clicking orange badges directly."""
 
     def _claim_collection_value_page(self, runtime: Runtime, badge_tpl: np.ndarray | None) -> int:
-        claimed = 0
-        for _ in range(8):
-            if runtime.stopped:
-                break
-            frame = runtime.capture()
-            if runtime.find_text("万象收藏", roi=ENCYCLOPEDIA_HEADER_ROI, frame=frame) is not None:
-                break
-            hit = runtime.find_text(("一键领取", "全部领取", "领取全部", "领取奖励", "领取"), roi=(100, 90, 1080, 600), frame=frame)
-            if hit is not None:
-                runtime.click_box(hit.box, post_delay=0.75)
-                _dismiss_encyclopedia_reward(runtime)
-                claimed += 1
-                continue
-            badges = _find_gift_badges_roi(frame, badge_tpl, (80, 90, 1120, 600), threshold=0.76)
-            if badges:
-                bx, by = badges[0]
-                runtime.click(max(60, bx - 24), min(685, by + 20), post_delay=0.75)
-                _dismiss_encyclopedia_reward(runtime)
-                claimed += 1
-                continue
-            break
-
-        for _ in range(3):
-            if runtime.stopped:
-                break
-            frame = runtime.capture()
-            if runtime.find_text("万象收藏", roi=ENCYCLOPEDIA_HEADER_ROI, frame=frame) is not None:
-                break
-            runtime.click(ENCYCLOPEDIA_RETURN_PT[0], ENCYCLOPEDIA_RETURN_PT[1], post_delay=0.75)
-        return claimed
+        # 复用 claim_assist 已加固实现（click 校验 + 正向页面守卫 + 实际变化确认，杜绝失败虚报）。
+        return claim_encyclopedia_collection_value_page(runtime, badge_tpl, return_to_main=True)
 
     def _claim_category_page(self, runtime: Runtime, badge_tpl: np.ndarray | None) -> int:
-        claimed = 0
-        tried_tabs: list[int] = []
-        tried_group_badges: list[tuple[int, int]] = []
-        expanded_bar_this_tab = False
-        scroll_steps = 0
-        last_scroll_frame: np.ndarray | None = None
-
-        for _ in range(20):
-            if runtime.stopped:
-                break
-            frame = runtime.capture()
-            if runtime.find_text("万象收藏", roi=ENCYCLOPEDIA_HEADER_ROI, frame=frame) is not None:
-                break
-            if _has_reward_popup(runtime, frame):
-                _dismiss_encyclopedia_reward(runtime)
-                continue
-
-            # 1. If the bottom dark milestone bar is expanded and carries any orange gift badge,
-            #    click the golden ticket circle center to the bottom-left of the badge (never the badge!).
-            bar_expanded = _is_encyclopedia_bar_expanded(frame)
-            if bar_expanded:
-                bar_badges = _find_gift_badges_roi(frame, badge_tpl, ENCYCLOPEDIA_MILESTONE_BAR_ROI, threshold=0.76)
-                if bar_badges:
-                    bx, by = bar_badges[0]
-                    tx = max(80, bx - 24)
-                    ty = min(690, by + 20)
-                    runtime.click(tx, ty, post_delay=0.8)
-                    _dismiss_encyclopedia_reward(runtime)
-                    claimed += 1
-                    continue
-            else:
-                # Collapsed bottom-left 收集度 capsule: click capsule center (never its top-right badge) to expand.
-                capsule_badges = _find_gift_badges_roi(frame, badge_tpl, ENCYCLOPEDIA_CAPSULE_ROI, threshold=0.76)
-                if capsule_badges or (
-                    not expanded_bar_this_tab
-                    and runtime.find_text("收集度", roi=ENCYCLOPEDIA_CAPSULE_ROI, frame=frame) is not None
-                ):
-                    expanded_bar_this_tab = True
-                    runtime.click(ENCYCLOPEDIA_CAPSULE_PT[0], ENCYCLOPEDIA_CAPSULE_PT[1], post_delay=0.65)
-                    continue
-
-            # 2. Check right-side per-group gift icons (x ~= 1140) carrying an orange gift badge.
-            group_badges = _find_gift_badges_roi(frame, badge_tpl, ENCYCLOPEDIA_GROUP_GIFT_ROI, threshold=0.76)
-            untried_group = next(
-                (
-                    pt
-                    for pt in group_badges
-                    if all(abs(pt[0] - tb[0]) > 14 or abs(pt[1] - tb[1]) > 14 for tb in tried_group_badges)
-                ),
-                None,
-            )
-            if untried_group is not None:
-                bx, by = untried_group
-                tried_group_badges.append(untried_group)
-                runtime.click(max(1080, bx - 16), min(610, by + 16), post_delay=0.8)
-                _dismiss_encyclopedia_reward(runtime)
-                claimed += 1
-                continue
-
-            # 3. Check top center sub-tab pill for sub-tabs carrying an orange gift badge.
-            #    Offset (-18, +20) lands dead center on the tab icon instead of the overhanging corner badge.
-            top_badges = _find_gift_badges_roi(frame, badge_tpl, ENCYCLOPEDIA_TOP_PILL_ROI, threshold=0.76)
-            selected_has_badge = False
-            next_tab: tuple[int, int] | None = None
-            for bx, by in top_badges:
-                tab_x = max(360, bx - 18)
-                tab_y = max(44, min(62, by + 20))
-                if _is_encyclopedia_top_tab_selected(frame, tab_x):
-                    selected_has_badge = True
-                    continue
-                if all(abs(tab_x - tx) > 22 for tx in tried_tabs):
-                    next_tab = (tab_x, tab_y)
-                    break
-
-            if next_tab is not None:
-                tried_tabs.append(next_tab[0])
-                tried_group_badges.clear()
-                expanded_bar_this_tab = False
-                scroll_steps = 0
-                last_scroll_frame = None
-                runtime.click(next_tab[0], next_tab[1], post_delay=0.85)
-                continue
-
-            # 4. If the currently active sub-tab still has a badge after checking the bottom bar,
-            #    scroll down to reveal any off-screen per-group gift icons.
-            if selected_has_badge and scroll_steps < 4 and _frame_changed(last_scroll_frame, frame, (60, 85, 1130, 520)):
-                last_scroll_frame = frame
-                runtime.swipe(640, 500, 640, 220, duration_ms=350, post_delay=0.6)
-                scroll_steps += 1
-                tried_group_badges.clear()
-                continue
-
-            break
-
-        # Return to 万象收藏 main desk screen via top-right return arrow.
-        for _ in range(3):
-            if runtime.stopped:
-                break
-            frame = runtime.capture()
-            if runtime.find_text("万象收藏", roi=ENCYCLOPEDIA_HEADER_ROI, frame=frame) is not None:
-                break
-            runtime.click(ENCYCLOPEDIA_RETURN_PT[0], ENCYCLOPEDIA_RETURN_PT[1], post_delay=0.8)
-        return claimed
+        # 复用 claim_assist 已加固实现（click 校验 + 正向页面守卫 + 实际变化确认）。
+        return claim_encyclopedia_category_page(runtime, badge_tpl, return_to_main=True)
 
     def run(self, context, argv):
         runtime = Runtime(context, allow_background=True)
@@ -1439,9 +1388,14 @@ class ClaimEncyclopediaAction(CustomAction):
 
         claimed = 0
         frame = runtime.capture()
-        in_main = runtime.find_text("万象收藏", roi=ENCYCLOPEDIA_HEADER_ROI, frame=frame) is not None
+        in_main = _is_encyclopedia_main_header(runtime, frame)
+        in_value_page = (
+            not in_main
+            and runtime.find_text("万象收藏值", roi=ENCYCLOPEDIA_HEADER_ROI, frame=frame) is not None
+        )
         in_category = (
             not in_main
+            and not in_value_page
             and runtime.find_text(ENCYCLOPEDIA_CATEGORY_KEYWORDS, roi=(70, 15, 220, 75), frame=frame) is not None
             and (
                 _is_encyclopedia_bar_expanded(frame)
@@ -1449,10 +1403,14 @@ class ClaimEncyclopediaAction(CustomAction):
             )
         )
 
-        if in_category:
+        if in_value_page:
+            claimed += self._claim_collection_value_page(runtime, badge_tpl)
+            frame = runtime.capture()
+            in_main = _is_encyclopedia_main_header(runtime, frame)
+        elif in_category:
             claimed += self._claim_category_page(runtime, badge_tpl)
             frame = runtime.capture()
-            in_main = runtime.find_text("万象收藏", roi=ENCYCLOPEDIA_HEADER_ROI, frame=frame) is not None
+            in_main = _is_encyclopedia_main_header(runtime, frame)
 
         if not in_main:
             if not _ensure_phone_open(runtime):
@@ -1472,8 +1430,9 @@ class ClaimEncyclopediaAction(CustomAction):
             if runtime.stopped:
                 return False
             frame = runtime.capture()
-            if runtime.find_text("万象收藏", roi=ENCYCLOPEDIA_HEADER_ROI, frame=frame) is None:
-                runtime.click(ENCYCLOPEDIA_RETURN_PT[0], ENCYCLOPEDIA_RETURN_PT[1], post_delay=0.8)
+            if not _is_encyclopedia_main_header(runtime, frame):
+                if runtime.click(ENCYCLOPEDIA_RETURN_PT[0], ENCYCLOPEDIA_RETURN_PT[1], post_delay=0.8) is False:
+                    break
                 continue
             badges = _find_gift_badges_roi(frame, badge_tpl, ENCYCLOPEDIA_MAIN_BADGE_ROI, threshold=0.76)
             next_target: tuple[str, int, int] | None = None
@@ -1488,7 +1447,8 @@ class ClaimEncyclopediaAction(CustomAction):
                 break
 
             name, tx, ty = next_target
-            runtime.click(tx, ty, post_delay=0.95)
+            if runtime.click(tx, ty, post_delay=0.95) is False:
+                break
             if name == "当前收藏值":
                 claimed += self._claim_collection_value_page(runtime, badge_tpl)
             else:

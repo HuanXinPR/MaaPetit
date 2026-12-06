@@ -2010,6 +2010,10 @@ export const MUTANT_COLOR_TAGS: readonly MutantColorTagInfo[] = [
       {
         "family": "canna",
         "color": "red"
+      },
+      {
+        "family": "daisy",
+        "color": "pastel_pink"
       }
     ]
   },

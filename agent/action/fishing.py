@@ -48,6 +48,7 @@ from fishing_vision import (
     MAX_EAT_ATTEMPTS,
     NO_STAMINA_KEYWORDS,
     REJECT_CAST_KEYWORDS,
+    dismiss_fishing_blocking_popup,
     ensure_fishing_rod_equipped,
     extract_catch_name,
     format_harvest_summary,
@@ -55,7 +56,7 @@ from fishing_vision import (
     run_reel_loop,
     set_left_hold as _set_left_hold,
 )
-from food_vision import FoodVision, VK_Z
+from food_vision import FoodVision, dismiss_overeat_confirm, perform_safe_eat
 from registration import agent_action
 from task_control import task_time
 
@@ -115,9 +116,18 @@ class FishingAction(CustomAction):
             runtime.log("检测到角色没有力气且快捷栏未配置食物，自动钓鱼安全停止。")
             return (False, False, exhausted_recoveries)
         next_recoveries = exhausted_recoveries + 1
-        runtime.press_key(VK_Z, post_delay=1.45)
-        after_eat = runtime.capture()
-        ate_ok = not cls._is_zero_hunger(food_vision, after_eat)
+        toast_chk = (
+            (lambda f: runtime.find_text(NO_STAMINA_KEYWORDS, roi=CENTER_TOAST_ROI, frame=f) is not None)
+            if callable(getattr(runtime, "find_text", None))
+            else None
+        )
+        ate_ok, _, _ = perform_safe_eat(
+            runtime,
+            food_vision,
+            ref_frame,
+            max_attempts=1,
+            stamina_toast_active_fn=toast_chk,
+        )
         return (True, ate_ok, next_recoveries)
 
     def run(self, context, argv):
@@ -175,10 +185,24 @@ class FishingAction(CustomAction):
                     runtime.log("检测到背包已满或钓具状态提示，自动钓鱼安全停止。")
                     break
 
-                # Dismiss any lingering catch/dialogue bubble before casting.
-                if detector.detect(pre_frame) is not None:
-                    runtime.press_key("skip", post_delay=0.5)
-                    pre_frame = runtime.capture()
+                # Dismiss any lingering catch/dialogue bubble or overeat confirmation choice before casting.
+                d_hit = detector.detect(pre_frame)
+                if d_hit is not None:
+                    if d_hit.kind == "choice" and dismiss_overeat_confirm(runtime, pre_frame):
+                        pre_frame = runtime.capture()
+                    else:
+                        runtime.press_key("skip", post_delay=0.5)
+                        pre_frame = runtime.capture()
+
+                # Clear daily-reset monthly card / item-reward / overeat modals blocking the HUD.
+                if (
+                    vision.tool_tab_ready
+                    and not vision.is_tool_visible(pre_frame)
+                    and not vision.is_fishing_rod_active(pre_frame)
+                ):
+                    cleared, refreshed = dismiss_fishing_blocking_popup(runtime, pre_frame)
+                    if cleared and refreshed is not None:
+                        pre_frame = refreshed
 
                 # On first idle cast, auto-switch to fishing rod if another tool is equipped.
                 if casts == 0 and vision.tool_tab_ready and vision.is_tool_visible(pre_frame):
@@ -197,21 +221,20 @@ class FishingAction(CustomAction):
                             runtime.log("检测到饥饿值为 0，但快捷栏未配置食物，自动钓鱼安全停止。")
                             break
                         if food_st.should_eat:
-                            ate_ok = False
-                            for attempt in range(1, MAX_EAT_ATTEMPTS + 1):
-                                if runtime.stopped:
-                                    return False
-                                runtime.press_key(VK_Z, post_delay=1.45)
-                                after_eat = runtime.capture()
+                            ate_ok, eaten_now, after_eat = perform_safe_eat(
+                                runtime,
+                                food_vision,
+                                pre_frame,
+                                max_attempts=MAX_EAT_ATTEMPTS,
+                            )
+                            if after_eat is not None:
                                 pre_frame = after_eat
-                                if not self._is_zero_hunger(food_vision, after_eat):
-                                    eats += 1
-                                    ate_ok = True
+                            if ate_ok:
+                                if eaten_now > 0:
+                                    eats += eaten_now
                                     runtime.log(f"检测到饥饿值为 0，已自动按 Z 吃食物（累计 {eats} 次）。", detail=True)
-                                    break
-                                if attempt >= MAX_EAT_ATTEMPTS:
-                                    runtime.log("连续 2 次按 Z 后饥饿值仍为 0（可能餐食已耗尽或处于冷却），自动钓鱼安全停止。")
-                            if not ate_ok:
+                            else:
+                                runtime.log("连续 2 次按 Z 后饥饿值仍为 0（可能餐食已耗尽或处于冷却），自动钓鱼安全停止。")
                                 break
 
                 # ── Stage 1: Cast (or resume if already cast manually) ──────────────

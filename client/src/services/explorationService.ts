@@ -7,7 +7,7 @@ import { buildDesktopWindowControllerConfig, getDesktopWindowFilters } from '@/u
 import { computeResourcePaths } from '@/utils/resourcePath';
 import { generateTaskPipelineOverride } from '@/utils/pipelineOverride';
 import { buildPiEnvVars } from '@/utils/piEnv';
-import { getInterfaceLangKey } from '@/i18n';
+import i18n, { getInterfaceLangKey } from '@/i18n';
 import { isTauri } from '@/utils/paths';
 import { loggers } from '@/utils/logger';
 import { startGlobalCallbackListener, waitForCtrlResult, waitForResResult } from '@/components/connection/callbackCache';
@@ -20,6 +20,12 @@ export const useExplorationStore = create<{
   status: Status;
   error: string;
 }>(() => ({ enabled: false, status: 'off', error: '' }));
+
+export function getExplorationStatusLabel(status: Status): string {
+  return i18n.t(`residentAssist.status.${status}`, {
+    defaultValue: explorationStatusLabels[status],
+  });
+}
 
 export const explorationStatusLabels: Record<Status, string> = {
   off: '已关闭', starting: '启动中', running: '运行中', waiting: '等待游戏', paused: '日常期间暂停', stopping: '停止中', error: '启动或运行失败',

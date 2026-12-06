@@ -77,7 +77,11 @@ function loadOwnedSet(): Set<string> {
     if (raw) {
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed)) {
-        return new Set(parsed.filter((item): item is string => typeof item === 'string'));
+        return new Set(
+          parsed
+            .filter((item): item is string => typeof item === 'string')
+            .map((item) => (item === 'daisy:champagne' ? 'daisy:pastel_pink' : item)),
+        );
       }
     }
   } catch {

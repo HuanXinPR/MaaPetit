@@ -13,7 +13,7 @@ function FeatureRows({ features }: { features: readonly (typeof explorationFeatu
   const settings = useAppStore((state) => state.explorationSettings);
   const setFeature = useAppStore((state) => state.setExplorationFeature);
   return <div className="divide-y divide-border">
-    {features.map(({ key, label, description }) => <label key={key} className="flex cursor-pointer items-center gap-5 px-4 py-3 hover:bg-bg-hover/50">
+    {features.map(({ key, label, description }) => <label key={key} className="relative flex cursor-pointer items-center gap-5 px-4 py-3 hover:bg-bg-hover/50">
       <div className="flex-1 space-y-0.5"><span className="text-sm font-medium">{label}</span><p className="text-xs leading-5 text-text-secondary">{description}</p></div>
       <input type="checkbox" role="switch" className="peer sr-only" checked={settings[key]} onChange={(event) => setFeature(key, event.target.checked)} />
       <SwitchTrack checked={settings[key]} />
@@ -41,7 +41,7 @@ export function ExplorationPage({ onClose }: { onClose: () => void }) {
   return <FeaturePage icon={Compass} title="辅助功能" onBack={onClose}>
     <StatusBar tone={status === 'error' ? 'warn' : status === 'running' ? 'ok' : status === 'off' ? 'idle' : 'busy'} title={explorationStatusLabels[status]}
       detail={error || '日常运行时自动暂停，结束后继续。设置自动保存，软件启动后手动开启辅助。'}>
-      <label className="flex cursor-pointer items-center gap-2 text-xs text-text-secondary">
+      <label className="relative flex cursor-pointer items-center gap-2 text-xs text-text-secondary">
         启用辅助功能
         <input type="checkbox" role="switch" className="peer sr-only" disabled={!isTauri()} checked={enabled} onChange={(event) => setExplorationEnabled(event.target.checked)} />
         <SwitchTrack checked={enabled} />

@@ -25,7 +25,7 @@ import numpy as np
 from client_config import node_action_params
 from daily.runtime import RESOURCE, Runtime
 from game_view import GameFrameSizeError, require_game_frame
-from navigation.controller import ForegroundInput
+from navigation.controller import ForegroundInput, scroll_controller, swipe_controller
 from navigation.models import GameWindowClosed
 from scheduling import PeriodicSchedule
 from task_control import TaskStopped, active_session
@@ -74,6 +74,7 @@ SAFE_PICKUP_LABELS = frozenset({
     "收集",
 })
 DEFAULT_PICKUP_BLACKLIST: tuple[str, ...] = ("拾取雪球",)
+MANDATORY_DIALOGUE_CHOICE_BLACKLIST: tuple[str, ...] = ("继续食用", "确定食用", "确认食用")
 DEFAULT_DIALOGUE_CHOICE_BLACKLIST: tuple[str, ...] = (
     # 友邻（邻居）日常互动菜单
     "聊一聊",
@@ -114,6 +115,10 @@ DEFAULT_DIALOGUE_CHOICE_BLACKLIST: tuple[str, ...] = (
     "下次再说",
     "先不了",
     "再见",
+    # 进食确认对话，避免自动对话误点继续食用浪费食物
+    "继续食用",
+    "确定食用",
+    "确认食用",
 )
 _KEYWORD_SPLIT_RE = re.compile(r"[,，、;；\s]+")
 _PICKUP_SEP_RE = re.compile(r"[\s·•:：]+")
@@ -625,27 +630,35 @@ class DialogueDetector:
 class Exploration(Runtime):
     """Resident assist runner invoked by `MaaPetit_Exploration`."""
 
-    FOREGROUND_INTERVAL = 0.25
-    BACKGROUND_INTERVAL = 0.55
-    PICKUP_INTERVAL = 0.14
+    # Unified harmonic polling grid (0.10s base + 0.035s coalescing) keeps IPC
+    # screencaps capped at <=10 Hz even when all 11 assist toggles are enabled.
+    COALESCE_WINDOW = 0.035
+    FOREGROUND_INTERVAL = 0.20
+    BACKGROUND_INTERVAL = 0.50
+    PICKUP_INTERVAL = 0.20
     PICKUP_COOLDOWN = 0.24
-    FISHING_INTERVAL = 0.08
+    FISHING_INTERVAL = 0.10
     FISHING_COOLDOWN = 0.80
-    AUTO_EAT_INTERVAL = 0.80
-    AUTO_EAT_COOLDOWN = 2.80
-    AUTO_EAT_GUARD = 1.50
+    AUTO_EAT_INTERVAL = 0.60
+    AUTO_EAT_COOLDOWN = 4.20
+    AUTO_EAT_GUARD = 2.40
     AUTO_JUMP_INTERVAL = 0.10
     AUTO_JUMP_COOLDOWN = 0.55
-    AUTO_CATCH_INTERVAL = 0.08
+    AUTO_CATCH_INTERVAL = 0.10
     AUTO_CATCH_COOLDOWN = 0.75
-    AUTO_BUG_INTERVAL = 0.08
+    AUTO_BUG_INTERVAL = 0.10
     AUTO_BUG_COOLDOWN = 0.75
-    RHYTHM_INTERVAL = 0.06
+    RHYTHM_INTERVAL = 0.10
     RHYTHM_COOLDOWN = 2.0
-    COOKING_INTERVAL = 0.18
+    COOKING_INTERVAL = 0.20
+    COOKING_ARMED_INTERVAL = 0.10
     COOKING_COOLDOWN = 0.40
     COOKING_SHOWCASE_COOLDOWN = 0.22
     COOKING_POST_SKIP_WINDOW = 15.0
+    FOOTPRINTS_INTERVAL = 0.60
+    FOOTPRINTS_COOLDOWN = 1.60
+    ENCYCLOPEDIA_INTERVAL = 0.60
+    ENCYCLOPEDIA_COOLDOWN = 1.60
     TYPING_COOLDOWN = 0.30
     TEARDROP_COOLDOWN = 0.48
     CHOICE_COOLDOWN = 0.48
@@ -662,6 +675,8 @@ class Exploration(Runtime):
         self._bug_vision = None
         self._rhythm_vision = None
         self._cooking_vision = None
+        self._collection_vision = None
+        self._tool_tab_tpl: np.ndarray | None = None
 
     @staticmethod
     def _bubble_text_sig(frame: np.ndarray | None) -> np.ndarray | None:
@@ -703,7 +718,9 @@ class Exploration(Runtime):
         params = node_action_params(self.context, "MaaPetit_Assist_DialogueChoice")
         skip_npc_menu = bool(params.get("skip_npc_menu", True))
         custom_blacklist = parse_dialogue_choice_keywords(params.get("blacklist", ""))
+        # 无论是否关闭 skip_npc_menu，防过饱确认词必须无条件保护，绝不自动点「继续食用」。
         combined = parse_dialogue_choice_keywords((
+            *MANDATORY_DIALOGUE_CHOICE_BLACKLIST,
             *(DEFAULT_DIALOGUE_CHOICE_BLACKLIST if skip_npc_menu else ()),
             *custom_blacklist,
         ))
@@ -831,6 +848,144 @@ class Exploration(Runtime):
             return bool(self.controller.post_click_key(27).wait().succeeded)
         return adapter.click_window_key(27, self._assist_pause, seconds=0.06)
 
+    def _dismiss_overeat_assist(
+        self,
+        adapter: ForegroundInput,
+        frame: np.ndarray,
+        foreground: bool,
+    ) -> bool:
+        """经由常驻辅助前/后台输入通道取消过饱确认框，绕开 Runtime._foreground_guard()。"""
+        from food_vision import dismiss_overeat_confirm
+
+        owner = self
+
+        class _AssistOvereatProxy:
+            def capture(self):
+                return frame
+
+            def ocr(self, *, roi=None, frame=None):
+                return owner.ocr(roi=roi, frame=frame)
+
+            def log(self, text: str, *, detail: bool = False) -> None:
+                owner.log(text, detail=detail)
+
+            def click_box(self, box, *, post_delay: float = 0.0) -> bool:
+                if owner.stopped:
+                    return False
+                ok = owner._click_choice(adapter, box, foreground)
+                if ok and post_delay > 0:
+                    owner._assist_pause(post_delay)
+                return ok
+
+            def press_key(self, _target, *, post_delay: float = 0.0) -> bool:
+                if owner.stopped:
+                    return False
+                ok = owner._press_escape(adapter, foreground)
+                if ok and post_delay > 0:
+                    owner._assist_pause(post_delay)
+                return ok
+
+        return bool(dismiss_overeat_confirm(_AssistOvereatProxy(), frame))
+
+    def _load_tool_tab_template(self) -> np.ndarray | None:
+        if self._tool_tab_tpl is not None:
+            return self._tool_tab_tpl
+        path = RESOURCE / "image" / "fishing" / "tool_tab.png"
+        if not path.is_file():
+            return None
+        raw = cv2.imdecode(np.fromfile(str(path), dtype=np.uint8), cv2.IMREAD_COLOR)
+        if raw is not None and raw.ndim == 3:
+            self._tool_tab_tpl = np.ascontiguousarray(raw)
+        return self._tool_tab_tpl
+
+    def _is_tab_hud_visible(self, frame: np.ndarray | None) -> bool | None:
+        """Fast (<0.08ms) check for whether the 3D idle HUD (`Tab` tool badge) is visible.
+
+        Returns True/False when the template is loaded, or None when unavailable.
+        """
+        if frame is None or frame.ndim != 3 or frame.shape[0] < 630 or frame.shape[1] < 1265:
+            return None
+        if self._fishing_vision is not None and self._fishing_vision.tool_tab_ready:
+            return self._fishing_vision.is_tool_visible(frame)
+        tpl = self._tool_tab_tpl
+        if tpl is None:
+            return None
+        crop = frame[570:630, 1175:1265]
+        th, tw = tpl.shape[:2]
+        if crop.shape[0] < th or crop.shape[1] < tw:
+            return None
+        cc_map = cv2.matchTemplate(crop, tpl, cv2.TM_CCOEFF_NORMED)
+        _, cc_val, _, cc_loc = cv2.minMaxLoc(cc_map)
+        if float(cc_val) < 0.75:
+            return False
+        lx, ly = int(cc_loc[0]), int(cc_loc[1])
+        patch = crop[ly : ly + th, lx : lx + tw]
+        sq_score = 1.0 - float(cv2.matchTemplate(patch, tpl, cv2.TM_SQDIFF_NORMED)[0, 0])
+        return sq_score >= 0.75
+
+    def _assist_click(self, adapter: ForegroundInput, x: int, y: int, post_delay: float = 0.65) -> bool:
+        if self.stopped or not adapter.foreground():
+            return False
+        ok = self._click_point(adapter, (x, y), True)
+        if ok and post_delay > 0:
+            self._assist_pause(post_delay)
+        return ok
+
+    def _assist_swipe(
+        self,
+        adapter: ForegroundInput,
+        x1: int,
+        y1: int,
+        x2: int,
+        y2: int,
+        duration_ms: int = 160,
+        post_delay: float = 0.25,
+        *,
+        end_hold_ms: int = 300,
+    ) -> bool:
+        if self.stopped or not adapter.foreground():
+            return False
+        ok = swipe_controller(
+            self.controller,
+            (x1, y1),
+            (x2, y2),
+            duration_ms=max(80, int(duration_ms)),
+            end_hold_ms=max(0, int(end_hold_ms)),
+            stopped=lambda: self.stopped,
+            ready=adapter.foreground,
+            sleep_fn=self._assist_pause,
+            release_fallback=lambda: adapter.force_release_mouse(0),
+        )
+        if ok and post_delay > 0:
+            self._assist_pause(post_delay)
+        return ok
+
+    def _assist_scroll(
+        self,
+        adapter: ForegroundInput,
+        x: int,
+        y: int,
+        dy: int = -120,
+        steps: int = 4,
+        post_delay: float = 0.25,
+    ) -> bool:
+        if self.stopped or not adapter.foreground():
+            return False
+        ok = scroll_controller(
+            self.controller,
+            x,
+            y,
+            0,
+            int(dy),
+            steps=max(1, int(steps)),
+            stopped=lambda: self.stopped,
+            ready=adapter.foreground,
+            sleep_fn=self._assist_pause,
+        )
+        if ok and post_delay > 0:
+            self._assist_pause(post_delay)
+        return ok
+
     def _trigger_pickup(self, adapter: ForegroundInput, foreground: bool) -> bool:
         # 3D world interact (`F`) requires foreground focus in 《星布谷地》.
         if not foreground:
@@ -877,17 +1032,21 @@ class Exploration(Runtime):
         auto_bug_on = self._feature_enabled("MaaPetit_Assist_AutoBug", False)
         rhythm_on = self._feature_enabled("MaaPetit_Assist_Rhythm", False)
         cooking_on = self._feature_enabled("MaaPetit_Assist_Cooking", False)
-        if (
-            not dialogue_on
-            and not pickup_on
-            and not fishing_on
-            and not auto_eat_on
-            and not auto_jump_on
-            and not auto_catch_on
-            and not auto_bug_on
-            and not rhythm_on
-            and not cooking_on
-        ):
+        footprints_on = self._feature_enabled("MaaPetit_Assist_Footprints", False)
+        encyclopedia_on = self._feature_enabled("MaaPetit_Assist_Encyclopedia", False)
+        if not any((
+            dialogue_on,
+            pickup_on,
+            fishing_on,
+            auto_eat_on,
+            auto_jump_on,
+            auto_catch_on,
+            auto_bug_on,
+            rhythm_on,
+            cooking_on,
+            footprints_on,
+            encyclopedia_on,
+        )):
             self.log("未开启任何辅助功能，常驻助手已退出。")
             return True
         if dialogue_on and not self._detector.ready:
@@ -907,25 +1066,29 @@ class Exploration(Runtime):
                 self.log("缺少咬钩图标模板（resource/image/fishing/bite_icon.png），自动提竿将跳过。")
                 fishing_on = False
         if auto_eat_on:
-            from food_vision import FoodVision, VK_Z
+            from food_vision import FoodVision, VK_Z, dismiss_overeat_confirm
             self._food_vision = FoodVision()
             if not self._food_vision.ready:
                 self.log("缺少食物状态识别模板（resource/image/exploration/food_*.png），自动吃食物将跳过。")
                 auto_eat_on = False
         else:
             VK_Z = ord("Z")
+            dismiss_overeat_confirm = None
         if auto_jump_on:
             from jump_vision import has_jump_prompt
         else:
             has_jump_prompt = None
+        extract_yellow_candidates = None
         if auto_catch_on:
-            from tongs_vision import TongsVision
+            from tongs_vision import TongsVision, extract_yellow_catch_candidates
+            extract_yellow_candidates = extract_yellow_catch_candidates
             self._tongs_vision = TongsVision()
             if not self._tongs_vision.ready:
                 self.log("缺少赶海识别模板（resource/image/exploration/tongs_catch_icon.png），自动赶海将跳过。")
                 auto_catch_on = False
         if auto_bug_on:
-            from tongs_vision import BugNetVision
+            from tongs_vision import BugNetVision, extract_yellow_catch_candidates
+            extract_yellow_candidates = extract_yellow_catch_candidates
             self._bug_vision = BugNetVision()
             if not self._bug_vision.ready:
                 self.log("缺少捕虫识别模板（resource/image/exploration/bug_catch_icon.png），自动捕虫将跳过。")
@@ -944,17 +1107,29 @@ class Exploration(Runtime):
             if not self._cooking_vision.ready:
                 self.log("缺少辅助做菜识别模板（resource/image/exploration/cook_*.png），辅助做菜将跳过。")
                 cooking_on = False
-        if (
-            not dialogue_on
-            and not pickup_on
-            and not fishing_on
-            and not auto_eat_on
-            and not auto_jump_on
-            and not auto_catch_on
-            and not auto_bug_on
-            and not rhythm_on
-            and not cooking_on
-        ):
+        claim_helpers = None
+        if footprints_on or encyclopedia_on:
+            import claim_assist as claim_helpers
+            self._collection_vision = claim_helpers.CollectionAssistVision()
+            if not self._collection_vision.ready:
+                self.log("缺少橙色礼物角标模板（resource/image/ui/gift_badge.png），足迹手册/万象收藏自动领取将跳过。")
+                footprints_on = False
+                encyclopedia_on = False
+        if (cooking_on or footprints_on or encyclopedia_on) and not fishing_on:
+            self._load_tool_tab_template()
+        if not any((
+            dialogue_on,
+            pickup_on,
+            fishing_on,
+            auto_eat_on,
+            auto_jump_on,
+            auto_catch_on,
+            auto_bug_on,
+            rhythm_on,
+            cooking_on,
+            footprints_on,
+            encyclopedia_on,
+        )):
             return False
 
         adapter = self._foreground_input()
@@ -1010,6 +1185,10 @@ class Exploration(Runtime):
             enabled_desc.append("自动节奏挑战（阿莱舞台对局中纯视觉识别动作并按节拍按键）")
         if cooking_on:
             enabled_desc.append("辅助做菜（烹饪过场、熟练度展示与获得物品页自动按 Esc，不抢鼠标）")
+        if footprints_on:
+            enabled_desc.append("足迹手册自动领取（打开足迹手册时自动领取常驻与每日绕圈奖励）")
+        if encyclopedia_on:
+            enabled_desc.append("万象收藏自动领取（打开万象收藏或子页时自动领取橙色礼物角标奖励）")
         self.log(f"常驻辅助已启动：{'、'.join(enabled_desc)}。")
 
         session = active_session()
@@ -1043,6 +1222,12 @@ class Exploration(Runtime):
         if cooking_on:
             intervals["cooking"] = self.COOKING_INTERVAL
             cooldowns["cooking"] = self.COOKING_COOLDOWN
+        if footprints_on:
+            intervals["footprints"] = self.FOOTPRINTS_INTERVAL
+            cooldowns["footprints"] = self.FOOTPRINTS_COOLDOWN
+        if encyclopedia_on:
+            intervals["encyclopedia"] = self.ENCYCLOPEDIA_INTERVAL
+            cooldowns["encyclopedia"] = self.ENCYCLOPEDIA_COOLDOWN
         schedule = PeriodicSchedule(intervals, cooldowns, now=now)
 
         advances = 0
@@ -1054,6 +1239,8 @@ class Exploration(Runtime):
         bugs = 0
         rhythm_runs = 0
         cooking_clicks = 0
+        footprints_claims = 0
+        encyclopedia_claims = 0
         cook_armed_until = 0.0
         cook_reward_seen = False
         cook_reward_done = False
@@ -1072,6 +1259,11 @@ class Exploration(Runtime):
         bg_key_stall_count = 0
         bg_key_last_sig: np.ndarray | None = None
         bg_use_click_fallback = False
+        fp_reject_sig: np.ndarray | None = None
+        fp_stalled_sig: np.ndarray | None = None
+        enc_reject_sig: np.ndarray | None = None
+        enc_stalled_sig: np.ndarray | None = None
+        bg_capable_names = frozenset({"dialogue", "fishing", "rhythm", "cooking"})
         choice_cache: dict[str, object] = {
             "sig": None,
             "matched": None,
@@ -1084,14 +1276,17 @@ class Exploration(Runtime):
             choice_cache["matched"] = None
             choice_cache["empty_streak"] = 0
             choice_cache["logged_kw"] = None
+            choice_cache["ov_sig"] = None
 
         def _loop() -> bool:
             nonlocal advances, pickups, reels, eats, jumps, catches, bugs, rhythm_runs, cooking_clicks
+            nonlocal footprints_claims, encyclopedia_claims
             nonlocal cook_armed_until, cook_reward_seen, cook_reward_done, cook_reward_miss
             nonlocal cook_showcase_seen, cook_showcase_done, cook_showcase_miss, eat_stall_streak
             nonlocal last_eat_at, eat_cooldown_until, last_dialogue_seen_at
             nonlocal last_teardrop_sig, last_teardrop_at, typing_acted_sig, typing_acted_at
             nonlocal bg_key_stall_count, bg_key_last_sig, bg_use_click_fallback
+            nonlocal fp_reject_sig, fp_stalled_sig, enc_reject_sig, enc_stalled_sig
             while not self.stopped:
                 if not adapter.window_alive():
                     raise GameWindowClosed("连接的游戏窗口已经关闭。")
@@ -1101,53 +1296,71 @@ class Exploration(Runtime):
                     continue
 
                 foreground = adapter.foreground()
+                can_bg_capture = not adapter.capture_requires_foreground
+                now = wall_time.monotonic()
                 if dialogue_on:
                     schedule.intervals["dialogue"] = (
                         self.FOREGROUND_INTERVAL if foreground else self.BACKGROUND_INTERVAL
                     )
                 if pickup_on:
-                    schedule.intervals["pickup"] = self.PICKUP_INTERVAL if foreground else 0.30
+                    schedule.intervals["pickup"] = self.PICKUP_INTERVAL if foreground else 1.00
                 if fishing_on:
-                    can_bg_fish = not adapter.capture_requires_foreground
                     schedule.intervals["fishing"] = (
-                        self.FISHING_INTERVAL if (foreground or can_bg_fish) else 0.50
+                        self.FISHING_INTERVAL if foreground else (0.40 if can_bg_capture else 1.00)
                     )
                 if auto_eat_on:
                     schedule.intervals["auto_eat"] = self.AUTO_EAT_INTERVAL if foreground else 1.20
                 if auto_jump_on:
-                    schedule.intervals["auto_jump"] = self.AUTO_JUMP_INTERVAL if foreground else 0.40
+                    schedule.intervals["auto_jump"] = self.AUTO_JUMP_INTERVAL if foreground else 1.00
                 if auto_catch_on:
-                    schedule.intervals["auto_catch"] = self.AUTO_CATCH_INTERVAL if foreground else 0.40
+                    schedule.intervals["auto_catch"] = self.AUTO_CATCH_INTERVAL if foreground else 1.00
                 if auto_bug_on:
-                    schedule.intervals["auto_bug"] = self.AUTO_BUG_INTERVAL if foreground else 0.40
+                    schedule.intervals["auto_bug"] = self.AUTO_BUG_INTERVAL if foreground else 1.00
                 if rhythm_on:
-                    can_bg_rhythm = not adapter.capture_requires_foreground
                     schedule.intervals["rhythm"] = (
-                        self.RHYTHM_INTERVAL if (foreground or can_bg_rhythm) else 0.50
+                        self.RHYTHM_INTERVAL if foreground else (0.40 if can_bg_capture else 1.00)
                     )
                 if cooking_on:
-                    can_bg_cook = not adapter.capture_requires_foreground
-                    schedule.intervals["cooking"] = (
-                        self.COOKING_INTERVAL if (foreground or can_bg_cook) else 0.45
+                    cook_fg_interval = (
+                        self.COOKING_ARMED_INTERVAL if now <= cook_armed_until else self.COOKING_INTERVAL
                     )
+                    schedule.intervals["cooking"] = (
+                        cook_fg_interval if foreground else (0.50 if can_bg_capture else 1.00)
+                    )
+                if footprints_on:
+                    schedule.intervals["footprints"] = self.FOOTPRINTS_INTERVAL if foreground else 1.00
+                if encyclopedia_on:
+                    schedule.intervals["encyclopedia"] = self.ENCYCLOPEDIA_INTERVAL if foreground else 1.00
 
-                now = wall_time.monotonic()
-                due = schedule.due(now)
+                due = schedule.due(now, coalesce_window=self.COALESCE_WINDOW)
                 if not due:
                     wait_for = max(0.02, schedule.deadline() - now)
-                    fast_mode = fishing_on or auto_jump_on or auto_catch_on or auto_bug_on or rhythm_on
-                    if not self._assist_pause(min(wait_for, 0.08 if fast_mode else 0.12)):
+                    if not self._assist_pause(min(wait_for, 0.12)):
                         break
                     continue
 
-                if adapter.capture_requires_foreground and not foreground:
+                # Skip screencap completely when unfocused if no due feature can act in background.
+                if not foreground and (
+                    adapter.capture_requires_foreground
+                    or not any(name in bg_capable_names for name in due)
+                ):
+                    now_skip = wall_time.monotonic()
                     for name in due:
-                        schedule.checked(name, wall_time.monotonic(), acted=False)
+                        schedule.checked(name, now_skip, acted=False)
                     continue
 
                 frame = self._capture_assist()
                 frame_ts = wall_time.monotonic()
                 dialogue_active_now = False
+                tab_visible_resolved = False
+                tab_visible: bool | None = None
+
+                def _get_tab_visible() -> bool | None:
+                    nonlocal tab_visible_resolved, tab_visible
+                    if not tab_visible_resolved:
+                        tab_visible = self._is_tab_hud_visible(frame)
+                        tab_visible_resolved = True
+                    return tab_visible
 
                 if "rhythm" in due and self._rhythm_vision is not None and run_rhythm_session is not None:
                     rhythm_acted = False
@@ -1209,16 +1422,47 @@ class Exploration(Runtime):
                             last_teardrop_at = 0.0
                             typing_acted_sig = None
                             typing_acted_at = 0.0
+                            handled_overeat = False
+                            if auto_eat_on and not self.stopped:
+                                ov_sig = self._choice_menu_sig(frame, hit.box) if hit.box is not None else None
+                                prev_ov = choice_cache.get("ov_sig")
+                                need_ov_chk = (
+                                    ov_sig is None
+                                    or prev_ov is None
+                                    or getattr(prev_ov, "shape", None) != ov_sig.shape
+                                    or float(np.abs(prev_ov - ov_sig).mean()) >= 3.5
+                                )
+                                if need_ov_chk:
+                                    if self._dismiss_overeat_assist(adapter, frame, is_fg):
+                                        acted = True
+                                        handled_overeat = True
+                                        _reset_choice_cache()
+                                        schedule.cooldowns["dialogue"] = self.CHOICE_COOLDOWN
+                                        eat_cooldown_until = max(eat_cooldown_until, now_d + 8.0)
+                                    else:
+                                        choice_cache["ov_sig"] = ov_sig
                             should_pick = (
-                                choice_mode == "first"
-                                or (choice_mode == "single" and hit.choice_count == 1)
+                                not handled_overeat
+                                and (
+                                    choice_mode == "first"
+                                    or (choice_mode == "single" and hit.choice_count == 1)
+                                )
                             )
                             if should_pick and hit.box is not None:
                                 blocked, matched_kw = self._should_skip_choice_menu(
                                     frame, hit, choice_blacklist, choice_cache
                                 )
                                 if blocked:
-                                    if matched_kw and choice_cache.get("logged_kw") != matched_kw:
+                                    if (
+                                        auto_eat_on
+                                        and matched_kw in MANDATORY_DIALOGUE_CHOICE_BLACKLIST
+                                    ):
+                                        if self._dismiss_overeat_assist(adapter, frame, is_fg):
+                                            acted = True
+                                            _reset_choice_cache()
+                                            schedule.cooldowns["dialogue"] = self.CHOICE_COOLDOWN
+                                            eat_cooldown_until = max(eat_cooldown_until, now_d + 8.0)
+                                    if not acted and matched_kw and choice_cache.get("logged_kw") != matched_kw:
                                         choice_cache["logged_kw"] = matched_kw
                                         self.log(
                                             f"检测到友邻/受保护对话选项（命中「{matched_kw}」），已暂停自动选择等待手动操作。",
@@ -1289,47 +1533,80 @@ class Exploration(Runtime):
                                 )
                     schedule.checked("dialogue", wall_time.monotonic(), acted=acted)
 
-                # Priority: check zero-stamina auto-eat BEFORE stamina-consuming tools
-                # (fishing / tongs / bug net) so zero hunger always eats first instead of
-                # triggering tool actions or interrupting the eating animation.
-                stamina_tool_due = any(
-                    name in due for name in ("fishing", "auto_catch", "auto_bug")
+                # Priority: check zero-stamina auto-eat on its own 0.80s cadence OR lazily
+                # right before a stamina tool fires (avoiding 10 Hz redundant checks).
+                eat_checked_this_frame = False
+                eat_blocks_stamina_tools = (
+                    self._food_vision is not None
+                    and last_eat_at > 0.0
+                    and (wall_time.monotonic() - last_eat_at) < self.AUTO_EAT_GUARD
                 )
-                eat_blocks_stamina_tools = False
-                if self._food_vision is not None and ("auto_eat" in due or stamina_tool_due):
+
+                def _check_auto_eat(*, force_schedule_mark: bool = False) -> bool:
+                    nonlocal eats, eat_stall_streak, last_eat_at, eat_cooldown_until
+                    nonlocal eat_checked_this_frame, eat_blocks_stamina_tools
+                    if self._food_vision is None or eat_checked_this_frame:
+                        return eat_blocks_stamina_tools
+                    eat_checked_this_frame = True
                     eat_acted = False
                     now_e = wall_time.monotonic()
                     in_dialogue_guard = dialogue_active_now or (now_e - last_dialogue_seen_at) < 0.60
                     in_eat_anim = last_eat_at > 0.0 and (now_e - last_eat_at) < self.AUTO_EAT_GUARD
                     if in_eat_anim:
                         eat_blocks_stamina_tools = True
-                    if not in_dialogue_guard and frame is not None and adapter.foreground() and not self.stopped:
-                        food_st = self._food_vision.inspect(frame)
-                        if food_st.should_eat:
-                            if now_e >= eat_cooldown_until:
-                                eat_acted = bool(self.controller.post_click_key(VK_Z).wait().succeeded)
-                                if eat_acted:
-                                    eats += 1
-                                    eat_stall_streak += 1
-                                    last_eat_at = wall_time.monotonic()
-                                    cooldown = (
-                                        8.0 if eat_stall_streak >= 2 else self.AUTO_EAT_COOLDOWN
-                                    )
-                                    eat_cooldown_until = last_eat_at + cooldown
-                                    schedule.cooldowns["auto_eat"] = cooldown
-                                    eat_blocks_stamina_tools = True
-                                    if eats == 1 or eats % 10 == 0:
-                                        self.log(
-                                            f"自动吃食物已触发 {eats} 次（饥饿值为 0，已按 Z）。",
-                                            detail=True,
-                                        )
-                            elif eat_stall_streak < 2:
-                                eat_blocks_stamina_tools = True
-                        elif not in_eat_anim:
+                    if frame is not None and adapter.foreground() and not self.stopped:
+                        # The overeat prompt ("现在似乎还不是很饿，需要吃饭吗？" + 继续食用/取消)
+                        # renders as a dialogue choice bubble, so `dialogue_active_now` is True
+                        # while it is open. Check and cancel it BEFORE the `in_dialogue_guard`
+                        # check whenever Auto-Eat itself recently pressed Z.
+                        if (
+                            dismiss_overeat_confirm is not None
+                            and last_eat_at > 0.0
+                            and (now_e - last_eat_at) < 6.0
+                            and not self._food_vision.is_hud_visible(frame)
+                            and self._dismiss_overeat_assist(adapter, frame, True)
+                        ):
+                            eat_acted = True
                             eat_stall_streak = 0
+                            eat_cooldown_until = wall_time.monotonic() + self.AUTO_EAT_COOLDOWN
                             schedule.cooldowns["auto_eat"] = self.AUTO_EAT_COOLDOWN
-                    if "auto_eat" in due or eat_acted:
+                            eat_blocks_stamina_tools = True
+                        elif not in_dialogue_guard:
+                            food_st = self._food_vision.inspect(frame)
+                            if food_st.should_eat:
+                                if now_e >= eat_cooldown_until:
+                                    eat_acted = bool(self.controller.post_click_key(VK_Z).wait().succeeded)
+                                    if eat_acted:
+                                        eats += 1
+                                        eat_stall_streak += 1
+                                        last_eat_at = wall_time.monotonic()
+                                        cooldown = (
+                                            8.0 if eat_stall_streak >= 2 else self.AUTO_EAT_COOLDOWN
+                                        )
+                                        eat_cooldown_until = last_eat_at + cooldown
+                                        schedule.cooldowns["auto_eat"] = cooldown
+                                        eat_blocks_stamina_tools = True
+                                        if eats == 1 or eats % 10 == 0 or food_st.low_stamina_toast:
+                                            trigger_reason = (
+                                                "检测到力气不足提示"
+                                                if food_st.low_stamina_toast and not food_st.hunger_zero
+                                                else "饥饿值为 0"
+                                            )
+                                            self.log(
+                                                f"自动吃食物已触发 {eats} 次（{trigger_reason}，已按 Z）。",
+                                                detail=True,
+                                            )
+                                elif eat_stall_streak < 2:
+                                    eat_blocks_stamina_tools = True
+                            elif not in_eat_anim:
+                                eat_stall_streak = 0
+                                schedule.cooldowns["auto_eat"] = self.AUTO_EAT_COOLDOWN
+                    if force_schedule_mark or eat_acted:
                         schedule.checked("auto_eat", wall_time.monotonic(), acted=eat_acted)
+                    return eat_blocks_stamina_tools
+
+                if "auto_eat" in due and self._food_vision is not None:
+                    _check_auto_eat(force_schedule_mark=True)
 
                 if "fishing" in due and self._fishing_vision is not None:
                     fishing_acted = False
@@ -1343,14 +1620,16 @@ class Exploration(Runtime):
                         and can_reel_now
                         and not self.stopped
                     ):
-                        # Only scan for bite icon when actively fishing (Tab hidden) or if tool_tab unavailable.
-                        in_water = (
-                            not self._fishing_vision.tool_tab_ready
-                            or not self._fishing_vision.is_tool_visible(frame)
-                        )
+                        # Only scan for bite icon when actively cast in water:
+                        # 1. Tab tool badge hidden, AND
+                        # 2. Shifted active rod silhouette visible (skips all UI menus in <0.1ms).
+                        tv = _get_tab_visible()
+                        in_water = tv is not True
+                        if in_water and self._fishing_vision.rod_action_ready:
+                            in_water = self._fishing_vision.is_fishing_rod_active(frame)
                         if in_water:
                             bite = self._fishing_vision.detect_bite(frame)
-                            if bite is not None:
+                            if bite is not None and not _check_auto_eat():
                                 fishing_acted = True
                                 reels += 1
                                 result = self._run_auto_reel(adapter, self._fishing_vision)
@@ -1402,8 +1681,23 @@ class Exploration(Runtime):
                                     )
                     schedule.checked("auto_jump", wall_time.monotonic(), acted=jump_acted)
 
+                # Share one half-res yellow candidate scan across both auto_catch and auto_bug.
+                yellow_candidates_computed = False
+                yellow_candidates: list[tuple[int, int, int, int]] = []
+
+                def _get_yellow_candidates() -> list[tuple[int, int, int, int]]:
+                    nonlocal yellow_candidates_computed, yellow_candidates
+                    if not yellow_candidates_computed:
+                        yellow_candidates = (
+                            extract_yellow_candidates(frame)
+                            if extract_yellow_candidates is not None and frame is not None
+                            else []
+                        )
+                        yellow_candidates_computed = True
+                    return yellow_candidates
+
+                catch_acted = False
                 if "auto_catch" in due and self._tongs_vision is not None:
-                    catch_acted = False
                     now_c = wall_time.monotonic()
                     in_dialogue_guard = dialogue_active_now or (now_c - last_dialogue_seen_at) < 0.55
                     if (
@@ -1413,8 +1707,9 @@ class Exploration(Runtime):
                         and adapter.foreground()
                         and not self.stopped
                     ):
-                        c_hit = self._tongs_vision.detect(frame)
-                        if c_hit is not None and adapter.foreground() and not self.stopped:
+                        cands = _get_yellow_candidates()
+                        c_hit = self._tongs_vision.detect(frame, candidates=cands) if cands else None
+                        if c_hit is not None and not _check_auto_eat() and adapter.foreground() and not self.stopped:
                             catch_acted = adapter.click_mouse(0, seconds=0.05)
                             if catch_acted:
                                 catches += 1
@@ -1430,14 +1725,16 @@ class Exploration(Runtime):
                     now_b = wall_time.monotonic()
                     in_dialogue_guard = dialogue_active_now or (now_b - last_dialogue_seen_at) < 0.55
                     if (
-                        not in_dialogue_guard
+                        not catch_acted
+                        and not in_dialogue_guard
                         and not eat_blocks_stamina_tools
                         and frame is not None
                         and adapter.foreground()
                         and not self.stopped
                     ):
-                        b_hit = self._bug_vision.detect(frame)
-                        if b_hit is not None and adapter.foreground() and not self.stopped:
+                        cands = _get_yellow_candidates()
+                        b_hit = self._bug_vision.detect(frame, candidates=cands) if cands else None
+                        if b_hit is not None and not _check_auto_eat() and adapter.foreground() and not self.stopped:
                             bug_acted = adapter.click_mouse(0, seconds=0.05)
                             if bug_acted:
                                 bugs += 1
@@ -1453,7 +1750,13 @@ class Exploration(Runtime):
                     can_cook_now = adapter.foreground() or (
                         not adapter.capture_requires_foreground and adapter.capturable()
                     )
-                    if not dialogue_active_now and frame is not None and can_cook_now and not self.stopped:
+                    if (
+                        not dialogue_active_now
+                        and frame is not None
+                        and can_cook_now
+                        and not self.stopped
+                        and _get_tab_visible() is not True
+                    ):
                         now_k = wall_time.monotonic()
                         armed = now_k <= cook_armed_until
                         if not armed:
@@ -1516,6 +1819,202 @@ class Exploration(Runtime):
                                         detail=True,
                                     )
                     schedule.checked("cooking", wall_time.monotonic(), acted=cook_acted)
+
+                # Share one orange gift-badge scan across Footprints & Encyclopedia (only when Tab HUD is hidden).
+                ui_claim_due = (
+                    self._collection_vision is not None
+                    and claim_helpers is not None
+                    and ("footprints" in due or "encyclopedia" in due)
+                )
+                shared_badges: list[tuple[int, int]] | None = None
+                if (
+                    ui_claim_due
+                    and not dialogue_active_now
+                    and frame is not None
+                    and adapter.foreground()
+                    and not self.stopped
+                    and _get_tab_visible() is not True
+                ):
+                    shared_badges = self._collection_vision.scan_gift_badges(frame)
+                elif ui_claim_due and _get_tab_visible() is True:
+                    # Back in 3D world -> reset per-visit reject/stall latches cleanly.
+                    fp_reject_sig = None
+                    fp_stalled_sig = None
+                    enc_reject_sig = None
+                    enc_stalled_sig = None
+
+                if "footprints" in due and self._collection_vision is not None and claim_helpers is not None:
+                    fp_acted = False
+                    if (
+                        shared_badges is not None
+                        and frame is not None
+                        and adapter.foreground()
+                        and not self.stopped
+                        and self._collection_vision.has_footprints_cue(frame, badges=shared_badges)
+                    ):
+                        hdr_sig = self._collection_vision.header_signature(
+                            frame, claim_helpers.FOOTPRINTS_HEADER_ROI
+                        )
+                        body_sig = self._collection_vision.header_signature(
+                            frame, (40, 68, 1200, 632)
+                        )
+                        is_rejected = (
+                            fp_reject_sig is not None
+                            and not self._collection_vision.sig_changed(fp_reject_sig, hdr_sig)
+                        )
+                        is_stalled = (
+                            fp_stalled_sig is not None
+                            and not self._collection_vision.sig_changed(fp_stalled_sig, body_sig)
+                        )
+                        if not is_rejected and not is_stalled:
+                            on_fp = (
+                                self.find_text(
+                                    claim_helpers.FOOTPRINTS_HEADER_KEYWORDS,
+                                    roi=claim_helpers.FOOTPRINTS_HEADER_ROI,
+                                    frame=frame,
+                                )
+                                is not None
+                            )
+                            if not on_fp:
+                                fp_reject_sig = hdr_sig
+                            else:
+                                fp_reject_sig = None
+                                perm_got, daily_got = claim_helpers.claim_footprints_current_page(
+                                    self,
+                                    self._collection_vision.badge_template,
+                                    resident_mode=True,
+                                    capture_fn=self._capture_assist,
+                                    click_fn=lambda x, y, d: self._assist_click(adapter, x, y, d),
+                                    scroll_fn=lambda x, y, dy, st, d: self._assist_scroll(
+                                        adapter, x, y, dy, st, d
+                                    ),
+                                    swipe_fn=lambda x1, y1, x2, y2, dur, d: self._assist_swipe(
+                                        adapter, x1, y1, x2, y2, dur, d
+                                    ),
+                                    sleep_fn=self._assist_pause,
+                                    now_fn=wall_time.monotonic,
+                                    is_stopped=lambda: self.stopped or not adapter.foreground(),
+                                )
+                                total_fp = perm_got + daily_got
+                                if total_fp > 0:
+                                    fp_acted = True
+                                    fp_stalled_sig = None
+                                    footprints_claims += total_fp
+                                    detail_part = (
+                                        f"（常驻 {perm_got} 项，每日绕圈 {daily_got} 次）"
+                                        if daily_got > 0
+                                        else ""
+                                    )
+                                    self.log(
+                                        f"常驻足迹手册自动领取完成：本次领取 {total_fp} 项{detail_part}（累计 {footprints_claims} 项）。",
+                                        detail=True,
+                                    )
+                                else:
+                                    fp_stalled_sig = body_sig
+                    schedule.checked("footprints", wall_time.monotonic(), acted=fp_acted)
+                    if fp_acted:
+                        now_fp = wall_time.monotonic()
+                        for name in due:
+                            if name != "footprints":
+                                schedule.checked(name, now_fp, acted=False)
+                        continue
+
+                if "encyclopedia" in due and self._collection_vision is not None and claim_helpers is not None:
+                    enc_acted = False
+                    if (
+                        shared_badges is not None
+                        and frame is not None
+                        and adapter.foreground()
+                        and not self.stopped
+                        and self._collection_vision.has_encyclopedia_cue(frame, badges=shared_badges)
+                    ):
+                        hdr_sig = self._collection_vision.header_signature(
+                            frame, (20, 15, 270, 75)
+                        )
+                        body_sig = self._collection_vision.header_signature(
+                            frame, claim_helpers.BADGE_SCAN_ROI
+                        )
+                        is_rejected = (
+                            enc_reject_sig is not None
+                            and not self._collection_vision.sig_changed(enc_reject_sig, hdr_sig)
+                        )
+                        is_stalled = (
+                            enc_stalled_sig is not None
+                            and not self._collection_vision.sig_changed(enc_stalled_sig, body_sig)
+                        )
+                        if not is_rejected and not is_stalled:
+                            in_main = claim_helpers.is_encyclopedia_main_header(self, frame)
+                            in_value_page = (
+                                not in_main
+                                and claim_helpers.is_encyclopedia_value_header(self, frame)
+                            )
+                            in_category = (
+                                not in_main
+                                and not in_value_page
+                                and self.find_text(
+                                    claim_helpers.ENCYCLOPEDIA_CATEGORY_KEYWORDS,
+                                    roi=claim_helpers.ENCYCLOPEDIA_CATEGORY_HEADER_ROI,
+                                    frame=frame,
+                                )
+                                is not None
+                                and (
+                                    claim_helpers.is_encyclopedia_bar_expanded(frame)
+                                    or self.find_text(
+                                        "收集度",
+                                        roi=claim_helpers.ENCYCLOPEDIA_CAPSULE_ROI,
+                                        frame=frame,
+                                    )
+                                    is not None
+                                )
+                            )
+                            if not in_main and not in_value_page and not in_category:
+                                enc_reject_sig = hdr_sig
+                            else:
+                                enc_reject_sig = None
+                                if in_main:
+                                    got = claim_helpers.claim_encyclopedia_main_page(
+                                        self,
+                                        self._collection_vision.badge_template,
+                                        resident_mode=True,
+                                        capture_fn=self._capture_assist,
+                                        click_fn=lambda x, y, d: self._assist_click(adapter, x, y, d),
+                                        swipe_fn=lambda x1, y1, x2, y2, dur, d: self._assist_swipe(
+                                            adapter, x1, y1, x2, y2, dur, d
+                                        ),
+                                        is_stopped=lambda: self.stopped or not adapter.foreground(),
+                                    )
+                                elif in_value_page:
+                                    got = claim_helpers.claim_encyclopedia_collection_value_page(
+                                        self,
+                                        self._collection_vision.badge_template,
+                                        return_to_main=False,
+                                        capture_fn=self._capture_assist,
+                                        click_fn=lambda x, y, d: self._assist_click(adapter, x, y, d),
+                                        is_stopped=lambda: self.stopped or not adapter.foreground(),
+                                    )
+                                else:
+                                    got = claim_helpers.claim_encyclopedia_category_page(
+                                        self,
+                                        self._collection_vision.badge_template,
+                                        return_to_main=False,
+                                        capture_fn=self._capture_assist,
+                                        click_fn=lambda x, y, d: self._assist_click(adapter, x, y, d),
+                                        swipe_fn=lambda x1, y1, x2, y2, dur, d: self._assist_swipe(
+                                            adapter, x1, y1, x2, y2, dur, d
+                                        ),
+                                        is_stopped=lambda: self.stopped or not adapter.foreground(),
+                                    )
+                                if got > 0:
+                                    enc_acted = True
+                                    enc_stalled_sig = None
+                                    encyclopedia_claims += got
+                                    self.log(
+                                        f"常驻万象收藏自动领取完成：本次领取 {got} 项收藏奖励（累计 {encyclopedia_claims} 项）。",
+                                        detail=True,
+                                    )
+                                else:
+                                    enc_stalled_sig = body_sig
+                    schedule.checked("encyclopedia", wall_time.monotonic(), acted=enc_acted)
             return True
 
         try:
