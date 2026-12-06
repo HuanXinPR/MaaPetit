@@ -193,7 +193,18 @@ class BazaarBridgeFishingAction(CustomAction):
         if st_now is not None and st_now.hud_visible and not st_now.food_configured:
             runtime.log("检测到角色没有力气且快捷栏未配置食物，街市绕桥钓鱼安全停止。")
             return (False, False)
-        ate_ok, _, _ = perform_safe_eat(runtime, food_vision, ref_frame, max_attempts=1)
+        toast_chk = (
+            (lambda f: runtime.find_text(NO_STAMINA_KEYWORDS, roi=CENTER_TOAST_ROI, frame=f) is not None)
+            if callable(getattr(runtime, "find_text", None))
+            else None
+        )
+        ate_ok, _, _ = perform_safe_eat(
+            runtime,
+            food_vision,
+            ref_frame,
+            max_attempts=1,
+            stamina_toast_active_fn=toast_chk,
+        )
         return (True, ate_ok)
 
     def _pitch_to_top_down(
@@ -854,6 +865,16 @@ class BazaarBridgeFishingAction(CustomAction):
         runtime.log(f"第 {cast_idx} 竿收线未完成（{reel_outcome}），继续扫描。", detail=True)
         return ("miss", eats_added)
 
+    @staticmethod
+    def _same_other_cast(
+        a: BazaarOtherCastHit,
+        b: BazaarOtherCastHit,
+        *,
+        max_dist_px: float = 120.0,
+    ) -> bool:
+        """Require same target kind and <= max_dist_px center drift across 2-frame competition checks."""
+        return a.kind == b.kind and math.hypot(b.cx - a.cx, b.cy - a.cy) <= max_dist_px
+
     def _confirm_other_player_cast(
         self,
         runtime: Runtime,
@@ -874,7 +895,10 @@ class BazaarBridgeFishingAction(CustomAction):
         frame2 = runtime.capture()
         if fishing_vision.tool_tab_ready and not fishing_vision.is_tool_visible(frame2):
             return None
-        return detect_bazaar_other_player_cast(frame2, active_side=side)
+        hit2 = detect_bazaar_other_player_cast(frame2, active_side=side)
+        if hit2 is not None and self._same_other_cast(hit1, hit2):
+            return hit2
+        return None
 
     def _make_aim_competition_guard(
         self,
@@ -917,7 +941,7 @@ class BazaarBridgeFishingAction(CustomAction):
                 allow_line_check=ret is not None,
                 cache=ctx,
             )
-            if hit2 is not None:
+            if hit2 is not None and self._same_other_cast(hit1, hit2):
                 return "other_player_cast"
             return None
 

@@ -181,6 +181,38 @@ class Runtime:
             succeeded = bool(
                 self._foreground_input().click_window_pos(cx, cy, with_cursor_pos=True, hold_alt=hold_alt)
             )
+        elif (
+            hold_alt
+            and callable(getattr(self.controller, "post_key_down", None))
+            and callable(getattr(self.controller, "post_key_up", None))
+        ):
+            alt_vk = 0x12  # VK_MENU (18)
+            gk = getattr(self, "game_keys", None)
+            if gk is not None:
+                try:
+                    binding = gk.get("cursor")
+                    if binding is not None and getattr(binding, "kind", "key") != "mouse":
+                        alt_vk = int(binding.code)
+                except Exception:
+                    pass
+            key_down_attempted = False
+            raised = False
+            try:
+                key_down_attempted = True
+                self.controller.post_key_down(alt_vk).wait()
+                self.sleep(0.08)
+                succeeded = bool(self.controller.post_click(cx, cy).wait().succeeded)
+                self.sleep(0.03)
+            except BaseException:
+                raised = True
+                raise
+            finally:
+                if key_down_attempted:
+                    try:
+                        self.controller.post_key_up(alt_vk).wait()
+                    except Exception:
+                        if not raised:
+                            raise
         else:
             succeeded = bool(self.controller.post_click(cx, cy).wait().succeeded)
         if succeeded and post_delay > 0:

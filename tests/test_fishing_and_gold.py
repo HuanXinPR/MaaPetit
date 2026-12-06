@@ -554,12 +554,16 @@ class TestCoastalOnlineAdaptation(unittest.TestCase):
         adapter = SimpleNamespace(release=lambda: None, check=lambda: None)
         fvision = SimpleNamespace(tool_tab_ready=False)
 
-        # 1. Strict mode: reticle covers candidate yet stays dashed -> on_target_miss.
+        # 1. Strict mode: reticle covers candidate and all 6 hex micro-probe offsets stay dashed -> on_target_miss.
         fake_fish = _fish(400, 300, dist=180, source="night_rim")
         ret_miss = iter([
             CastReticle("miss", 400, 300, 0.9, 0.4, 8, 50),
-            CastReticle("miss", 405, 300, 0.9, 0.4, 8, 50),
-            CastReticle("miss", 400, 305, 0.9, 0.4, 8, 50),
+            CastReticle("miss", 442, 300, 0.9, 0.4, 8, 50),
+            CastReticle("miss", 428, 268, 0.9, 0.4, 8, 50),
+            CastReticle("miss", 372, 268, 0.9, 0.4, 8, 50),
+            CastReticle("miss", 358, 300, 0.9, 0.4, 8, 50),
+            CastReticle("miss", 372, 332, 0.9, 0.4, 8, 50),
+            CastReticle("miss", 428, 332, 0.9, 0.4, 8, 50),
             CastReticle("red", 900, 300, 0.2, 0.6, 0, 500),
         ])
         coastal_miss = SimpleNamespace(detect_cast_reticle=lambda _f: next(ret_miss, None))
@@ -610,12 +614,16 @@ class TestCoastalOnlineAdaptation(unittest.TestCase):
         self.assertEqual(res_clamp.status, "cancelled")
         self.assertEqual(res_clamp.cancel_reason, "out_of_range")
 
-        # 3. Stationary mode: candidate fails on_target_miss, then sweep hits real fish.
+        # 3. Stationary mode: candidate fails all 6 hex micro-probe offsets (on_target_miss), then sweep hits real fish.
         bad_cand = _fish(400, 300, dist=180, source="day_neutral")
         ret_stat = iter([
             CastReticle("miss", 400, 300, 0.9, 0.4, 8, 50),
-            CastReticle("miss", 412, 300, 0.9, 0.4, 8, 50),
-            CastReticle("miss", 400, 312, 0.9, 0.4, 8, 50),
+            CastReticle("miss", 442, 300, 0.9, 0.4, 8, 50),
+            CastReticle("miss", 428, 268, 0.9, 0.4, 8, 50),
+            CastReticle("miss", 372, 268, 0.9, 0.4, 8, 50),
+            CastReticle("miss", 358, 300, 0.9, 0.4, 8, 50),
+            CastReticle("miss", 372, 332, 0.9, 0.4, 8, 50),
+            CastReticle("miss", 428, 332, 0.9, 0.4, 8, 50),
             CastReticle("hit", 320, 300, 0.95, 0.95, 0, 120),
         ])
         coastal_stat = SimpleNamespace(detect_cast_reticle=lambda _f: next(ret_stat, None))

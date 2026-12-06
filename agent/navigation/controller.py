@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
+import logging
 import os
 import re
 import time as wall_time
@@ -27,6 +28,7 @@ _SMTO_NORMAL = 0x0000
 _ERROR_TIMEOUT = 1460
 _WINDOW_SEND_TIMEOUT_MS = 2000
 _MONITOR_DEFAULTTONEAREST = 2
+_LOGGER = logging.getLogger(__name__)
 
 
 class _MONITORINFO(ctypes.Structure):
@@ -766,15 +768,33 @@ class ForegroundInput:
         self._bg_left_lparam = lparam
         return True
 
-    def bg_left_up(self) -> None:
+    def _post_bg_left_up(self, lparam: int) -> bool:
+        """Post `WM_LBUTTONUP` with one retry; retain pending held state if both attempts fail."""
+        if not self.user32.IsWindow(self.hwnd):
+            self._bg_left_held = False
+            self._bg_left_lparam = 0
+            return True
+        posted = bool(self.user32.PostMessageW(self.hwnd, _WM_LBUTTONUP, 0, lparam))
+        if not posted:
+            posted = bool(self.user32.PostMessageW(self.hwnd, _WM_LBUTTONUP, 0, lparam))
+        if posted:
+            self._bg_left_held = False
+            self._bg_left_lparam = 0
+            return True
+        self._bg_left_held = True
+        self._bg_left_lparam = lparam
+        _LOGGER.warning(
+            "Background PostMessageW WM_LBUTTONUP failed (hwnd=%s, lparam=0x%x); keeping held state for retry.",
+            self.hwnd,
+            lparam,
+        )
+        return False
+
+    def bg_left_up(self) -> bool:
         """Release any background Left Mouse hold posted by `bg_left_down`."""
         if not self._bg_left_held:
-            return
-        lparam = self._bg_left_lparam
-        self._bg_left_held = False
-        self._bg_left_lparam = 0
-        if self.user32.IsWindow(self.hwnd):
-            self.user32.PostMessageW(self.hwnd, _WM_LBUTTONUP, 0, lparam)
+            return True
+        return self._post_bg_left_up(self._bg_left_lparam)
 
     def release(self):
         # Maa Seize's key_up can refocus the game. Direct ups on focus loss avoid
@@ -1052,10 +1072,14 @@ def swipe_controller(
     if slp(0.015) is False or is_stopped() or not is_ready():
         return False
 
-    if not controller.post_touch_down(sx1, sy1, contact).wait().succeeded:
-        return False
-    pressed = True
+    down_attempted = False
+    pressed = False
     try:
+        down_attempted = True
+        # Keep down_attempted=True even if wait().succeeded is False so finally idempotently releases LMB.
+        if not controller.post_touch_down(sx1, sy1, contact).wait().succeeded:
+            return False
+        pressed = True
         if slp(0.015) is False or is_stopped() or not is_ready():
             return False
 
@@ -1117,7 +1141,7 @@ def swipe_controller(
 
         return not is_stopped() and bool(is_ready())
     finally:
-        if pressed:
+        if pressed or down_attempted:
             still_ready = bool(is_ready())
             released = False
             if still_ready:

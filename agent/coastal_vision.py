@@ -37,14 +37,17 @@ _ELLIPSE_SIN = np.sin(_ELLIPSE_THETAS)
 _RED_THETAS = np.linspace(0.0, 2.0 * np.pi, 36, endpoint=False, dtype=np.float32)
 _RED_COS = np.cos(_RED_THETAS)
 _RED_SIN = np.sin(_RED_THETAS)
+_BEACON_THETAS = np.linspace(0.0, 2.0 * np.pi, 16, endpoint=False, dtype=np.float32)
+_BEACON_COS = np.cos(_BEACON_THETAS)
+_BEACON_SIN = np.sin(_BEACON_THETAS)
 
 _MICRO_SWEEP_OFFSETS: tuple[tuple[int, int], ...] = (
-    (36, 0),
-    (0, -32),
-    (-36, 0),
-    (0, 32),
-    (52, -26),
-    (-52, 26),
+    (42, 0),
+    (28, -32),
+    (-28, -32),
+    (-42, 0),
+    (-28, 32),
+    (28, 32),
 )
 
 # Relative water-scan sweep for stationary fishing when no fish shadow is pre-localized.
@@ -445,9 +448,10 @@ class CoastalAdaptiveTracker:
             if now is not None:
                 self.last_activity_at = now
                 self.last_relax_at = None
-            cur_bias = self.branch_bias.get(src, 1.0)
-            if cur_bias > 1.0:
-                self.branch_bias[src] = max(1.0, round(cur_bias - 0.04, 4))
+            if src not in aim_res.rejected_sources:
+                cur_bias = self.branch_bias.get(src, 1.0)
+                if cur_bias > 1.0:
+                    self.branch_bias[src] = max(1.0, round(cur_bias - 0.04, 4))
             if self.global_scale > 1.0:
                 self.global_scale = max(1.0, round(self.global_scale - 0.04, 4))
             if notes:
@@ -526,6 +530,121 @@ def _fast_morph_close(mask: np.ndarray, ksize: int) -> np.ndarray:
     return cv2.resize(closed, (w, h), interpolation=cv2.INTER_NEAREST)
 
 
+def _fast_gaussian_sigma(arr: np.ndarray, sigma: float = 30.0, scale: int = 4) -> np.ndarray:
+    """Approximate large-radius background Gaussian blur via 4x downsampling (~10x faster)."""
+    h, w = arr.shape[:2]
+    sw, sh = max(16, w // scale), max(16, h // scale)
+    if sw >= w or sh >= h:
+        return cv2.GaussianBlur(arr, (0, 0), sigmaX=sigma, sigmaY=sigma)
+    small = cv2.resize(arr, (sw, sh), interpolation=cv2.INTER_AREA)
+    sub_sigma = sigma / float(scale)
+    blurred = cv2.GaussianBlur(small, (0, 0), sigmaX=sub_sigma, sigmaY=sub_sigma)
+    return cv2.resize(blurred, (w, h), interpolation=cv2.INTER_LINEAR)
+
+
+def _split_reticle_move(dx: int, dy: int, *, max_dy_chunk: int = 260) -> list[tuple[int, int]]:
+    """Split vertical reticle deltas exceeding `relative_camera`'s ±300 limit into <=2 legal steps."""
+    if dx == 0 and dy == 0:
+        return []
+    if abs(dy) <= max_dy_chunk:
+        return [(dx, dy)]
+    dx1 = int(round(dx * 0.5))
+    dy1 = int(round(dy * 0.5))
+    return [(dx1, dy1), (dx - dx1, dy - dy1)]
+
+
+def _extend_sunlit_teal_shelf_arrays(
+    base_ocean: np.ndarray,
+    b: np.ndarray,
+    g: np.ndarray,
+    r: np.ndarray,
+    hh: np.ndarray,
+    ss: np.ndarray,
+    vv: np.ndarray,
+    r_ratio: np.ndarray,
+    fh: int,
+    fw: int,
+) -> np.ndarray:
+    """Geodesically extend bright sunlit open ocean (median V >= 150) into adjacent smooth
+    turquoise/cyan-teal nearshore water where daytime coastal fish swim, stopping cleanly
+    before surf foam, sand, grass, and darker overcast/night seagrass reefs.
+
+    Always returns a mask that is a superset of `base_ocean`.
+    """
+    if int(np.count_nonzero(base_ocean)) < 12000:
+        return base_ocean
+    if float(np.median(vv[base_ocean > 0])) < 150.0:
+        return base_ocean
+    white_foam = ((ss <= 52.0) & (vv >= 168.0)).astype(np.uint8) * 255
+    white_foam = cv2.morphologyEx(
+        white_foam, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    )
+    not_foam = white_foam == 0
+    rg_ratio = r / np.maximum(g, 1.0)
+    shelf = (
+        (hh >= 78.0)
+        & (hh <= 97.0)
+        & (ss >= 145.0)
+        & (vv >= 118.0)
+        & (vv <= 235.0)
+        & (r_ratio <= 0.42)
+        & (rg_ratio <= 0.37)
+        & ((b - g) >= -32.0)
+        & ((b - g) <= 22.0)
+        & not_foam
+    ).astype(np.uint8) * 255
+    shelf = cv2.morphologyEx(
+        shelf, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    )
+    if int(np.count_nonzero(shelf)) < 4000:
+        return base_ocean
+    merged = _fast_morph_close(cv2.bitwise_or(base_ocean, shelf), 21)
+    merged[~not_foam] = 0
+    merged_anchor = cv2.bitwise_or(base_ocean, merged)
+    num_s, lbl_s, _, _ = cv2.connectedComponentsWithStats(merged_anchor)
+    ext = np.zeros_like(base_ocean)
+    for s_lbl in range(1, num_s):
+        cm = lbl_s == s_lbl
+        if np.any(base_ocean[cm] > 0):
+            ext[cm] = 255
+    added = (ext > 0) & (base_ocean == 0)
+    if int(np.count_nonzero(added)) < 4000:
+        return base_ocean
+    vv_f = vv.astype(np.float32)
+    vv_hf_s = np.abs(vv_f - cv2.GaussianBlur(vv_f, (0, 0), 2.0))
+    if float(np.median(vv_hf_s[added])) > 1.45 or float(np.median(vv_f[added])) < 128.0:
+        return base_ocean
+    inv_s = cv2.bitwise_not(ext)
+    nh_s, lh_s, sh_s, _ = cv2.connectedComponentsWithStats(inv_s)
+    for h_lbl in range(1, nh_s):
+        if sh_s[h_lbl, cv2.CC_STAT_AREA] <= 28000:
+            x, y, bw, bh, _ = sh_s[h_lbl]
+            if x > 0 and y > 0 and x + bw < fw and y + bh < fh:
+                if float(np.mean(~not_foam[lh_s == h_lbl])) < 0.30:
+                    ext[lh_s == h_lbl] = 255
+    return cv2.bitwise_or(base_ocean, ext)
+
+
+def extend_sunlit_teal_shelf(bgr: np.ndarray, base_ocean: np.ndarray) -> np.ndarray:
+    """Extend an already-segmented ocean mask into adjacent sunlit turquoise nearshore water
+    without re-running static segmentation (returns `base_ocean` unchanged when V_med < 150)."""
+    if base_ocean is None or base_ocean.size == 0 or int(np.count_nonzero(base_ocean)) < 12000:
+        return base_ocean
+    # Fast V-channel precheck: skip BGR->HSV completely on night/dusk/overcast frames.
+    v_fast = bgr.max(axis=2)
+    if float(np.median(v_fast[base_ocean > 0])) < 150.0:
+        return base_ocean
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    b = bgr[:, :, 0].astype(np.float32)
+    g = bgr[:, :, 1].astype(np.float32)
+    r = bgr[:, :, 2].astype(np.float32)
+    r_ratio = r / np.maximum(b, 1.0)
+    fh, fw = bgr.shape[:2]
+    return _extend_sunlit_teal_shelf_arrays(
+        base_ocean, b, g, r, hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2], r_ratio, fh, fw
+    )
+
+
 def _segment_open_ocean_static(
     b: np.ndarray,
     g: np.ndarray,
@@ -536,6 +655,8 @@ def _segment_open_ocean_static(
     r_ratio: np.ndarray,
     fh: int,
     fw: int,
+    bgr: np.ndarray | None = None,
+    include_teal_shelf: bool = True,
 ) -> np.ndarray:
     """Static multi-tier coastal ocean segmentation (strict / muted / dusk / bright-dusk / plum)."""
     def _extract_ocean(seed_mask: np.ndarray, s_min: int, r_cap: float) -> np.ndarray:
@@ -584,12 +705,12 @@ def _segment_open_ocean_static(
             not_surf = np.ones((fh, fw), dtype=bool)
 
         core = (
-            (hh >= 92)
+            (hh >= 93)
             & (hh <= 122)
             & (ss >= s_min)
             & (vv >= v_floor)
             & (r_ratio <= r_cap)
-            & (bg >= 10.0)
+            & (bg >= 12.0)
             & not_surf
         ).astype(np.uint8) * 255
 
@@ -635,7 +756,7 @@ def _segment_open_ocean_static(
             cm = lbl_c == c_lbl
             if (
                 float(np.median(hh[cm])) < 98.0
-                and float(np.median(bg[cm])) < 20.0
+                and float(np.median(bg[cm])) <= 20.0
                 and float(np.median(ss[cm])) < 230.0
             ):
                 suspicious.append(c_lbl)
@@ -667,11 +788,11 @@ def _segment_open_ocean_static(
         & (hh <= 122)
         & (ss >= 165)
         & (vv >= 32)
-        & (r_ratio <= 0.24)
+        & (r_ratio <= 0.27)
         & ((b - g) >= 14.0)
     )
     ocean = (
-        _extract_ocean(strict_seed, 165, 0.24)
+        _extract_ocean(strict_seed, 165, 0.27)
         if int(np.count_nonzero(strict_seed)) >= 3000
         else np.zeros((fh, fw), dtype=np.uint8)
     )
@@ -683,65 +804,126 @@ def _segment_open_ocean_static(
     # water still exceeds 20k px; allow the muted pass to recover the full deep ocean when it
     # expands the ocean area by >= 2x.
     def _extend_sunlit_teal_shelf(base_ocean: np.ndarray) -> np.ndarray:
-        """Geodesically extend bright sunlit open ocean (median V >= 150) into adjacent smooth
-        turquoise/cyan-teal nearshore water where daytime coastal fish swim, stopping cleanly
-        before surf foam, sand, grass, and darker overcast/night seagrass reefs."""
-        if int(np.count_nonzero(base_ocean)) < 12000:
+        if not include_teal_shelf:
             return base_ocean
-        if float(np.median(vv[base_ocean > 0])) < 150.0:
-            return base_ocean
-        white_foam = ((ss <= 52.0) & (vv >= 168.0)).astype(np.uint8) * 255
-        white_foam = cv2.morphologyEx(
-            white_foam, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-        )
-        not_foam = white_foam == 0
-        rg_ratio = r / np.maximum(g, 1.0)
-        shelf = (
-            (hh >= 78.0)
-            & (hh <= 97.0)
-            & (ss >= 145.0)
-            & (vv >= 118.0)
-            & (vv <= 235.0)
-            & (r_ratio <= 0.42)
-            & (rg_ratio <= 0.37)
-            & ((b - g) >= -32.0)
-            & ((b - g) <= 22.0)
-            & not_foam
-        ).astype(np.uint8) * 255
-        shelf = cv2.morphologyEx(
-            shelf, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-        )
-        if int(np.count_nonzero(shelf)) < 4000:
-            return base_ocean
-        merged = _fast_morph_close(cv2.bitwise_or(base_ocean, shelf), 21)
-        merged[~not_foam] = 0
-        merged_anchor = cv2.bitwise_or(base_ocean, merged)
-        num_s, lbl_s, _, _ = cv2.connectedComponentsWithStats(merged_anchor)
-        ext = np.zeros_like(base_ocean)
-        for s_lbl in range(1, num_s):
-            cm = lbl_s == s_lbl
-            if np.any(base_ocean[cm] > 0):
-                ext[cm] = 255
-        added = (ext > 0) & (base_ocean == 0)
-        if int(np.count_nonzero(added)) < 4000:
-            return base_ocean
-        vv_f = vv.astype(np.float32)
-        vv_hf_s = np.abs(vv_f - cv2.GaussianBlur(vv_f, (0, 0), 2.0))
-        if float(np.median(vv_hf_s[added])) > 1.45 or float(np.median(vv_f[added])) < 128.0:
-            return base_ocean
-        inv_s = cv2.bitwise_not(ext)
-        nh_s, lh_s, sh_s, _ = cv2.connectedComponentsWithStats(inv_s)
-        for h_lbl in range(1, nh_s):
-            if sh_s[h_lbl, cv2.CC_STAT_AREA] <= 28000:
-                x, y, bw, bh, _ = sh_s[h_lbl]
-                if x > 0 and y > 0 and x + bw < fw and y + bh < fh:
-                    if float(np.mean(~not_foam[lh_s == h_lbl])) < 0.30:
-                        ext[lh_s == h_lbl] = 255
-        return ext
+        return _extend_sunlit_teal_shelf_arrays(base_ocean, b, g, r, hh, ss, vv, r_ratio, fh, fw)
 
     strict_med_v = float(np.median(vv[strict_seed])) if strict_area >= 20000 else 0.0
+    bg_diff = b - g
+
+    def _apply_warm_cyan_ext(base_oc: np.ndarray) -> np.ndarray:
+        """Recover warm sunrise cyan (H in [87,96]) & no-snow emerald-teal (H in [78,96], B-R>=48)
+        ocean under warm coastal lighting (warm_ctx >= 0.10, excluding grassy riverbanks unless
+        true golden beach sand dominates, e.g. midday low-tide exposed seagrass/coral reefs)."""
+        hud_wc = build_hud_mask(fh, fw)
+        valid_wc = hud_wc == 0
+        warm_mask = ((r - b) >= 18.0) & (r >= 70.0) & valid_wc
+        warm_ctx = float(np.mean(warm_mask))
+        if warm_ctx < 0.10:
+            return base_oc
+        # When deep royal-blue ocean is already well segmented via strict_seed (>=20k px), require
+        # genuinely saturated warm golden sand/sunrise illumination (median S >= 105) so muted
+        # overcast beaches do not expand into shallow turquoise reef bands (R/B ~ 0.32).
+        if strict_area >= 20000 and float(np.median(ss[warm_mask])) < 105.0:
+            return base_oc
+        day_grass_r = float(
+            np.mean(
+                valid_wc
+                & (hh >= 35)
+                & (hh <= 62)
+                & (ss >= 105)
+                & (vv >= 50)
+                & ((g - r) >= 18.0)
+            )
+        )
+        true_sand_r = float(
+            np.mean(
+                valid_wc
+                & ((r - g) >= 15.0)
+                & ((r - b) >= 45.0)
+                & (ss >= 70)
+                & (vv >= 70)
+            )
+        )
+        if day_grass_r >= 0.05 and not (
+            true_sand_r >= 0.08 and warm_ctx >= 0.28 and warm_ctx > day_grass_r
+        ):
+            return base_oc
+        rg_ratio = r / np.maximum(g, 1.0)
+        wc_cyan = (
+            (hh >= 87)
+            & (ss >= 158)
+            & (r_ratio <= 0.40)
+            & (rg_ratio <= 0.38)
+            & (bg_diff >= -12.0)
+        )
+        wc_emerald = (
+            (hh >= 78)
+            & (ss >= 140)
+            & (r_ratio <= 0.45)
+            & (rg_ratio <= 0.40)
+            & ((b - r) >= 48.0)
+        )
+        wc = (
+            valid_wc & (hh <= 96) & (vv >= 52) & (wc_cyan | wc_emerald)
+        ).astype(np.uint8) * 255
+        if not np.any(wc):
+            return base_oc
+        wc_open = cv2.morphologyEx(
+            wc,
+            cv2.MORPH_OPEN,
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)),
+        )
+        n_wc, lbl_wc, st_wc, _ = cv2.connectedComponentsWithStats(wc_open)
+        keep = np.zeros_like(wc_open)
+        for w_lbl in range(1, n_wc):
+            if st_wc[w_lbl, cv2.CC_STAT_AREA] >= 12000:
+                keep[lbl_wc == w_lbl] = 255
+        if not np.any(keep):
+            return base_oc
+        keep_closed = _fast_morph_close(keep, 25)
+        inv_wc = cv2.bitwise_not(keep_closed)
+        n_h, lbl_h, st_h, _ = cv2.connectedComponentsWithStats(inv_wc)
+        for h_lbl in range(1, n_h):
+            if st_h[h_lbl, cv2.CC_STAT_AREA] <= 28000:
+                hx, hy, hbw, hbh, _ = st_h[h_lbl]
+                if hx > 0 and hy > 0 and hx + hbw < fw and hy + hbh < fh:
+                    keep_closed[lbl_h == h_lbl] = 255
+        keep_closed[hud_wc > 0] = 0
+        return cv2.bitwise_or(base_oc, keep_closed)
+
     if strict_area >= 20000 and strict_med_v > 125.0:
-        return _extend_sunlit_teal_shelf(ocean)
+        base_sunny = ocean
+        if strict_area >= 40000 and strict_med_v >= 145.0:
+            hud_m = build_hud_mask(fh, fw)
+            sunny_ext = (
+                (ocean == 0)
+                & (hh >= 95)
+                & (hh <= 112)
+                & (ss >= 148)
+                & (vv >= 145)
+                & (bg_diff >= 35.0)
+                & (r_ratio <= 0.36)
+                & (hud_m == 0)
+            ).astype(np.uint8) * 255
+            if np.any(sunny_ext):
+                sunny_clean = cv2.morphologyEx(
+                    sunny_ext,
+                    cv2.MORPH_OPEN,
+                    cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)),
+                )
+                if np.any(sunny_clean):
+                    touch_zone = cv2.dilate(
+                        ocean,
+                        cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5)),
+                    ) > 0
+                    n_se, lbl_se, _st_se, _ = cv2.connectedComponentsWithStats(sunny_clean, connectivity=8)
+                    touch_lbls = np.unique(lbl_se[touch_zone & (lbl_se > 0)])
+                    if touch_lbls.size > 0:
+                        lut = np.zeros(n_se, dtype=np.uint8)
+                        lut[touch_lbls] = 255
+                        base_sunny = cv2.bitwise_or(ocean, lut[lbl_se])
+        return _apply_warm_cyan_ext(_extend_sunlit_teal_shelf(base_sunny))
 
     muted_seed = (
         (hh >= 93)
@@ -757,9 +939,10 @@ def _segment_open_ocean_static(
         r_cap = min(0.44, float(np.median(r_ratio[muted_seed])) + 0.09)
         muted_ocean = _extract_ocean(muted_seed, s_min, r_cap)
         if int(np.count_nonzero(muted_ocean)) >= max(20000, strict_area * 2):
-            return _extend_sunlit_teal_shelf(muted_ocean)
+            return _apply_warm_cyan_ext(_extend_sunlit_teal_shelf(cv2.bitwise_or(ocean, muted_ocean)))
         if strict_area == 0:
-            return _extend_sunlit_teal_shelf(muted_ocean)
+            ocean = muted_ocean
+            strict_area = int(np.count_nonzero(ocean))
 
     # When a dark night/overcast ocean already covers >= 50% of visible water in strict_seed,
     # muted_ocean cannot reach 2x area even if 25-45% of the offshore deep-navy ocean is sliced
@@ -781,20 +964,25 @@ def _segment_open_ocean_static(
             r_cap_dh = min(0.36, max(0.30, float(np.median(r_ratio[merged_seed])) + 0.08))
             dh_ocean = _extract_ocean(merged_seed, 165, r_cap_dh)
             if int(np.count_nonzero(dh_ocean)) >= max(strict_area + 25000, int(strict_area * 1.25)):
-                return dh_ocean
+                return _apply_warm_cyan_ext(cv2.bitwise_or(ocean, dh_ocean))
 
-    # Sunset/dusk fallback: warm magenta/amber sky reflection lifts ocean R/B to 0.60..1.15
-    # and drops saturation to 18..110 while deep water remains cool-slate relative to green
-    # (B - G >= 4, H >= 95, V in [30, 108]), cleanly separated from red sunset sand (R >> B,
-    # B < G), green shallow reef/grass (G >= B), and bright pink/white sunset surf foam.
-    if strict_area < 20000:
+    # Sunset/dusk fallback: require warm sunset ambient context (>=5% pixels with R-B>=22, R>=75)
+    # so cold moonlit dry sand / plazas / winter rivers never mis-segment as dusk ocean, while
+    # still permitting full-frame smooth cool-slate open-ocean views with no shore visible.
+    has_warm_sunset_ctx = float(np.mean(((r - b) >= 22.0) & (r >= 75.0))) >= 0.05
+    pure_open_slate = (
+        not has_warm_sunset_ctx
+        and float(np.mean((g - b) > 5.0)) < 0.05
+        and float(np.mean((hh >= 95) & (ss >= 38) & (ss <= 72) & ((b - g) >= 7.5) & (vv >= 80.0) & (vv <= 128.0))) >= 0.85
+    )
+    if strict_area < 20000 and (has_warm_sunset_ctx or pure_open_slate):
         dusk_core = (
             (hh >= 95)
-            & (ss >= 14)
+            & (ss >= 38)
             & (ss <= 155)
             & (vv >= 30.0)
             & (vv <= 108.0)
-            & ((b - g) >= 4.0)
+            & ((b - g) >= 8.0)
             & ((r - b) <= 18.0)
         ).astype(np.uint8) * 255
         dusk_foam = ((vv >= 106.0) & (ss <= 135) & ((b - g) >= 0.0)).astype(np.uint8) * 255
@@ -832,16 +1020,16 @@ def _segment_open_ocean_static(
                     if x > 0 and y > 0 and x + bw < fw and y + bh < fh:
                         if float(np.mean(dusk_foam[lh_d == lbl] > 0)) < 0.25:
                             dusk_ocean[lh_d == lbl] = 255
-            return dusk_ocean
+            return _apply_warm_cyan_ext(dusk_ocean)
 
         # Brighter cool-slate sunset ocean fallback (V up to 128, edge-touching large water body).
         bright_dusk_core = (
             (hh >= 95)
-            & (ss >= 14)
+            & (ss >= 38)
             & (ss <= 155)
             & (vv >= 30.0)
             & (vv <= 128.0)
-            & ((b - g) >= 4.0)
+            & ((b - g) >= 8.0)
             & ((r - b) <= 18.0)
         ).astype(np.uint8) * 255
         bright_foam = ((vv >= 132.0) & (ss <= 125) & ((b - g) >= -4.0)).astype(np.uint8) * 255
@@ -869,7 +1057,7 @@ def _segment_open_ocean_static(
                 bright_dusk_ocean, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25))
             )
             bright_dusk_ocean[bright_foam > 0] = 0
-            return bright_dusk_ocean
+            return _apply_warm_cyan_ext(bright_dusk_ocean)
 
         # Peak crimson/plum sunset reflection fallback: intense warm sky reflection turns
         # calm deep ocean into muted low-saturation plum/mauve (S in [18, 105], V in [40, 122],
@@ -921,8 +1109,47 @@ def _segment_open_ocean_static(
                     if x > 0 and y > 0 and x + bw < fw and y + bh < fh:
                         if float(np.mean(plum_foam[lh_p == lbl] > 0)) < 0.25:
                             plum_ocean[lh_p == lbl] = 255
-            return plum_ocean
+            return _apply_warm_cyan_ext(plum_ocean)
 
+    if strict_area < 20000 and bgr is not None and not np.any(ocean):
+        # Strong crimson/orange sunset illuminant fallback: Gray-World normalizes brown-red
+        # sunset water (H~8) back to cool blue (H~107..114) while sunset sand stays warm.
+        from illuminant import estimate_scene_illuminant, normalize_gray_world_bgr
+
+        est = estimate_scene_illuminant(bgr)
+        if est.is_strong_sunset:
+            wb, _, _ = normalize_gray_world_bgr(bgr, estimate=est, max_gain=2.8)
+            wb_hsv = cv2.cvtColor(wb, cv2.COLOR_BGR2HSV)
+            wb_b = wb[:, :, 0].astype(np.float32)
+            wb_g = wb[:, :, 1].astype(np.float32)
+            wb_r = wb[:, :, 2].astype(np.float32)
+            wb_h = wb_hsv[:, :, 0].astype(np.float32)
+            wb_s = wb_hsv[:, :, 1].astype(np.float32)
+            wb_v = wb_hsv[:, :, 2].astype(np.float32)
+            sun_core = (
+                (wb_h >= 88.0)
+                & (wb_h <= 128.0)
+                & (wb_s >= 45.0)
+                & (wb_v >= 32.0)
+                & (wb_v <= 200.0)
+                & ((wb_b - wb_g) >= 3.0)
+                & ((wb_b - wb_r) >= 12.0)
+            ).astype(np.uint8) * 255
+            sun_core[: min(90, fh), :] = 0
+            sun_core = cv2.morphologyEx(
+                sun_core, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+            )
+            s_num, s_lbl, s_st, _ = cv2.connectedComponentsWithStats(sun_core)
+            for lbl in range(1, s_num):
+                if s_st[lbl, cv2.CC_STAT_AREA] >= 12000:
+                    ocean[s_lbl == lbl] = 255
+            if np.any(ocean):
+                ocean = cv2.morphologyEx(
+                    ocean, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (31, 31))
+                )
+                return _apply_warm_cyan_ext(ocean)
+
+    if strict_area < 20000:
         # Sunlit morning / shallow tropical-teal coastal ocean fallback: under dawn or
         # tropical coastal lighting, open ocean shifts from deep royal blue (B - G >= 10)
         # into bright turquoise/emerald-teal (H in [78, 96], S >= 140, B - G in [-36, +16])
@@ -1002,8 +1229,8 @@ def _segment_open_ocean_static(
                         x, y, bw, bh, _ = sh_t[lbl]
                         if x > 0 and y > 0 and x + bw < fw and y + bh < fh:
                             teal_ocean[lh_t == lbl] = 255
-                return teal_ocean
-    return _extend_sunlit_teal_shelf(ocean)
+                return _apply_warm_cyan_ext(teal_ocean)
+    return _apply_warm_cyan_ext(_extend_sunlit_teal_shelf(ocean))
 
 
 def _extract_ema_tracked_ocean(
@@ -1136,15 +1363,19 @@ def segment_open_ocean(
     bgr: np.ndarray,
     *,
     tracker: CoastalAdaptiveTracker | None = None,
+    include_teal_shelf: bool = True,
 ) -> np.ndarray:
     """Return binary uint8 mask (0/255) of deep fish-bearing ocean water across lighting modes.
 
-    Uses lighting-adaptive red suppression (`R / B <= 0.24`), blue-over-green dominance
-    (`B - G >= 10`), and an adaptive per-frame brightness floor (`0.65 * median_ocean_V`,
+    Uses lighting-adaptive red suppression (`R / B <= 0.27`), blue-over-green dominance
+    (`B - G >= 12`), and an adaptive per-frame brightness floor (`0.65 * median_ocean_V`,
     clamped to `[32, 95]`) so deep ocean segments cleanly from bright noon and warm sunset
     through twilight and dark night, while excluding shallow green coral shoals, wet/dry
     beach sand, boulders, and piers. Interior holes (fish shadows, cast reticles, moonlight
     reflections) are filled without bridging onto sand.
+
+    Set `include_teal_shelf=False` for coastline steering (`analyze_coastline`) so sunlit
+    nearshore turquoise shelves do not shift the tracked shoreline boundary inland.
 
     When `tracker` is provided, statically confirmed ocean updates its cross-frame EMA
     appearance model, which serves as a bounded transitional fallback only if all static
@@ -1161,7 +1392,19 @@ def segment_open_ocean(
     r_ratio = r / np.maximum(b, 1.0)
     fh, fw = bgr.shape[:2]
 
-    ocean = _segment_open_ocean_static(b, g, r, hh, ss, vv, r_ratio, fh, fw)
+    ocean = _segment_open_ocean_static(
+        b,
+        g,
+        r,
+        hh,
+        ss,
+        vv,
+        r_ratio,
+        fh,
+        fw,
+        bgr=bgr,
+        include_teal_shelf=include_teal_shelf,
+    )
     if tracker is None:
         return ocean
 
@@ -1180,9 +1423,660 @@ def segment_open_ocean(
     return ocean
 
 
+def segment_coastal_shore_water(
+    bgr: np.ndarray,
+    *,
+    deep_mask: np.ndarray | None = None,
+) -> np.ndarray:
+    """Return binary uint8 mask (0/255) of ocean water including bright sunlit shallow surf.
+
+    Dedicated to shoreline/shallow-surf awareness without relaxing `segment_open_ocean`
+    (which fishing relies on for deep fish-bearing water). Under bright midday top-down beach
+    views, close-up tidewater over golden sand reflects as a smooth, low-saturation pale
+    ivory/sage sheet (`H=20..45, S~25..45, V>=135, Laplacian~3`) while deep blue ocean lies
+    outside the camera frustum. Unioning `deep | shallow` keeps the tracked sand-to-water
+    tide line continuous when deep water enters or leaves the far edge of the frame.
+    """
+    deep = segment_open_ocean(bgr) if deep_mask is None else deep_mask
+    h, w = bgr.shape[:2]
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    hh = hsv[:, :, 0].astype(np.int16)
+    ss = hsv[:, :, 1].astype(np.float32)
+    vv = hsv[:, :, 2].astype(np.float32)
+    b = bgr[:, :, 0].astype(np.float32)
+    g = bgr[:, :, 1].astype(np.float32)
+    r = bgr[:, :, 2].astype(np.float32)
+    hud = build_hud_mask(h, w)
+
+    # 纳入与 deep_ocean 直接连通的夜间发光青绿浅海/海草带（实测 r6_s1_cp2: medBGR=[140,134,17], HSV=[92,226,142]），
+    # 防止巡滩角色涉入发光浅海；严格要求与 deep_ocean 连通，不误吞干沙滩、冬雪或内陆草地。
+    base_water = deep
+    if int(np.count_nonzero(deep)) >= 8000:
+        b_i = bgr[:, :, 0].astype(np.int16)
+        g_i = bgr[:, :, 1].astype(np.int16)
+        r_i = bgr[:, :, 2].astype(np.int16)
+        glow_sea = (
+            (hh >= 72)
+            & (hh <= 110)
+            & (ss >= 115.0)
+            & (r_i <= 58)
+            & ((np.maximum(b_i, g_i) - r_i) >= 55)
+        )
+        if int(np.count_nonzero(glow_sea)) >= 4000:
+            glow_u8 = cv2.morphologyEx(
+                glow_sea.astype(np.uint8) * 255,
+                cv2.MORPH_OPEN,
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)),
+            )
+            glow_near = cv2.dilate(glow_u8, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))) > 0
+            foam_bridge = (
+                glow_near
+                & (hh >= 90)
+                & (hh <= 118)
+                & (ss >= 35.0)
+                & (vv >= 180.0)
+                & ((b_i - r_i) >= 28)
+            )
+            union_u8 = (((deep > 0) | (glow_u8 > 0) | foam_bridge).astype(np.uint8)) * 255
+            union_u8 = cv2.morphologyEx(
+                union_u8,
+                cv2.MORPH_CLOSE,
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)),
+            )
+            deep_dil = cv2.dilate(deep, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))) > 0
+            n_u, lbl_u, _, _ = cv2.connectedComponentsWithStats(union_u8)
+            connected = deep.copy()
+            for lbl in range(1, n_u):
+                comp = lbl_u == lbl
+                if np.any(deep_dil & comp):
+                    connected[comp] = 255
+            base_water = connected
+
+    # 金色干沙门控：正午沙滩实测 med_S≈134, med(R-B)≈103；城镇广场砖仅 med_S≈81, med(R-B)≈51..54。
+    sand = (
+        (hud == 0)
+        & (hh >= 12)
+        & (hh <= 25)
+        & (ss >= 85.0)
+        & (ss <= 195.0)
+        & (vv >= 95.0)
+        & ((r - b) >= 52.0)
+        & ((r - g) >= 5.0)
+        & ((g - b) >= 18.0)
+    )
+    if int(np.count_nonzero(sand)) < 120000:
+        return base_water
+    med_sand_s = float(np.median(ss[sand]))
+    med_sand_rb = float(np.median((r - b)[sand]))
+    if med_sand_s < 96.0 or med_sand_rb < 64.0:
+        return base_water
+
+    # 浅滩浪水表面极平滑（实测 p50=2.99, p90=3.83），与高纹理广场/人行道（>=11.2）清晰分离。
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    smooth_tex = cv2.blur(np.abs(cv2.Laplacian(gray, cv2.CV_32F, ksize=3)), (15, 15))
+
+    pale_surf = (
+        (hh >= 18)
+        & (hh <= 115)
+        & (ss <= min(62.0, med_sand_s - 42.0))
+        & (vv >= 115.0)
+        & ((r - b) <= min(46.0, med_sand_rb - 34.0))
+        & (g >= r - 18.0)
+        & (smooth_tex <= 8.5)
+    )
+    shallow_shoal = (
+        (hh >= 72)
+        & (hh <= 122)
+        & (ss >= 45.0)
+        & (vv >= 55.0)
+        & ((b - r) >= 8.0)
+        & ((g - r) >= 12.0)
+    )
+    raw = ((pale_surf | shallow_shoal) & (hud == 0)).astype(np.uint8) * 255
+    raw = cv2.morphologyEx(
+        raw, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+    )
+    raw = cv2.morphologyEx(
+        raw, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25))
+    )
+
+    sand_dil = cv2.dilate(
+        sand.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25))
+    )
+    num, labels, stats, _ = cv2.connectedComponentsWithStats(raw)
+    shallow = np.zeros_like(raw)
+    has_shallow = False
+    for lbl in range(1, num):
+        area = int(stats[lbl, cv2.CC_STAT_AREA])
+        x = int(stats[lbl, cv2.CC_STAT_LEFT])
+        y = int(stats[lbl, cv2.CC_STAT_TOP])
+        bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+        bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+        if area < 22000 or bh < 180:
+            continue
+        # 必须贴合左/右画面边缘，彻底排除手机界面、居中弹窗等内部浅色块。
+        if x > 5 and (x + bw) < (w - 5):
+            continue
+        comp = labels == lbl
+        if int(np.count_nonzero(comp & (sand_dil > 0))) < 1800:
+            continue
+        is_shoal = float(np.mean(shallow_shoal[comp])) >= 0.5
+        tex_cap = 10.5 if is_shoal else 6.5
+        if float(np.median(smooth_tex[comp])) > tex_cap:
+            continue
+        shallow[comp] = 255
+        has_shallow = True
+
+    if not has_shallow:
+        return base_water
+
+    # 填充浅水内部的微小气泡/光圈/光标空洞。
+    inv = cv2.bitwise_not(shallow)
+    num_h, lbl_h, st_h, _ = cv2.connectedComponentsWithStats(inv)
+    for lbl in range(1, num_h):
+        if st_h[lbl, cv2.CC_STAT_AREA] <= 12000:
+            hx, hy, hbw, hbh, _ = st_h[lbl]
+            if hx > 0 and hy > 0 and hx + hbw < w and hy + hbh < h:
+                shallow[lbl_h == lbl] = 255
+    return cv2.bitwise_or(base_water, shallow)
+
+
+def _is_full_16_9_frame(w: int, h: int) -> bool:
+    return w >= 960 and h >= 540 and 1.55 <= (w / float(max(1, h))) <= 1.95
+
+
+def _scaled_hud_mask(h: int, w: int) -> np.ndarray:
+    if h == 720 and w == 1280:
+        return build_hud_mask(720, 1280)
+    return cv2.resize(build_hud_mask(720, 1280), (w, h), interpolation=cv2.INTER_NEAREST)
+
+
+def _scaled_beach_hud_mask(h: int, w: int) -> np.ndarray:
+    """沙滩拾取专用 HUD 掩码：开放顶部中段 `x=335..820, y=42..90` 以免截断正前方 `cy>=65` 的贝壳/扇贝。"""
+    hud = np.zeros((720, 1280), dtype=np.uint8)
+    hud[:42, :] = 255
+    hud[:245, :335] = 255
+    hud[:90, 820:] = 255
+    hud[615:, :215] = 255
+    hud[520:, 960:] = 255
+    if h == 720 and w == 1280:
+        return hud
+    return cv2.resize(hud, (w, h), interpolation=cv2.INTER_NEAREST)
+
+
+def _fill_interior_holes(mask_u8: np.ndarray, max_hole_area: int) -> np.ndarray:
+    """填充二值掩码内部不贴边的封闭小孔（保留干沙滩上的孤立贝壳/海螺/珊瑚枝区域）。"""
+    inv = (mask_u8 == 0).astype(np.uint8)
+    h, w = mask_u8.shape[:2]
+    num, labels, stats, _ = cv2.connectedComponentsWithStats(inv, connectivity=4)
+    if num <= 1:
+        return mask_u8
+    out = mask_u8.copy()
+    for lbl in range(1, num):
+        area = int(stats[lbl, cv2.CC_STAT_AREA])
+        if area > max_hole_area:
+            continue
+        x = int(stats[lbl, cv2.CC_STAT_LEFT])
+        y = int(stats[lbl, cv2.CC_STAT_TOP])
+        bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+        bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+        if x == 0 or y == 0 or (x + bw) >= w or (y + bh) >= h:
+            continue
+        out[labels == lbl] = 255
+    return out
+
+
+def _has_wooden_deck_planks(
+    gray_1280: np.ndarray,
+    dark_wood: np.ndarray,
+    *,
+    min_lines: int = 30,
+    min_all_edge: float = 0.016,
+    min_bot_edge: float | None = None,
+) -> bool:
+    """校验暗色区域是否具备木栈桥甲板接缝纹理，排除夜间平滑干沙（如 `s10b_cp1` BGR≈[97,88,91]）。
+
+    对 `Canny(gray_1280, 35, 100)` 屏蔽 HUD 后，分别统计主区 `160:710, 40:1240`
+    （及可选底部 `500:710, 120:1160`）暗木掩码内边缘密度，并在 `dilate(dark_wood, 5×5)`
+    上运行 `HoughLinesP(1, pi/180, 45, minLineLength=60, maxLineGap=12)` 统计直线木板接缝数。
+    """
+    hud = build_hud_mask(720, 1280) > 0
+    dw = dark_wood.astype(bool, copy=False)
+    valid_all = dw[160:710, 40:1240] & (~hud[160:710, 40:1240])
+    if not np.any(valid_all):
+        return False
+    edges = cv2.Canny(gray_1280, 35, 100)
+    edges[hud] = 0
+    edge_bool = edges > 0
+    all_edge = float(np.mean(edge_bool[160:710, 40:1240][valid_all]))
+    if all_edge < min_all_edge:
+        return False
+    if min_bot_edge is not None:
+        valid_bot = dw[500:710, 120:1160] & (~hud[500:710, 120:1160])
+        if not np.any(valid_bot):
+            return False
+        bot_edge = float(np.mean(edge_bool[500:710, 120:1160][valid_bot]))
+        if bot_edge < min_bot_edge:
+            return False
+    dw_dil = cv2.dilate(dw.astype(np.uint8) * 255, np.ones((5, 5), np.uint8), iterations=1)
+    edge_masked = cv2.bitwise_and(edges, dw_dil)
+    lines = cv2.HoughLinesP(edge_masked, 1, np.pi / 180.0, 45, minLineLength=60, maxLineGap=12)
+    return lines is not None and len(lines) >= min_lines
+
+
+def detect_pier_umbrella_canopy(bgr: np.ndarray | None) -> tuple[bool, float]:
+    """检测角色是否已钻入艾莎莎尼木栈桥大遮阳伞下，返回 `(in_canopy, mid_ratio)`。
+
+    实测 1280×720 归一化下：
+    - 遮阳伞下 `bd47df4a.jpg`：中心 ROI `y=140..580, x=220..1060` 占比 `0.665`，
+      头顶中心 `y=200..520, x=420..860` 占比 `0.900`；
+    - 11 张正常冬雪/沙滩/海面/桥头/坡道负例（含 `0a4bac7e`, `f0bb1add`, `r6_cp1`, `185000`）：
+      最高仅 `mid=0.171, head=0.185`。
+    """
+    if bgr is None or getattr(bgr, "ndim", 0) != 3 or bgr.size == 0 or bgr.shape[2] < 3:
+        return (False, 0.0)
+    h, w = bgr.shape[:2]
+    if h < 120 or w < 160:
+        return (False, 0.0)
+    img = bgr if (w == 1280 and h == 720) else cv2.resize(bgr, (1280, 720), interpolation=cv2.INTER_AREA)
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    b = img[:, :, 0].astype(np.int16)
+    r = img[:, :, 2].astype(np.int16)
+    hh, ss, vv = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    canopy = (
+        (hh >= 98)
+        & (hh <= 116)
+        & (ss >= 60)
+        & (ss <= 150)
+        & (vv >= 195)
+        & ((b - r) >= 55)
+    )
+    mid_ratio = float(np.mean(canopy[140:580, 220:1060]))
+    head_ratio = float(np.mean(canopy[200:520, 420:860]))
+    if not (mid_ratio >= 0.42 and head_ratio >= 0.55):
+        return (False, mid_ratio)
+    # 暗棕木板甲板门控 + 木板接缝纹理校验：冬雪误报 bot_w=0.001；
+    # 夜间平滑干沙 s10b_cp1 虽 bot_w=0.524，但 all_edge=0.0072, bot_edge=0.0052, lines=6；
+    # 真遮阳伞 bd47df4a 为 bot_w=0.618, out_w=0.381, all_edge=0.0391, bot_edge=0.0419, lines=61。
+    dark_wood = (vv >= 40) & (vv <= 140) & (ss <= 58)
+    bot_w = float(np.mean(dark_wood[500:710, 120:1160]))
+    out_w = float(np.mean(dark_wood[160:710, 40:1240]))
+    if not (bot_w >= 0.24 and out_w >= 0.22):
+        return (False, mid_ratio)
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    has_planks = _has_wooden_deck_planks(
+        gray, dark_wood, min_lines=30, min_all_edge=0.016, min_bot_edge=0.012
+    )
+    return (has_planks, mid_ratio)
+
+
+def _detect_upper_pier_umbrella_mask(
+    img_1280: np.ndarray,
+    hsv: np.ndarray,
+    gray: np.ndarray,
+) -> tuple[np.ndarray, int]:
+    """提取 1280×720 上部（`y=0..320`）平滑浅蓝白遮阳伞大连通域（严格区分冬雪 `S≈122..136, lap≈4.8..5.8`）。
+
+    实测正例：`r7_cp1` `78709px (S=75,V=255,lap=3.1)`、`bdb419a4` `35117px (S=72,V=255,lap=1.7)`、
+    `0a4bac7e` `25861px (S=105,V=254,lap=3.8)`、`bridge_stuck_1951` `28908px`、`bd47df4a` `132262px`。
+    """
+    hh = hsv[:, :, 0].astype(np.int16)
+    ss = hsv[:, :, 1].astype(np.int16)
+    vv = hsv[:, :, 2].astype(np.int16)
+    b = img_1280[:, :, 0].astype(np.int16)
+    g = img_1280[:, :, 1].astype(np.int16)
+    r = img_1280[:, :, 2].astype(np.int16)
+
+    out = np.zeros((720, 1280), dtype=np.uint8)
+    grass = (hh >= 35) & (hh <= 78) & (ss >= 55) & ((g - r) >= 12) & ((g - b) >= 8)
+    if float(np.mean(grass)) >= 0.15:
+        return (out, 0)
+    # 暗棕木板甲板门控：排除纯冬雪/暗崖影亮蓝白反光（out_w<=0.025；真栈桥 0.381..0.805）。
+    dark_wood = (vv >= 40) & (vv <= 140) & (ss <= 58)
+    if float(np.mean(dark_wood[160:710, 40:1240])) < 0.20:
+        return (out, 0)
+
+    umb = (
+        (hh[:320, :] >= 96)
+        & (hh[:320, :] <= 116)
+        & (ss[:320, :] >= 50)
+        & (ss[:320, :] <= 150)
+        & (vv[:320, :] >= 205)
+        & ((b[:320, :] - r[:320, :]) >= 48)
+    )
+    if int(np.count_nonzero(umb)) < 18000:
+        return (out, 0)
+    # 木板接缝纹理校验：排除夜间平滑干沙/无接缝暗地面（真栈桥 6/6 all_edge>=0.0201, lines>=38）。
+    if not _has_wooden_deck_planks(gray, dark_wood, min_lines=30, min_all_edge=0.016):
+        return (out, 0)
+
+    umb_top = umb.astype(np.uint8) * 255
+    umb_top = cv2.morphologyEx(umb_top, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+    umb_top = cv2.morphologyEx(umb_top, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)))
+    nu, lu, su, _ = cv2.connectedComponentsWithStats(umb_top)
+    lap_top = cv2.blur(np.abs(cv2.Laplacian(gray[:320, :].astype(np.float32), cv2.CV_32F, ksize=3)), (9, 9))
+    max_area = 0
+    for lbl in range(1, nu):
+        area = int(su[lbl, cv2.CC_STAT_AREA])
+        if area < 18000:
+            continue
+        sy = int(su[lbl, cv2.CC_STAT_TOP])
+        sh = int(su[lbl, cv2.CC_STAT_HEIGHT])
+        # 上部/边角遮阳伞贴近画幅顶部且止于上半区（r7_cp1 y=0..242, bdb419 y=0..167, 0a4bac y=0..110），
+        # 绝不误杀沿左右侧贯穿 y=320 向下延伸的冬雪海岸线（中心巨伞 bd47df4a 已由 detect_pier_umbrella_canopy 命中）。
+        if sy > 25 or (sy + sh) > 308:
+            continue
+        comp = lu == lbl
+        s_med = float(np.median(ss[:320, :][comp]))
+        v_med = float(np.median(vv[:320, :][comp]))
+        l_med = float(np.median(lap_top[comp]))
+        if s_med <= 114.0 and v_med >= 248.0 and l_med <= 4.3:
+            out[:320, :][comp] = 255
+            if area > max_area:
+                max_area = area
+    return (out, max_area)
+
+
+def detect_pier_ramp_or_dock(bgr: np.ndarray | None) -> tuple[bool, float]:
+    """检测画面是否正面对/贴靠艾莎莎尼木栈桥、坡道或遮阳伞，返回 `(is_pier, score)`。
+
+    三路强特征（均严格避让正常冬雪/沙滩/礁石/浅海/鱼影/小图裁剪）：
+    (a) 中心大遮阳伞 `detect_pier_umbrella_canopy(bgr)`（`bd47df4a`）；
+    (b) 上部平滑浅蓝白遮阳伞大连通域（`y=0..320, area>=18000, S<=114, V>=242, lap<=4.3`）；
+    (c) HUD 屏蔽走廊（`y=95..545, x=90..1190`）`HoughLinesP` 长直平行木板缝
+        （`>=4` 条间距 `>=14px`、夹角 `<=4.5°`、跨度 `>=40px`、总长 `>=950px`、低饱和灰棕木色 `S<=78, V∈[38,175]`）。
+    """
+    if bgr is None or getattr(bgr, "ndim", 0) != 3 or bgr.size == 0 or bgr.shape[2] < 3:
+        return (False, 0.0)
+    oh, ow = bgr.shape[:2]
+    if oh < 120 or ow < 160:
+        return (False, 0.0)
+
+    img = bgr if (ow == 1280 and oh == 720) else cv2.resize(bgr, (1280, 720), interpolation=cv2.INTER_AREA)
+    can_hit, can_r = detect_pier_umbrella_canopy(img)
+    if can_hit:
+        return (True, float(can_r))
+    if ow < 640 or oh < 360:
+        return (False, float(can_r))
+
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    _, umb_area = _detect_upper_pier_umbrella_mask(img, hsv, gray)
+    if umb_area >= 18000:
+        return (True, float(min(1.0, umb_area / 60000.0)))
+
+    hud = np.zeros((720, 1280), dtype=np.uint8)
+    hud[:90, :] = 255
+    hud[:245, :335] = 255
+    hud[615:, :215] = 255
+    hud[520:, 960:] = 255
+    edges = cv2.Canny(cv2.GaussianBlur(gray, (5, 5), 0), 38, 115)
+    edges[hud > 0] = 0
+    roi_e = edges[95:545, 90:1190]
+    lines = cv2.HoughLinesP(roi_e, 1, np.pi / 180.0, threshold=60, minLineLength=120, maxLineGap=14)
+    if lines is None or len(lines) < 3:
+        return (False, float(can_r))
+
+    segs: list[tuple[float, float, int, int]] = []
+    for x1, y1, x2, y2 in lines[:, 0, :]:
+        dx, dy = float(x2 - x1), float(y2 - y1)
+        ln = float(np.hypot(dx, dy))
+        ang = float(np.degrees(np.arctan2(dy, dx))) % 180.0
+        mx = int((x1 + x2) * 0.5) + 90
+        my = int((y1 + y2) * 0.5) + 95
+        segs.append((ln, ang, mx, my))
+
+    hh = hsv[:, :, 0]
+    ss = hsv[:, :, 1]
+    vv = hsv[:, :, 2]
+    best_b = 0
+    best_sp = 0.0
+    best_len = 0.0
+    best_s = 999.0
+    best_v = 999.0
+    best_h = 0.0
+    for a0 in range(0, 180, 3):
+        grp = [s for s in segs if min(abs(s[1] - a0), 180.0 - abs(s[1] - a0)) <= 4.5]
+        if len(grp) < 3:
+            continue
+        rad = float(np.radians(a0))
+        sin_a = float(np.sin(rad))
+        cos_a = float(np.cos(rad))
+        proj = sorted(-(s[2] * sin_a) + s[3] * cos_a for s in grp)
+        bands = [proj[0]]
+        for pv in proj[1:]:
+            if pv - bands[-1] >= 14.0:
+                bands.append(pv)
+        tlen = sum(s[0] for s in grp)
+        if len(bands) > best_b or (len(bands) == best_b and tlen > best_len):
+            best_b = len(bands)
+            best_sp = proj[-1] - proj[0]
+            best_len = tlen
+            best_s = float(np.median([ss[s[3], s[2]] for s in grp]))
+            best_v = float(np.median([vv[s[3], s[2]] for s in grp]))
+            best_h = float(np.median([hh[s[3], s[2]] for s in grp]))
+
+    is_green_grass = (35.0 <= best_h <= 80.0) and (best_s >= 45.0)
+    warm_wood_ok = (
+        (8.0 <= best_h <= 30.0)
+        and (best_s <= 155.0)
+        and (42.0 <= best_v <= 205.0)
+        and (best_len >= 1400.0)
+    )
+    long_plank_ok = (
+        (best_b >= 4)
+        and (best_len >= 3200.0)
+        and (best_s <= 85.0)
+        and (38.0 <= best_v <= 185.0)
+    )
+    plank_hit = (
+        best_b >= 4
+        and best_sp >= 40.0
+        and best_len >= 950.0
+        and (
+            ((best_s <= 78.0) and (38.0 <= best_v <= 175.0) and (not is_green_grass))
+            or warm_wood_ok
+            or long_plank_ok
+        )
+    )
+    score = max(float(can_r), min(1.0, best_b / 6.0))
+    return (bool(plank_hit), score)
+
+
+def segment_inland_edge_mask(
+    bgr: np.ndarray,
+    *,
+    ocean_mask: np.ndarray | None = None,
+    use_hud_mask: bool = True,
+) -> np.ndarray:
+    """提取内陆边缘掩码（冬季白雪/夜晚亮蓝白雪、春夏/夜晚绿草、秋季黄草），排除大海、HUD 与孤立小物件。"""
+    if bgr is None or getattr(bgr, "ndim", 0) != 3 or bgr.size == 0 or bgr.shape[2] < 3:
+        return np.zeros((0, 0), dtype=np.uint8)
+    h, w = bgr.shape[:2]
+    # 若中心被栈桥大遮阳伞覆盖，禁止把伞面当成雪地分界线引导贴靠。
+    if detect_pier_umbrella_canopy(bgr)[0]:
+        return np.zeros((h, w), dtype=np.uint8)
+    ocean = segment_open_ocean(bgr, include_teal_shelf=False) if ocean_mask is None else ocean_mask
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
+    hh, ss, vv = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    ll, aa, bb = lab[:, :, 0], lab[:, :, 1], lab[:, :, 2]
+    b_ch = bgr[:, :, 0].astype(np.int16)
+    g_ch = bgr[:, :, 1].astype(np.int16)
+    r_ch = bgr[:, :, 2].astype(np.int16)
+
+    # 冬季夜晚亮蓝白雪（HSV≈[104,132,174..243], LAB_b<=114, a<=128, S>=52）与白天中性纯白雪；
+    # 严格排除月光紫粉灰干沙滩（LAB≈[140..151,130..135,118..119], S≈30）与暖白珊瑚（b>=131）。
+    snow_cool = (ll >= 130) & (bb <= 114) & (aa <= 128) & (ss >= 52) & (ss <= 155) & (vv >= 140)
+    snow_white = (ll >= 218) & (ss <= 20) & (bb <= 129) & (np.abs(aa.astype(np.int16) - 128) <= 6)
+    # 春夏/夜晚绿草（H<=85 避免吞入近岸青绿浅海）。
+    grass_green = (hh >= 30) & (hh <= 85) & ((g_ch - r_ch) >= 10) & (ss >= 55) & (vv >= 28)
+    # 秋季黄草（高饱和且偏绿于蓝，区分低饱和金黄沙滩）。
+    grass_autumn = (hh >= 20) & (hh <= 32) & (ss >= 115) & (vv >= 65) & (vv <= 190) & ((g_ch - b_ch) >= 50)
+
+    raw = (snow_cool | snow_white | grass_green | grass_autumn) & (ocean == 0)
+    if w >= 640 and h >= 360:
+        img_u = bgr if (w == 1280 and h == 720) else cv2.resize(bgr, (1280, 720), interpolation=cv2.INTER_AREA)
+        hsv_u = hsv if (w == 1280 and h == 720) else cv2.cvtColor(img_u, cv2.COLOR_BGR2HSV)
+        umb_m, umb_a = _detect_upper_pier_umbrella_mask(img_u, hsv_u, cv2.cvtColor(img_u, cv2.COLOR_BGR2GRAY))
+        if umb_a >= 18000:
+            if (w, h) != (1280, 720):
+                umb_m = cv2.resize(umb_m, (w, h), interpolation=cv2.INTER_NEAREST)
+            raw &= umb_m == 0
+    if use_hud_mask and _is_full_16_9_frame(w, h):
+        raw &= _scaled_hud_mask(h, w) == 0
+
+    mask = raw.astype(np.uint8) * 255
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13)))
+
+    # 仅保留大片连续内陆（>= max(4500, 1.8% 面积)），绝不把单个蓝白海螺/珊瑚/人物白衣并入陆地边。
+    min_cc = max(4500, int(h * w * 0.018))
+    num, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
+    out = np.zeros_like(mask)
+    for lbl in range(1, num):
+        if int(stats[lbl, cv2.CC_STAT_AREA]) >= min_cc:
+            out[labels == lbl] = 255
+    return out
+
+
+def segment_dry_sand_mask(
+    bgr: np.ndarray,
+    *,
+    ocean_mask: np.ndarray | None = None,
+    land_mask: np.ndarray | None = None,
+    use_hud_mask: bool = True,
+) -> np.ndarray:
+    """提取平滑干沙滩掩码（覆盖日间金沙、傍晚暖沙与夜晚灰褐沙），排除深海/大片浅海、陆地、HUD 与暗礁阴影。"""
+    if bgr is None or getattr(bgr, "ndim", 0) != 3 or bgr.size == 0 or bgr.shape[2] < 3:
+        return np.zeros((0, 0), dtype=np.uint8)
+    h, w = bgr.shape[:2]
+    ocean = segment_open_ocean(bgr, include_teal_shelf=False) if ocean_mask is None else ocean_mask
+    land = segment_inland_edge_mask(bgr, ocean_mask=ocean, use_hud_mask=use_hud_mask) if land_mask is None else land_mask
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
+    hh, ss, vv = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    ll = lab[:, :, 0]
+
+    non_dark = (vv >= 60) & (ll >= 62)
+    # 仅剔除大片近岸青绿浅海连通域（>=6000px），避免把干沙滩上孤立的亮蓝海螺抠出孔洞。
+    shallow = ((hh >= 80) & (hh <= 116) & (ss >= 85) & (vv <= 210)).astype(np.uint8) * 255
+    sh_num, sh_lbl, sh_st, _ = cv2.connectedComponentsWithStats(shallow)
+    big_shallow = np.zeros_like(shallow)
+    for lbl in range(1, sh_num):
+        if int(sh_st[lbl, cv2.CC_STAT_AREA]) >= 6000:
+            big_shallow[sh_lbl == lbl] = 255
+
+    apply_hud = use_hud_mask and _is_full_16_9_frame(w, h)
+    hud = _scaled_beach_hud_mask(h, w) if apply_hud else None
+    valid = (ocean == 0) & (land == 0) & non_dark & (big_shallow == 0)
+    if hud is not None:
+        valid &= hud == 0
+
+    mask = valid.astype(np.uint8) * 255
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)))
+    mask = _fill_interior_holes(mask, max_hole_area=6500)
+    mask[ocean > 0] = 0
+    mask[land > 0] = 0
+    if hud is not None:
+        mask[hud > 0] = 0
+    return mask
+
+
+def has_ahead_boulder_wall(
+    bgr: np.ndarray | None,
+    *,
+    ocean_mask: np.ndarray | None = None,
+    land_mask: np.ndarray | None = None,
+    sand_mask: np.ndarray | None = None,
+    deep_ocean_mask: np.ndarray | None = None,
+) -> tuple[bool, float]:
+    """色调无关「正前方巨型礁石横墙」预判，返回 `(is_wall, blocked_ratio)`。
+
+    - 正面横墙：前方走廊 `y∈[0.30, 0.54], x∈[0.36, 0.64]` 中干沙、海水、雪/草陆地占比皆低，
+      且非可通行阻挡占比 `blocked_ah >= 0.62`。
+    - 水岸夹逼横墙：一侧紧贴夜间发光浅海（`oc_ah <= 0.60, od_ah <= 0.15`）、另一侧被礁石封死
+      （`blocked_ah >= 0.36, oc_ah + blocked_ah >= 0.80`），且背海内陆侧走廊
+      （`[mid_x, 0.78*w]` 或 `[0.22*w, mid_x]`）阻挡率 `inland_blk >= 0.68`，无干沙/陆地通路可绕
+      （此时 `blocked_ratio` 取 `max(blocked_ah, inland_blk)`）；若内陆侧仍有干沙（如涉水 `r6_s1_cp2`）则拒判。
+    - 木栈桥豁免：`detect_pier_ramp_or_dock(bgr)` 命中时直接返回 `(False, 0.0)`，绝不把木桥/坡道/遮阳伞误判为尽头巨石墙。
+    - 跨水木桥防误杀：若画面左右两侧边缘带（各 `18%` 宽）深海占比同时 `>= 0.35`，返回 `False`。
+    """
+    if bgr is None or getattr(bgr, "ndim", 0) != 3 or bgr.size == 0 or bgr.shape[2] < 3:
+        return (False, 0.0)
+    h, w = bgr.shape[:2]
+    if h < 64 or w < 64:
+        return (False, 0.0)
+    if w >= 640 and h >= 360 and detect_pier_ramp_or_dock(bgr)[0]:
+        return (False, 0.0)
+
+    oc = segment_coastal_shore_water(bgr) if ocean_mask is None else ocean_mask
+    lm = segment_inland_edge_mask(bgr, ocean_mask=oc) if land_mask is None else land_mask
+    sm = segment_dry_sand_mask(bgr, ocean_mask=oc, land_mask=lm) if sand_mask is None else sand_mask
+
+    y0, y1 = int(round(h * 0.30)), max(int(round(h * 0.30)) + 1, int(round(h * 0.54)))
+    x0, x1 = int(round(w * 0.36)), max(int(round(w * 0.36)) + 1, int(round(w * 0.64)))
+    sm_c = sm[y0:y1, x0:x1] > 0
+    oc_c = oc[y0:y1, x0:x1] > 0
+    lm_c = lm[y0:y1, x0:x1] > 0
+    sand_ah = float(np.mean(sm_c))
+    oc_ah = float(np.mean(oc_c))
+    lm_ah = float(np.mean(lm_c))
+    blocked_ah = float(max(0.0, 1.0 - float(np.mean(sm_c | oc_c | lm_c))))
+
+    direct = sand_ah <= 0.14 and oc_ah <= 0.25 and lm_ah <= 0.15 and blocked_ah >= 0.62
+    pinched_candidate = (
+        not direct
+        and sand_ah <= 0.14
+        and lm_ah <= 0.15
+        and blocked_ah >= 0.36
+        and oc_ah <= 0.60
+        and (oc_ah + blocked_ah) >= 0.80
+    )
+    if not direct and not pinched_candidate:
+        return (False, blocked_ah)
+
+    od = segment_open_ocean(bgr, include_teal_shelf=False) if deep_ocean_mask is None else deep_ocean_mask
+    effective_blk = blocked_ah
+    if pinched_candidate:
+        od_ah = float(np.mean(od[y0:y1, x0:x1] > 0))
+        side = detect_ocean_side(bgr, ocean_mask=od)
+        if od_ah > 0.15 or side is None:
+            return (False, blocked_ah)
+        mid_x = (x0 + x1) // 2
+        if side == "left":
+            ix0, ix1 = mid_x, max(mid_x + 1, int(round(w * 0.78)))
+        else:
+            ix0, ix1 = int(round(w * 0.22)), max(int(round(w * 0.22)) + 1, mid_x)
+        inland_blk = float(
+            max(
+                0.0,
+                1.0
+                - float(
+                    np.mean(
+                        (sm[y0:y1, ix0:ix1] > 0)
+                        | (oc[y0:y1, ix0:ix1] > 0)
+                        | (lm[y0:y1, ix0:ix1] > 0)
+                    )
+                ),
+            )
+        )
+        if inland_blk < 0.68:
+            return (False, blocked_ah)
+        effective_blk = max(blocked_ah, inland_blk)
+
+    ew = max(1, int(round(w * 0.18)))
+    left_deep = float(np.mean(od[y0:y1, :ew] > 0))
+    right_deep = float(np.mean(od[y0:y1, w - ew :] > 0))
+    if left_deep >= 0.35 and right_deep >= 0.35:
+        return (False, blocked_ah)
+    return (True, effective_blk)
+
+
 def detect_ocean_side(bgr: np.ndarray, ocean_mask: np.ndarray | None = None) -> str | None:
     """Infer whether deep ocean lies on the `"left"` or `"right"` half of the screen."""
-    ocean = segment_open_ocean(bgr) if ocean_mask is None else ocean_mask
+    ocean = segment_open_ocean(bgr, include_teal_shelf=False) if ocean_mask is None else ocean_mask
     band = ocean[110:600, :]
     mid = band.shape[1] // 2
     left_ratio = float(np.mean(band[:, :mid] > 0))
@@ -1210,7 +2104,7 @@ def analyze_coastline(
     In both orientations, `steer_err_x > 0` means yaw right (`dx > 0`) and
     `steer_err_x < 0` means yaw left (`dx < 0`).
     """
-    ocean = segment_open_ocean(bgr) if ocean_mask is None else ocean_mask
+    ocean = segment_open_ocean(bgr, include_teal_shelf=False) if ocean_mask is None else ocean_mask
     fh, fw = ocean.shape[:2]
     ocean_ratio = float(np.mean(ocean[110:600, :] > 0))
     front_band = ocean[110:260, 480:800]
@@ -1310,6 +2204,85 @@ def _masked_local_mean(
     return _masked_local_means((field,), weight, sigma=sigma, scale=scale)[0]
 
 
+def _has_nearby_bullseye_beacon(
+    hh: np.ndarray,
+    ss: np.ndarray,
+    vv: np.ndarray,
+    cx: float,
+    cy: float,
+    *,
+    search_radius: int = 68,
+    min_max_dist: float = 36.0,
+    dist_scale: float = 2.45,
+) -> bool:
+    """Detect whether (cx, cy) sits next to a floating 「寻找友邻」 cyan bullseye beacon (`◎`).
+
+    `◎` has a unique scale-invariant 3-layer concentric profile (white center dot ->
+    dark charcoal ring -> vivid bright cyan outer ring) that natural water/fish never match.
+    Used to reject the attached solid yellow off-screen arrow (`▸`) in the gold-fish branch
+    without masking real dark fish swimming nearby (verified TP=40/40, FN=0 on 108 live frames).
+    """
+    h, w = vv.shape[:2]
+    x0 = max(0, int(round(cx)) - search_radius)
+    x1 = min(w, int(round(cx)) + search_radius + 1)
+    y0 = max(0, int(round(cy)) - search_radius)
+    y1 = min(h, int(round(cy)) + search_radius + 1)
+    if x1 - x0 < 16 or y1 - y0 < 16:
+        return False
+    ph = hh[y0:y1, x0:x1]
+    ps = ss[y0:y1, x0:x1]
+    pv = vv[y0:y1, x0:x1]
+    dk = ((pv <= 105.0) & (ps <= 95.0)).astype(np.uint8)
+    if int(np.count_nonzero(dk)) < 25:
+        return False
+    n, _, stats, _ = cv2.connectedComponentsWithStats(dk)
+    pw, ph_h = pv.shape[1], pv.shape[0]
+    for lbl in range(1, n):
+        bx, by, bw, bh, area = stats[lbl]
+        if area < 35 or area > 480 or bw < 8 or bh < 8 or bw > 28 or bh > 28:
+            continue
+        if max(bw, bh) / max(1, min(bw, bh)) > 1.45:
+            continue
+        pcx = bx + bw * 0.5
+        pcy = by + bh * 0.5
+        pr = max(bw, bh) * 0.5
+        beacon_r = pr * 1.85
+        if math.hypot((x0 + pcx) - cx, (y0 + pcy) - cy) > max(min_max_dist, beacon_r * dist_scale):
+            continue
+        cx_i, cy_i = int(round(pcx)), int(round(pcy))
+        center_v = float(
+            np.max(pv[max(0, cy_i - 2) : min(ph_h, cy_i + 3), max(0, cx_i - 2) : min(pw, cx_i + 3)])
+        )
+        if center_v < 155.0:
+            continue
+        rd = max(3.0, pr * 0.68)
+        rxd = np.round(pcx + rd * _BEACON_COS).astype(int)
+        ryd = np.round(pcy + rd * _BEACON_SIN).astype(int)
+        okd = (rxd >= 0) & (rxd < pw) & (ryd >= 0) & (ryd < ph_h)
+        if int(okd.sum()) < 14:
+            continue
+        if float(np.mean((pv[ryd[okd], rxd[okd]] <= 115.0) & (ps[ryd[okd], rxd[okd]] <= 105.0))) < 0.75:
+            continue
+        for sc in (1.32, 1.50):
+            rc = max(6.5, pr * sc)
+            rxc = np.round(pcx + rc * _BEACON_COS).astype(int)
+            ryc = np.round(pcy + rc * _BEACON_SIN).astype(int)
+            okc = (rxc >= 0) & (rxc < pw) & (ryc >= 0) & (ryc < ph_h)
+            if int(okc.sum()) < 14:
+                continue
+            frac = float(
+                np.mean(
+                    (ph[ryc[okc], rxc[okc]] >= 80.0)
+                    & (ph[ryc[okc], rxc[okc]] <= 108.0)
+                    & (ps[ryc[okc], rxc[okc]] >= 90.0)
+                    & (pv[ryc[okc], rxc[okc]] >= 195.0)
+                )
+            )
+            if frac >= 0.80:
+                return True
+    return False
+
+
 def detect_fish_shadows(
     bgr: np.ndarray,
     *,
@@ -1318,6 +2291,7 @@ def detect_fish_shadows(
     player_xy: tuple[float, float] = PLAYER_SCREEN_CENTER,
     tracker: CoastalAdaptiveTracker | None = None,
     exclude_xy: tuple[float, float] | None = None,
+    use_yolo: bool = False,
 ) -> list[FishShadow]:
     """Detect dark navy-indigo fish silhouettes & schools across varying time-of-day lighting.
 
@@ -1411,7 +2385,7 @@ def detect_fish_shadows(
     ).astype(np.float32)
     if int(np.count_nonzero(w_f)) < 2000 and np.any(ocean_px):
         w_f = ocean_px.astype(np.float32)
-    bg_g, bg_v, bg_h = _masked_local_means((g, vv, hh), w_f, sigma=30.0)
+    bg_b, bg_g, bg_v, bg_h = _masked_local_means((b, g, vv, hh), w_f, sigma=30.0)
 
     # Bioluminescent / bright cyan breaking surf strips used to reject dark cavities
     # sandwiched inside glowing surf ribbons without harming open-water fish shadows
@@ -1524,7 +2498,26 @@ def detect_fish_shadows(
         peak_dg = float(np.percentile(g_drop[y + ys, x + xs], 90))
         peak_rel = float(np.percentile(g_rel_drop[y + ys, x + xs], 90))
         med_dh = float(np.median(h_shift[y + ys, x + xs]))
-        if peak_dg < 11.0 * dark_scale * s_pri or peak_rel < 0.22 * s_pri or med_dh < 3.0:
+        pad_r = max(28, int(max(bw, bh) * 0.55) + 14)
+        rxs = np.clip(np.round(cx + pad_r * ring_cos).astype(int), 0, w - 1)
+        rys = np.clip(np.round(cy + pad_r * ring_sin).astype(int), 0, h - 1)
+        oc_ring = ocean[rys, rxs] > 0
+        ocean_ring = float(np.mean(oc_ring))
+        if ocean_ring < 0.50:
+            continue
+        shore_d = float(dist_from_shore[int(round(cy)), int(round(cx))])
+        # Open-ocean strong green-drop silhouettes (e.g. dark night swordfish) shift hue by ~2.6..3.0;
+        # relax min_dh to 1.8 only when far from shore (>=18px) and well enclosed (>=0.72 ocean ring).
+        strong_open_ocean = (
+            raw_px >= 110
+            and peak_dg >= 14.5 * s_pri
+            and peak_rel >= 0.19 * s_pri
+            and ocean_ring >= 0.72
+            and shore_d >= 18.0
+        )
+        min_rel = (0.19 if strong_open_ocean else 0.22) * s_pri
+        min_dh = 1.8 if strong_open_ocean else 3.0
+        if peak_dg < 11.0 * dark_scale * s_pri or peak_rel < min_rel or med_dh < min_dh:
             continue
         # A dark aquatic silhouette cannot sit inside a glowing surf/shallow pocket far
         # brighter than the open ocean itself.
@@ -1533,14 +2526,7 @@ def detect_fish_shadows(
         body_v_med = float(np.median(body_v_vals))
         if body_v_med > ocean_v_med + 25.0:
             continue
-        shore_d = float(dist_from_shore[int(round(cy)), int(round(cx))])
         if shore_d < 18.0 and med_dh < 4.2:
-            continue
-        pad_r = max(28, int(max(bw, bh) * 0.55) + 14)
-        rxs = np.clip(np.round(cx + pad_r * ring_cos).astype(int), 0, w - 1)
-        rys = np.clip(np.round(cy + pad_r * ring_sin).astype(int), 0, h - 1)
-        oc_ring = ocean[rys, rxs] > 0
-        if float(np.mean(oc_ring)) < 0.50:
             continue
         # True 2D dark-island check against the 360-deg surrounding ocean ring: rejects
         # 1D bright-shallow-to-dark-deep reef drop-off steps and diffuse dark wave troughs
@@ -1592,8 +2578,8 @@ def detect_fish_shadows(
     search_day[:105, :] = False
     if max_y < h:
         search_day[max_y:, :] = False
-    dn_h_min = max(78.0, ocean_h_med - 5.0) if is_tropical_teal else 85.0
-    dn_bg_min = min(2.0, ocean_bg_med - 14.0) if is_tropical_teal else 2.0
+    dn_h_min = 78.0
+    min_day_bg = np.minimum(2.0, (bg_b - bg_g) + 4.0)
     day_px = (
         search_day
         & (v_drop >= 16.0 * dark_scale * s_day)
@@ -1602,13 +2588,14 @@ def detect_fish_shadows(
         & (g_rel_drop >= 0.14 * s_day)
         & (hh >= dn_h_min)
         & (hh <= 130.0)
-        & (bg_diff >= dn_bg_min)
+        & (bg_diff >= min_day_bg)
+        & ((b - r) >= 18.0)
         & (r_ratio <= 0.48)
     ).astype(np.uint8) * 255
     day_px = cv2.morphologyEx(
         day_px, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
     )
-    if int(np.count_nonzero(day_px)) >= 95:
+    if int(np.count_nonzero(day_px)) >= 80:
         day_grouped = cv2.dilate(
             day_px, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (19, 19))
         )
@@ -1620,7 +2607,7 @@ def detect_fish_shadows(
             sub_lbl = d_labels[y : y + bh, x : x + bw] == lbl
             sub_raw = (day_px[y : y + bh, x : x + bw] > 0) & sub_lbl
             raw_px = int(np.sum(sub_raw))
-            if raw_px < 95 or raw_px > 5000:
+            if raw_px < 80 or raw_px > 5000:
                 continue
             if _is_shore_attached_shadow(int(x), int(y), int(bw), int(bh), sub_raw):
                 continue
@@ -1640,7 +2627,11 @@ def detect_fish_shadows(
                     cx, cy, int(x), int(y), int(bw), int(bh)
                 )
                 if near_glow_d >= 0.03 and glow_dirs_d >= 4:
-                    continue
+                    if body_v >= ocean_v_med + 2.0 or (
+                        body_v >= ocean_v_med - 4.0
+                        and float(np.median(ss[y + ys, x + xs])) < 216.0
+                    ):
+                        continue
             ring_v_p25 = float(np.percentile(vv[rys, rxs], 25))
             ring_g_p25 = float(np.percentile(g[rys, rxs], 25))
             dv25 = ring_v_p25 - body_v
@@ -1692,7 +2683,7 @@ def detect_fish_shadows(
         search_gold
         & (
             (
-                (hh >= 24.0)
+                (hh >= 10.0)
                 & (hh <= 60.0)
                 & (ss >= 34.0)
                 & (vv >= np.maximum(bg_v + 24.0 * s_gold, 115.0))
@@ -1740,6 +2731,10 @@ def detect_fish_shadows(
             ok_classic = peak_gold >= 6.0 * s_gold and peak_gb >= 40.0 * s_gold
             ok_bright_chartreuse = peak_v >= 210.0 and peak_gold >= 2.5 * s_gold and peak_gb >= 32.0 * s_gold
             if not (ok_classic or ok_bright_chartreuse) or peak_gb < peak_gold - 6.0:
+                continue
+            # 过滤悬浮「寻找友邻」青色信标 `◎` 旁附带的紧凑实心黄色指向箭头 `▸`（未膨胀跨度 <= 38px，兼容白芯合并）。
+            raw_span = max(int(xs.max() - xs.min() + 1), int(ys.max() - ys.min() + 1))
+            if raw_px <= 280 and raw_span <= 38 and _has_nearby_bullseye_beacon(hh, ss, vv, cx, cy):
                 continue
             pad_r = max(30, int(max(bw, bh) * 0.58) + 14)
             rxs = np.clip(np.round(cx + pad_r * ring_cos).astype(int), 0, w - 1)
@@ -1989,17 +2984,24 @@ def detect_fish_shadows(
                 # night water (ocean_v_med >= 70) that lack the area, deep-indigo hue, and crisp
                 # high-pass rim contrast of an underwater fish silhouette.
                 if ocean_v_med >= 70.0:
-                    if ocean_v_med > 72.0 and raw_px < 110:
+                    if ocean_v_med > 72.0 and raw_px < 65:
                         continue
                     sub_vg_box = v_grad[y : y + bh, x : x + bw]
-                    if float(np.percentile(sub_vg_box, 95)) < 35.0 * s_rim:
+                    vg_p95 = float(np.percentile(sub_vg_box, 95))
+                    if vg_p95 < 35.0 * s_rim:
                         continue
                     py0_b, py1_b = max(0, y - 8), min(h, y + bh + 8)
                     px0_b, px1_b = max(0, x - 8), min(w, x + bw + 8)
                     v_blur = cv2.GaussianBlur(vv[py0_b:py1_b, px0_b:px1_b], (0, 0), 3.0)
                     v_hp = vv[y : y + bh, x : x + bw] - v_blur[y - py0_b : y - py0_b + bh, x - px0_b : x - px0_b + bw]
-                    if float(np.percentile(v_hp, 98)) < 7.0 * s_rim:
+                    vhp_p98 = float(np.percentile(v_hp, 98))
+                    if vhp_p98 < 7.0 * s_rim:
                         continue
+                    if ocean_v_med > 72.0 and raw_px < 110:
+                        fill_r = raw_px / max(float(bw * bh), 1.0)
+                        aspect_r = max(bw, bh) / max(float(min(bw, bh)), 1.0)
+                        if vg_p95 < 45.0 * s_rim or vhp_p98 < 10.0 * s_rim or fill_r < 0.08 or aspect_r > 4.5:
+                            continue
                 pad_r = max(28, int(max(bw, bh) * 0.55) + 14)
                 rxs = np.clip(np.round(cx + pad_r * ring_cos).astype(int), 0, w - 1)
                 rys = np.clip(np.round(cy + pad_r * ring_sin).astype(int), 0, h - 1)
@@ -2028,6 +3030,100 @@ def detect_fish_shadows(
                         source="night_rim",
                     )
                 )
+
+    # Secondary branch D: dark-night bright-cyan fish silhouettes (median V <= 105, R nearly flat).
+    ocean_bool_nc = ocean > 0
+    if int(np.count_nonzero(ocean_bool_nc)) >= 8000 and ocean_v_med <= 105.0:
+        search_night = (dist_from_shore >= 20.0) & (dist_from_sand >= 50.0) & (hud == 0)
+        search_night[:105, :] = False
+        if max_y < h:
+            search_night[max_y:, :] = False
+        search_night[:, :65] = False
+        search_night[:, max(65, w - 65) :] = False
+        wf_n = (
+            ocean_bool_nc
+            & (vv >= max(24.0, ocean_v_med - 18.0))
+            & (vv <= min(130.0, ocean_v_med + 18.0))
+            & (r_ratio <= 0.28)
+            & (hh >= 94.0)
+            & (hh <= 118.0)
+        ).astype(np.float32)
+        bg_b_n, bg_g_n, bg_r_n = _masked_local_means((b, g, r), wf_n, sigma=30.0)
+        b_rise = b - bg_b_n
+        g_rise = g - bg_g_n
+        r_rise = r - bg_r_n
+        night_px = (
+            search_night
+            & (bg_b_n <= 110.0)
+            & (g_rise >= 8.5 * s_rim)
+            & (b_rise >= 10.5 * s_rim)
+            & ((b_rise + g_rise) >= 22.0 * s_rim)
+            & (r <= 36.0)
+            & (r_rise <= 12.0)
+            & (hh >= 98.0)
+            & (hh <= 112.0)
+            & (ss >= 155.0)
+            & ((b - g) >= 22.0)
+            & ((b - r) >= 42.0)
+        ).astype(np.uint8) * 255
+        night_px = cv2.morphologyEx(
+            night_px, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        )
+        if int(np.count_nonzero(night_px)) >= 90:
+            night_grouped = cv2.dilate(
+                night_px, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (19, 19))
+            )
+            n_num, n_labels, n_stats, _ = cv2.connectedComponentsWithStats(night_grouped)
+            for lbl in range(1, n_num):
+                x, y, bw, bh, _ = n_stats[lbl]
+                if max(bw, bh) > 190:
+                    continue
+                sub_lbl = n_labels[y : y + bh, x : x + bw] == lbl
+                sub_raw = (night_px[y : y + bh, x : x + bw] > 0) & sub_lbl
+                raw_px = int(np.sum(sub_raw))
+                if raw_px < 90 or raw_px > 3500:
+                    continue
+                ys, xs = np.nonzero(sub_raw)
+                cx = x + float(np.mean(xs))
+                cy = y + float(np.mean(ys))
+                peak_gr = float(np.percentile(g_rise[y + ys, x + xs], 90))
+                peak_br = float(np.percentile(b_rise[y + ys, x + xs], 90))
+                med_rr = float(np.median(r_rise[y + ys, x + xs]))
+                if peak_gr < 14.0 * s_rim or peak_br < 18.0 * s_rim or not (-1.0 <= med_rr <= 5.5):
+                    continue
+                pad_r = max(30, int(max(bw, bh) * 0.58) + 14)
+                rxs = np.clip(np.round(cx + pad_r * ring_cos).astype(int), 0, w - 1)
+                rys = np.clip(np.round(cy + pad_r * ring_sin).astype(int), 0, h - 1)
+                if float(np.mean(ocean[rys, rxs] > 0)) < 0.80:
+                    continue
+                if any(float(np.hypot(c.cx - cx, c.cy - cy)) <= 45.0 for c in candidates):
+                    continue
+                candidates.append(
+                    FishShadow(
+                        cx=cx,
+                        cy=cy,
+                        area_px=raw_px,
+                        peak_contrast=max(peak_br, peak_gr),
+                        box=(int(x), int(y), int(bw), int(bh)),
+                        dist_to_player=float(np.hypot(cx - px0, cy - py0)),
+                        source="night_cyan",
+                    )
+                )
+
+    if use_yolo and int(np.count_nonzero(ocean_bool_nc)) >= 8000:
+        try:
+            from fish_onnx import detect_fish_onnx, merge_fish_shadows
+        except ImportError:
+            detect_fish_onnx = None
+            merge_fish_shadows = None
+        if detect_fish_onnx is not None and merge_fish_shadows is not None:
+            yolo_hits = detect_fish_onnx(
+                bgr,
+                water_mask=ocean,
+                max_y=max_y,
+                player_xy=player_xy,
+            )
+            candidates = merge_fish_shadows(candidates, yolo_hits, dist_px=42.0)
 
     # Prefer closer, well-positioned targets within castable range.
     candidates.sort(key=lambda c: c.dist_to_player - min(c.area_px, 1800) * 0.04)
@@ -2485,6 +3581,7 @@ def aim_and_cast_reticle(
     fallback_hold_s: float = 0.35,
     timeout_s: float = 4.5,
     target_quality: str = "all",
+    water_segmenter=None,
     fish_detector=None,
     cancel_direction: str | None = None,
     tracker: CoastalAdaptiveTracker | None = None,
@@ -2519,6 +3616,7 @@ def aim_and_cast_reticle(
 
     target_x = initial_target.cx if initial_target is not None else None
     target_y = initial_target.cy if initial_target is not None else None
+    target_area = int(initial_target.area_px) if initial_target is not None else 0
     target_is_gold = bool(initial_target.is_gold) if initial_target is not None else False
     target_source: str | None = initial_target.source if initial_target is not None else None
     cancel_reason: str | None = None
@@ -2542,6 +3640,10 @@ def aim_and_cast_reticle(
     clamped_streak = 0
     missing_ret_streak = 0
     on_target_miss_steps = 0
+    micro_probe_active = False
+    probe_anchor: tuple[float, float] | None = None
+    probe_scale = 1.0
+    probe_stuck_steps = 0
     lead_nudges_done = 0
     sweep_step = 0
     sweeping = False
@@ -2714,7 +3816,12 @@ def aim_and_cast_reticle(
             if not sweeping:
                 ret_exclude = (float(ret.cx), float(ret.cy)) if ret.state in ("hit", "miss") else None
                 if fish_detector is not None:
-                    raw_det = fish_detector(frame)
+                    if water_segmenter is not None:
+                        if cached_ocean is None:
+                            cached_ocean = water_segmenter(frame)
+                        raw_det = fish_detector(frame, ocean_mask=cached_ocean)
+                    else:
+                        raw_det = fish_detector(frame)
                     if ret_exclude is not None and not first_live_snap:
                         all_fishes = [
                             f
@@ -2725,11 +3832,12 @@ def aim_and_cast_reticle(
                         all_fishes = raw_det
                 else:
                     if cached_ocean is None:
-                        cached_ocean = (
-                            segment_open_ocean(frame, tracker=tracker)
-                            if tracker is not None
-                            else segment_open_ocean(frame)
-                        )
+                        if water_segmenter is not None:
+                            cached_ocean = water_segmenter(frame)
+                        elif tracker is not None:
+                            cached_ocean = segment_open_ocean(frame, tracker=tracker)
+                        else:
+                            cached_ocean = segment_open_ocean(frame)
                     if tracker is not None:
                         all_fishes = detect_fish_shadows(
                             frame,
@@ -2754,6 +3862,7 @@ def aim_and_cast_reticle(
                             key=lambda f: (0 if f.is_gold else 1, math.hypot(f.cx - ret.cx, f.cy - ret.cy)),
                         )
                         target_x, target_y = picked.cx, picked.cy
+                        target_area = int(picked.area_px)
                         target_is_gold = picked.is_gold
                         target_source = picked.source
                         fish_vx, fish_vy = 0.0, 0.0
@@ -2762,8 +3871,13 @@ def aim_and_cast_reticle(
                     elif target_x is not None and target_y is not None:
                         if quality_policy == "gold_priority" and not target_is_gold and fishes[0].is_gold:
                             target_x, target_y = fishes[0].cx, fishes[0].cy
+                            target_area = int(fishes[0].area_px)
                             target_is_gold = True
                             target_source = fishes[0].source
+                            micro_probe_active = False
+                            probe_anchor = None
+                            on_target_miss_steps = 0
+                            probe_stuck_steps = 0
                             fish_vx, fish_vy = 0.0, 0.0
                             vel_samples = 0
                             last_fish_at = now_t
@@ -2783,20 +3897,31 @@ def aim_and_cast_reticle(
                                         fish_vy = 0.50 * fish_vy + 0.50 * inst_vy
                                         vel_samples += 1
                                 target_x, target_y = nearest.cx, nearest.cy
+                                target_area = max(target_area, int(nearest.area_px))
                                 target_is_gold = target_is_gold or nearest.is_gold
                                 target_source = nearest.source
                                 last_fish_at = now_t
                             elif ret.state == "red" or not strict:
                                 target_x, target_y = fishes[0].cx, fishes[0].cy
+                                target_area = int(fishes[0].area_px)
                                 target_is_gold = fishes[0].is_gold
                                 target_source = fishes[0].source
+                                micro_probe_active = False
+                                probe_anchor = None
+                                on_target_miss_steps = 0
+                                probe_stuck_steps = 0
                                 fish_vx, fish_vy = 0.0, 0.0
                                 vel_samples = 0
                                 last_fish_at = now_t
                     else:
                         target_x, target_y = fishes[0].cx, fishes[0].cy
+                        target_area = int(fishes[0].area_px)
                         target_is_gold = fishes[0].is_gold
                         target_source = fishes[0].source
+                        micro_probe_active = False
+                        probe_anchor = None
+                        on_target_miss_steps = 0
+                        probe_stuck_steps = 0
                         fish_vx, fish_vy = 0.0, 0.0
                         vel_samples = 0
                         last_fish_at = now_t
@@ -2859,9 +3984,37 @@ def aim_and_cast_reticle(
                     if 0.35 <= obs_gy <= 12.0:
                         gain_y = 0.55 * gain_y + 0.45 * obs_gy
 
-                if math.hypot(sent_dx, sent_dy) >= 90.0 and math.hypot(drx, dry) < 6.0:
+                if micro_probe_active:
+                    clamped_streak = 0
+                    if math.hypot(sent_dx, sent_dy) >= 90.0 and math.hypot(drx, dry) < 6.0:
+                        probe_stuck_steps += 1
+                    else:
+                        probe_stuck_steps = 0
+                    if strict and probe_stuck_steps >= 3:
+                        cancel_reason = "out_of_range"
+                        micro_probe_active = False
+                        probe_anchor = None
+                        probe_stuck_steps = 0
+                        runtime.log(
+                            "微扫探测期间抛竿落点连续未移动（达最大抛竿半径），放弃该目标继续巡逻。",
+                            detail=True,
+                        )
+                        break
+                    if (not strict) and (not sweeping) and probe_stuck_steps >= 3:
+                        sweeping = True
+                        micro_probe_active = False
+                        probe_anchor = None
+                        target_x = None
+                        target_y = None
+                        target_area = 0
+                        target_source = None
+                        on_target_miss_steps = 0
+                        probe_stuck_steps = 0
+                elif math.hypot(sent_dx, sent_dy) >= 90.0 and math.hypot(drx, dry) < 6.0:
+                    probe_stuck_steps = 0
                     clamped_streak += 1
                 else:
+                    probe_stuck_steps = 0
                     clamped_streak = 0
 
                 if strict and clamped_streak >= 3:
@@ -2898,15 +4051,42 @@ def aim_and_cast_reticle(
                 ey = aim_y - ret.cy
                 dist = math.hypot(target_x - ret.cx, target_y - ret.cy)
 
-                if dist <= 34.0 and ret.state == "miss":
-                    # Reticle covers the candidate yet stayed dashed (not solid).
-                    # Probe two small offsets for a swimming fish; if still dashed, it's not a real fish.
-                    on_target_miss_steps += 1
-                    if on_target_miss_steps >= 3:
+                # If a live fish swam > 48 px away from the probe anchor while micro-probing,
+                # exit micro-probe immediately and resume normal closed-loop servoing.
+                if (
+                    micro_probe_active
+                    and probe_anchor is not None
+                    and math.hypot(target_x - probe_anchor[0], target_y - probe_anchor[1]) > 48.0
+                ):
+                    micro_probe_active = False
+                    probe_anchor = None
+                    on_target_miss_steps = 0
+                    probe_stuck_steps = 0
+
+                if (dist <= 34.0 and ret.state == "miss") or (
+                    micro_probe_active and probe_anchor is not None and ret.state in ("miss", "red")
+                ):
+                    # Reticle reached the candidate centroid yet stayed dashed (not solid).
+                    # Perform a continuous 6-direction 360-deg absolute-coordinate hex micro-probe
+                    # around `probe_anchor` (1.35x radius for large fish >= 450 px) so off-center
+                    # fish heads are locked without bouncing back to centroid or tripping clamping.
+                    if not micro_probe_active or probe_anchor is None:
+                        micro_probe_active = True
+                        probe_anchor = (float(target_x), float(target_y))
+                        probe_scale = 1.35 if target_area >= 450 else 1.0
+                        on_target_miss_steps = 1
+                        probe_stuck_steps = 0
+                    else:
+                        on_target_miss_steps += 1
+                    if on_target_miss_steps > len(_MICRO_SWEEP_OFFSETS):
+                        micro_probe_active = False
+                        probe_anchor = None
+                        probe_stuck_steps = 0
                         if strict:
                             cancel_reason = "on_target_miss"
                             runtime.log(
-                                "抛竿落点已移至目标处但虚线未变实线，判定并非真鱼影，取消抛竿继续巡逻。",
+                                "抛竿落点已环绕目标 6 方向微扫但虚线未变实线，判定并非真鱼影，取消抛竿继续巡逻"
+                                f"（最佳 cov={best_ring_diag[0]:.2f}, tr={best_ring_diag[1]}, ib={best_ring_diag[2]}, 面积={target_area}）。",
                                 detail=True,
                             )
                             break
@@ -2915,12 +4095,15 @@ def aim_and_cast_reticle(
                         sweeping = True
                         target_x = None
                         target_y = None
+                        target_area = 0
                         target_source = None
                         on_target_miss_steps = 0
                         continue
-                    off_x, off_y = _MICRO_SWEEP_OFFSETS[(on_target_miss_steps - 1) % len(_MICRO_SWEEP_OFFSETS)]
-                    dx = int(max(-280, min(280, round(off_x * gain_x))))
-                    dy = int(max(-220, min(220, round(off_y * gain_y))))
+                    off_x, off_y = _MICRO_SWEEP_OFFSETS[on_target_miss_steps - 1]
+                    probe_x = probe_anchor[0] + off_x * probe_scale
+                    probe_y = probe_anchor[1] + off_y * probe_scale
+                    dx = int(max(-320, min(320, round((probe_x - ret.cx) * gain_x))))
+                    dy = int(max(-220, min(220, round((probe_y - ret.cy) * gain_y))))
                 else:
                     scale_boost = 1.05 if ret.state == "red" else 0.85
                     # Keep each on-water step <= ~85 px (smaller than the ~115 px solid-ring lock
@@ -2937,7 +4120,8 @@ def aim_and_cast_reticle(
 
             prev_ret = ret
             prev_move = (dx, dy)
-            relative_camera(runtime.controller, dx, dy)
+            for step_dx, step_dy in _split_reticle_move(dx, dy):
+                relative_camera(runtime.controller, step_dx, step_dy)
             runtime.sleep(0.065)
 
         if runtime.stopped:
@@ -2951,50 +4135,98 @@ def aim_and_cast_reticle(
                         f"闭环瞄准超时未触发实线命中（最佳 cov={best_ring_diag[0]:.2f}, tr={best_ring_diag[1]}, ib={best_ring_diag[2]}），取消本次抛竿。",
                         detail=True,
                     )
+                def _accept_cancel_pull_hit(r_cand: CastReticle | None) -> bool:
+                    nonlocal target_source
+                    if (
+                        abort_triggered
+                        or r_cand is None
+                        or r_cand.state != "hit"
+                        or quality_policy == "gold_only"
+                    ):
+                        return False
+                    near_target = (
+                        target_x is not None
+                        and target_y is not None
+                        and math.hypot(r_cand.cx - target_x, r_cand.cy - target_y) <= 110.0
+                    )
+                    if (
+                        cancel_reason in ("out_of_range", "on_target_miss") or target_is_gold
+                    ) and not near_target:
+                        return False
+                    if cancel_reason == "on_target_miss":
+                        if target_source is not None:
+                            rejected_sources.append(target_source)
+                        target_source = None
+                    return True
+
                 if abort_triggered and last_ret is not None and last_ret.state == "red":
                     cancelled_on_red = True
-                    cancel_steps: list[tuple[int, int]] = []
                 # Drag reticle onto dry land (`red`) before release so unreachable casts cancel cleanly.
-                # Pull both shoreward and back toward the player's feet so curved beaches & angled
-                # views reach dry land reliably within max cast radius.
+                # Pull both shoreward and back toward the player's feet so curved beaches & wading
+                # positions reach dry land reliably within max cast radius.
                 elif cancel_direction == "down":
-                    cancel_steps = [(0, 240)] * 5
+                    for cancel_dx, cancel_dy in [(0, 240)] * 5:
+                        if runtime.stopped:
+                            return AimResult("stopped", last_frame, drop_xy)
+                        relative_camera(runtime.controller, cancel_dx, cancel_dy)
+                        runtime.sleep(0.07)
+                        chk = runtime.capture()
+                        last_frame = chk
+                        r_chk = coastal.detect_cast_reticle(chk)
+                        if _accept_cancel_pull_hit(r_chk):
+                            assert r_chk is not None
+                            drop_xy = (r_chk.cx, r_chk.cy)
+                            hit_ring_diag = (r_chk.coverage, r_chk.transitions, r_chk.inner_bright)
+                            last_aim_frame = chk
+                            hit_cast = True
+                            runtime.log(
+                                f"回拉取消途中抛竿落点实线命中鱼影（cov={r_chk.coverage:.2f}, tr={r_chk.transitions}），立即松手抛竿。",
+                                detail=True,
+                            )
+                            break
+                        if r_chk is not None and r_chk.state == "red":
+                            cancelled_on_red = True
+                            break
                 else:
                     land_dir = 1 if ocean_side == "left" else -1
-                    cancel_steps = [
-                        (land_dir * 550, 140),
-                        (land_dir * 550, 140),
-                        (land_dir * 550, 180),
-                        (land_dir * 500, 220),
-                        (land_dir * 420, 240),
-                        (0, 260),
-                    ]
-                for cancel_dx, cancel_dy in cancel_steps:
-                    if runtime.stopped:
-                        return AimResult("stopped", last_frame, drop_xy)
-                    relative_camera(runtime.controller, cancel_dx, cancel_dy)
-                    runtime.sleep(0.07)
-                    chk = runtime.capture()
-                    last_frame = chk
-                    r_chk = coastal.detect_cast_reticle(chk)
-                    if (
-                        not abort_triggered
-                        and r_chk is not None
-                        and r_chk.state == "hit"
-                        and quality_policy != "gold_only"
-                    ):
-                        drop_xy = (r_chk.cx, r_chk.cy)
-                        hit_ring_diag = (r_chk.coverage, r_chk.transitions, r_chk.inner_bright)
-                        last_aim_frame = chk
-                        hit_cast = True
-                        runtime.log(
-                            f"回拉取消途中抛竿落点实线命中鱼影（cov={r_chk.coverage:.2f}, tr={r_chk.transitions}），立即松手抛竿。",
-                            detail=True,
-                        )
-                        break
-                    if r_chk is not None and r_chk.state == "red":
-                        cancelled_on_red = True
-                        break
+                    land_tx = 640 + land_dir * 420
+                    land_ty = 630
+                    # Use `prev_ret` only as initial direction hint; never trust a potentially stale
+                    # `prev_ret.state == "red"` from before dropped frames to skip dragging.
+                    r_hint = prev_ret
+                    for _ in range(7):
+                        if runtime.stopped:
+                            return AimResult("stopped", last_frame, drop_xy)
+                        if r_hint is not None:
+                            ex_l = land_tx - r_hint.cx
+                            ey_l = land_ty - r_hint.cy
+                            drag_dx = int(max(-560, min(560, round(ex_l * gain_x * 1.15))))
+                            drag_dy = int(max(-360, min(480, round(ey_l * gain_y * 1.15))))
+                            if abs(drag_dx) < 120 and abs(drag_dy) < 80:
+                                drag_dx, drag_dy = land_dir * 420, 240
+                        else:
+                            drag_dx, drag_dy = land_dir * 420, 240
+                        for cdx, cdy in _split_reticle_move(drag_dx, drag_dy, max_dy_chunk=260):
+                            relative_camera(runtime.controller, cdx, cdy)
+                        runtime.sleep(0.065)
+                        chk = runtime.capture()
+                        last_frame = chk
+                        r_chk = coastal.detect_cast_reticle(chk)
+                        r_hint = r_chk
+                        if _accept_cancel_pull_hit(r_chk):
+                            assert r_chk is not None
+                            drop_xy = (r_chk.cx, r_chk.cy)
+                            hit_ring_diag = (r_chk.coverage, r_chk.transitions, r_chk.inner_bright)
+                            last_aim_frame = chk
+                            hit_cast = True
+                            runtime.log(
+                                f"回拉取消途中抛竿落点实线命中鱼影（cov={r_chk.coverage:.2f}, tr={r_chk.transitions}），立即松手抛竿。",
+                                detail=True,
+                            )
+                            break
+                        if r_chk is not None and r_chk.state == "red":
+                            cancelled_on_red = True
+                            break
             else:
                 # Stationary fallback: if sweep ended on dry land (`red`), nudge back onto water before release.
                 chk = runtime.capture()

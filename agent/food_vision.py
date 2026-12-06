@@ -16,7 +16,7 @@ Calibrated from 1280x720 《星布谷地》 screenshots:
 """
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -125,10 +125,12 @@ def dismiss_overeat_confirm(runtime, frame: np.ndarray | None = None) -> bool:
     if not confirmed:
         return False
     if cancel_hit is not None:
-        runtime.click_box(cancel_hit.box, post_delay=0.35)
+        if runtime.click_box(cancel_hit.box, post_delay=0.35) is False:
+            return False
         runtime.log("检测到「还不是很饿」的进食确认框，已自动取消并继续。", detail=True)
         return True
-    runtime.press_key(VK_ESCAPE, post_delay=0.35)
+    if runtime.press_key(VK_ESCAPE, post_delay=0.35) is False:
+        return False
     runtime.log("检测到「还不是很饿」的进食确认框，已按 Esc 取消并继续。", detail=True)
     return True
 
@@ -141,27 +143,52 @@ def perform_safe_eat(
     max_attempts: int = 2,
     settle_timeout_s: float = EAT_SETTLE_TIMEOUT_S,
     poll_interval_s: float = EAT_POLL_INTERVAL_S,
+    stamina_toast_active_fn: Callable[[np.ndarray], bool] | None = None,
 ) -> tuple[bool, int, np.ndarray | None]:
     """Press `[Z]` patiently to recover from 0 hunger while preventing double-Z overeat popups.
 
     Waits for the eating animation (~2-3s) to update the hunger HUD instead of rapidly
     re-pressing `Z` after 1.45s, and cancels any "还不是很饿" confirmation dialog if one appears.
+    When triggered from an OCR low-stamina toast (even if template `low_stamina_toast` missed),
+    pass `stamina_toast_active_fn` so recovery requires the toast to actually disappear.
 
     Returns `(recovered_ok, eats_added, latest_frame)`.
     """
     latest = ref_frame
+    ref_st = food_vision.inspect(ref_frame) if ref_frame is not None else None
+    started_from_toast = bool(
+        stamina_toast_active_fn is not None
+        or (
+            ref_st is not None
+            and getattr(ref_st, "low_stamina_toast", False)
+            and not ref_st.hunger_zero
+        )
+    )
+
+    def _is_recovered(img, st: FoodStatus, *, hud_visible: bool | None = None) -> bool:
+        hud_ok = food_vision.is_hud_visible(img) if hud_visible is None else hud_visible
+        if not hud_ok or st.hunger_zero:
+            return False
+        if started_from_toast and getattr(st, "low_stamina_toast", False):
+            return False
+        if stamina_toast_active_fn is not None and bool(stamina_toast_active_fn(img)):
+            return False
+        return True
+
     # Step 0: If an overeat confirmation dialog is already blocking the screen, cancel it first.
     if latest is not None and not food_vision.is_hud_visible(latest):
         if dismiss_overeat_confirm(runtime, latest):
             latest = runtime.capture()
-            st_after = food_vision.inspect(latest)
-            if food_vision.is_hud_visible(latest) and not st_after.hunger_zero:
-                return (True, 0, latest)
+            if latest is not None:
+                st_after = food_vision.inspect(latest)
+                if _is_recovered(latest, st_after):
+                    return (True, 0, latest)
 
     for _attempt in range(1, max(1, int(max_attempts)) + 1):
         if runtime.stopped:
             return (False, 0, latest)
-        runtime.press_key(VK_Z, post_delay=0.0)
+        if runtime.press_key(VK_Z, post_delay=0.0) is False:
+            return (False, 0, latest)
         deadline = task_time.monotonic() + max(0.5, float(settle_timeout_s))
         saw_modal = False
         while not runtime.stopped:
@@ -172,19 +199,24 @@ def perform_safe_eat(
             if runtime.stopped:
                 return (False, 0, latest)
             latest = runtime.capture()
+            if latest is None:
+                if task_time.monotonic() >= deadline:
+                    break
+                continue
             hud_up = food_vision.is_hud_visible(latest)
             st = food_vision.inspect(latest)
-            if hud_up and not st.hunger_zero:
+            if _is_recovered(latest, st, hud_visible=hud_up):
                 return (True, 1, latest)
             # If pressing Z opened an overeat confirmation modal (occluding the bottom-right HUD),
-            # cancel it immediately — the game itself confirmed hunger is already above 0.
+            # cancel it immediately and strictly verify the HUD returned without remaining hunger/toast.
             if not hud_up:
                 if dismiss_overeat_confirm(runtime, latest):
                     saw_modal = True
                     latest = runtime.capture()
-                    st_after = food_vision.inspect(latest)
-                    if not (st_after.hud_visible and st_after.hunger_zero):
-                        return (True, 0, latest)
+                    if latest is not None:
+                        st_after = food_vision.inspect(latest)
+                        if _is_recovered(latest, st_after):
+                            return (True, 0, latest)
                     break
             if task_time.monotonic() >= deadline:
                 break
@@ -193,9 +225,10 @@ def perform_safe_eat(
         # Final check before retrying Z: make sure no confirmation dialog is sitting on screen.
         if latest is not None and dismiss_overeat_confirm(runtime, latest):
             latest = runtime.capture()
-            st_after = food_vision.inspect(latest)
-            if not (st_after.hud_visible and st_after.hunger_zero):
-                return (True, 0, latest)
+            if latest is not None:
+                st_after = food_vision.inspect(latest)
+                if _is_recovered(latest, st_after):
+                    return (True, 0, latest)
         # Re-check slot before sending a second Z in case food just ran out.
         if latest is not None:
             st_retry = food_vision.inspect(latest)

@@ -366,6 +366,479 @@
         }
       ]
     },
+    "CoastalFishing_PatrolMode": {
+      "type": "select",
+      "label": "$option.CoastalFishing_PatrolMode.label",
+      "description": "$option.CoastalFishing_PatrolMode.description",
+      "default_case": "unlimited",
+      "cases": [
+        {
+          "name": "unlimited",
+          "label": "$option.CoastalFishing_PatrolMode.case.unlimited",
+          "pipeline_override": {
+            "MaaPetit_CoastalFishing": {
+              "custom_action_param": {
+                "patrol_mode": "unlimited"
+              }
+            }
+          }
+        },
+        {
+          "name": "single_pass",
+          "label": "$option.CoastalFishing_PatrolMode.case.single_pass",
+          "pipeline_override": {
+            "MaaPetit_CoastalFishing": {
+              "custom_action_param": {
+                "patrol_mode": "single_pass"
+              }
+            }
+          }
+        },
+        {
+          "name": "one_way",
+          "label": "$option.CoastalFishing_PatrolMode.case.one_way",
+          "pipeline_override": {
+            "MaaPetit_CoastalFishing": {
+              "custom_action_param": {
+                "patrol_mode": "one_way"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "CoastalFishing_PatrolMinutes": {
+      "type": "select",
+      "label": "$option.CoastalFishing_PatrolMinutes.label",
+      "description": "$option.CoastalFishing_PatrolMinutes.description",
+      "default_case": "10",
+      "cases": [
+        {
+          "name": "5",
+          "label": "$option.Fishing_Minutes.case.5",
+          "pipeline_override": {
+            "MaaPetit_CoastalFishing": {
+              "custom_action_param": {
+                "patrol_minutes": 5.0
+              }
+            }
+          }
+        },
+        {
+          "name": "8",
+          "label": "$option.Fishing_Minutes.case.8",
+          "pipeline_override": {
+            "MaaPetit_CoastalFishing": {
+              "custom_action_param": {
+                "patrol_minutes": 8.0
+              }
+            }
+          }
+        },
+        {
+          "name": "10",
+          "label": "$option.Fishing_Minutes.case.10_recommended",
+          "pipeline_override": {
+            "MaaPetit_CoastalFishing": {
+              "custom_action_param": {
+                "patrol_minutes": 10.0
+              }
+            }
+          }
+        },
+        {
+          "name": "15",
+          "label": "$option.Fishing_Minutes.case.15",
+          "pipeline_override": {
+            "MaaPetit_CoastalFishing": {
+              "custom_action_param": {
+                "patrol_minutes": 15.0
+              }
+            }
+          }
+        },
+        {
+          "name": "20",
+          "label": "$option.Fishing_Minutes.case.20",
+          "pipeline_override": {
+            "MaaPetit_CoastalFishing": {
+              "custom_action_param": {
+                "patrol_minutes": 20.0
+              }
+            }
+          }
+        },
+        {
+          "name": "0",
+          "label": "$option.Fishing_Minutes.case.unlimited",
+          "pipeline_override": {
+            "MaaPetit_CoastalFishing": {
+              "custom_action_param": {
+                "patrol_minutes": 0.0
+              }
+            }
+          }
+        }
+      ]
+    },
+    "CoastalFishing_AutoReturnCoast": {
+      "type": "switch",
+      "label": "$option.CoastalFishing_AutoReturnCoast.label",
+      "description": "$option.CoastalFishing_AutoReturnCoast.description",
+      "default_case": "Yes",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "$option.common.on_recommended",
+          "pipeline_override": {
+            "MaaPetit_CoastalFishing": {
+              "custom_action_param": {
+                "auto_return_coast": true
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "$option.common.off",
+          "pipeline_override": {
+            "MaaPetit_CoastalFishing": {
+              "custom_action_param": {
+                "auto_return_coast": false
+              }
+            }
+          }
+        }
+      ]
+    },
+    "RiverFishing_MaxCatches": {
+      "type": "select",
+      "label": "$option.CoastalFishing_MaxCatches.label",
+      "description": "$option.RiverFishing_MaxCatches.description",
+      "default_case": "50",
+      "cases": [
+        {
+          "name": "10",
+          "label": "$option.Fishing_Catches.case.10",
+          "pipeline_override": {
+            "MaaPetit_RiverFishing": {
+              "custom_action_param": {
+                "max_catches": 10
+              }
+            }
+          }
+        },
+        {
+          "name": "20",
+          "label": "$option.Fishing_Catches.case.20",
+          "pipeline_override": {
+            "MaaPetit_RiverFishing": {
+              "custom_action_param": {
+                "max_catches": 20
+              }
+            }
+          }
+        },
+        {
+          "name": "50",
+          "label": "$option.Fishing_Catches.case.50_recommended",
+          "pipeline_override": {
+            "MaaPetit_RiverFishing": {
+              "custom_action_param": {
+                "max_catches": 50
+              }
+            }
+          }
+        },
+        {
+          "name": "100",
+          "label": "$option.Fishing_Catches.case.100",
+          "pipeline_override": {
+            "MaaPetit_RiverFishing": {
+              "custom_action_param": {
+                "max_catches": 100
+              }
+            }
+          }
+        },
+        {
+          "name": "0",
+          "label": "$option.RiverFishing_MaxCatches.case.unlimited",
+          "pipeline_override": {
+            "MaaPetit_RiverFishing": {
+              "custom_action_param": {
+                "max_catches": 0
+              }
+            }
+          }
+        }
+      ]
+    },
+    "RiverFishing_PatrolMode": {
+      "type": "select",
+      "label": "$option.RiverFishing_PatrolMode.label",
+      "description": "$option.RiverFishing_PatrolMode.description",
+      "default_case": "by_catches",
+      "cases": [
+        {
+          "name": "by_catches",
+          "label": "$option.RiverFishing_PatrolMode.case.by_catches",
+          "pipeline_override": {
+            "MaaPetit_RiverFishing": {
+              "custom_action_param": {
+                "patrol_mode": "by_catches"
+              }
+            }
+          }
+        },
+        {
+          "name": "single_pass",
+          "label": "$option.RiverFishing_PatrolMode.case.single_pass",
+          "pipeline_override": {
+            "MaaPetit_RiverFishing": {
+              "custom_action_param": {
+                "patrol_mode": "single_pass"
+              }
+            }
+          }
+        },
+        {
+          "name": "one_way",
+          "label": "$option.RiverFishing_PatrolMode.case.one_way",
+          "pipeline_override": {
+            "MaaPetit_RiverFishing": {
+              "custom_action_param": {
+                "patrol_mode": "one_way"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "RiverFishing_PatrolMinutes": {
+      "type": "select",
+      "label": "$option.CoastalFishing_PatrolMinutes.label",
+      "description": "$option.RiverFishing_PatrolMinutes.description",
+      "default_case": "8",
+      "cases": [
+        {
+          "name": "5",
+          "label": "$option.Fishing_Minutes.case.5",
+          "pipeline_override": {
+            "MaaPetit_RiverFishing": {
+              "custom_action_param": {
+                "patrol_minutes": 5.0
+              }
+            }
+          }
+        },
+        {
+          "name": "8",
+          "label": "$option.Fishing_Minutes.case.8_recommended",
+          "pipeline_override": {
+            "MaaPetit_RiverFishing": {
+              "custom_action_param": {
+                "patrol_minutes": 8.0
+              }
+            }
+          }
+        },
+        {
+          "name": "12",
+          "label": "$option.Fishing_Minutes.case.12",
+          "pipeline_override": {
+            "MaaPetit_RiverFishing": {
+              "custom_action_param": {
+                "patrol_minutes": 12.0
+              }
+            }
+          }
+        },
+        {
+          "name": "15",
+          "label": "$option.Fishing_Minutes.case.15",
+          "pipeline_override": {
+            "MaaPetit_RiverFishing": {
+              "custom_action_param": {
+                "patrol_minutes": 15.0
+              }
+            }
+          }
+        },
+        {
+          "name": "0",
+          "label": "$option.Fishing_Minutes.case.unlimited",
+          "pipeline_override": {
+            "MaaPetit_RiverFishing": {
+              "custom_action_param": {
+                "patrol_minutes": 0.0
+              }
+            }
+          }
+        }
+      ]
+    },
+    "RiverFishing_AutoFindRiver": {
+      "type": "switch",
+      "label": "$option.RiverFishing_AutoFindRiver.label",
+      "description": "$option.RiverFishing_AutoFindRiver.description",
+      "default_case": "Yes",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "$option.common.on_recommended",
+          "pipeline_override": {
+            "MaaPetit_RiverFishing": {
+              "custom_action_param": {
+                "auto_find_river": true
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "$option.common.off",
+          "pipeline_override": {
+            "MaaPetit_RiverFishing": {
+              "custom_action_param": {
+                "auto_find_river": false
+              }
+            }
+          }
+        }
+      ]
+    },
+    "RiverFishing_NavMode": {
+      "type": "select",
+      "label": "$option.RiverFishing_NavMode.label",
+      "description": "$option.RiverFishing_NavMode.description",
+      "default_case": "none",
+      "cases": [
+        {
+          "name": "none",
+          "label": "$option.RiverFishing_NavMode.case.none",
+          "pipeline_override": {
+            "MaaPetit_RiverFishing": {
+              "custom_action_param": {
+                "nav_mode": "none"
+              }
+            }
+          }
+        },
+        {
+          "name": "house",
+          "label": "$option.RiverFishing_NavMode.case.house",
+          "pipeline_override": {
+            "MaaPetit_RiverFishing": {
+              "custom_action_param": {
+                "nav_mode": "house"
+              }
+            }
+          }
+        },
+        {
+          "name": "facility",
+          "label": "$option.RiverFishing_NavMode.case.facility",
+          "pipeline_override": {
+            "MaaPetit_RiverFishing": {
+              "custom_action_param": {
+                "nav_mode": "facility"
+              }
+            }
+          }
+        },
+        {
+          "name": "resident",
+          "label": "$option.RiverFishing_NavMode.case.resident",
+          "pipeline_override": {
+            "MaaPetit_RiverFishing": {
+              "custom_action_param": {
+                "nav_mode": "resident"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "RiverFishing_NavTarget": {
+      "type": "input",
+      "label": "$option.RiverFishing_NavTarget.label",
+      "description": "$option.RiverFishing_NavTarget.description",
+      "inputs": [
+        {
+          "name": "nav_target",
+          "label": "$option.RiverFishing_NavTarget.input.nav_target.label",
+          "default": ""
+        }
+      ],
+      "pipeline_override": {
+        "MaaPetit_RiverFishing": {
+          "custom_action_param": {
+            "nav_target": "{nav_target}"
+          }
+        }
+      }
+    },
+    "RiverFishing_AutoEat": {
+      "type": "switch",
+      "label": "$option.Fishing_AutoEat.label",
+      "description": "$option.RiverFishing_AutoEat.description",
+      "default_case": "Yes",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "$option.common.on_recommended",
+          "pipeline_override": {
+            "MaaPetit_RiverFishing": {
+              "custom_action_param": {
+                "auto_eat": true
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "$option.common.off",
+          "pipeline_override": {
+            "MaaPetit_RiverFishing": {
+              "custom_action_param": {
+                "auto_eat": false
+              }
+            }
+          }
+        }
+      ]
+    },
+    "RiverFishing_RecordHarvest": {
+      "type": "switch",
+      "label": "$option.Fishing_RecordHarvest.label",
+      "description": "$option.RiverFishing_RecordHarvest.description",
+      "default_case": "Yes",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "$option.common.on_recommended",
+          "pipeline_override": {
+            "MaaPetit_RiverFishing": {
+              "custom_action_param": {
+                "record_harvest": true
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "$option.common.off",
+          "pipeline_override": {
+            "MaaPetit_RiverFishing": {
+              "custom_action_param": {
+                "record_harvest": false
+              }
+            }
+          }
+        }
+      ]
+    },
     "BazaarFishing_MaxCatches": {
       "type": "select",
       "label": "$option.CoastalFishing_MaxCatches.label",
@@ -565,8 +1038,34 @@
       "option": [
         "CoastalFishing_MaxCatches",
         "CoastalFishing_TargetQuality",
+        "CoastalFishing_PatrolMode",
+        "CoastalFishing_PatrolMinutes",
+        "CoastalFishing_AutoReturnCoast",
         "CoastalFishing_AutoEat",
         "CoastalFishing_RecordHarvest"
+      ]
+    },
+    {
+      "name": "fishing_river",
+      "label": "$task.fishing_river.label",
+      "description": "$task.fishing_river.description",
+      "group": [
+        "periodic"
+      ],
+      "default_check": false,
+      "entry": "MaaPetit_RiverFishing",
+      "controller": [
+        "petit_windows"
+      ],
+      "option": [
+        "RiverFishing_MaxCatches",
+        "RiverFishing_PatrolMode",
+        "RiverFishing_PatrolMinutes",
+        "RiverFishing_AutoFindRiver",
+        "RiverFishing_NavMode",
+        "RiverFishing_NavTarget",
+        "RiverFishing_AutoEat",
+        "RiverFishing_RecordHarvest"
       ]
     },
     {

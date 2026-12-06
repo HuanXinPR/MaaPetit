@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from unittest import mock
 import unittest
 
 import numpy as np
@@ -12,7 +13,10 @@ except ImportError:
     from _support import ensure_paths
 
 ensure_paths()
+import fishing_vision as fv_mod
 from fishing_vision import (
+    BLOCKING_MODAL_ROI,
+    BLOCKING_PROMPT_ROI,
     _matches_blocking_overlay_texts,
     dismiss_fishing_blocking_popup,
     ensure_fishing_rod_equipped,
@@ -34,6 +38,7 @@ from food_vision import (
 )
 from daily.exploration import (
     DEFAULT_DIALOGUE_CHOICE_BLACKLIST,
+    Exploration,
     match_dialogue_choice_blacklist,
 )
 
@@ -364,6 +369,428 @@ class TestMonthlyCardAndBlockingPopupRecovery(unittest.TestCase):
         self.assertTrue(cleared)
         self.assertEqual(latest, "hud_rod")
         self.assertEqual(rt.clicked_boxes, [cancel_box])
+
+    def test_dismiss_blocking_popup_rejects_modal_forbid_keywords_even_with_safe_prompt(self) -> None:
+        for forbid_kw in ("确认购买", "星琼", "消耗"):
+            class _RoiOCRRuntime(_FakeRuntime):
+                def __init__(self, kw: str) -> None:
+                    super().__init__(frames=["hud_rod"], ocr_by_frame={})
+                    self._kw = kw
+
+                def ocr(self, *, roi=None, frame=None):
+                    del frame
+                    if roi == BLOCKING_PROMPT_ROI:
+                        return [_FakeOCRHit("点击屏幕继续")]
+                    if roi == BLOCKING_MODAL_ROI:
+                        return [_FakeOCRHit(f"是否{self._kw}解锁礼包")]
+                    return []
+
+            rt = _RoiOCRRuntime(forbid_kw)
+            cleared, latest = dismiss_fishing_blocking_popup(rt, "purchase_modal")
+            self.assertFalse(cleared, f"must refuse clicking modal containing {forbid_kw}")
+            self.assertEqual(latest, "purchase_modal")
+            self.assertEqual(rt.clicks, [])
+
+    def test_dismiss_blocking_popup_returns_false_on_failed_click_or_unchanged_overlay(self) -> None:
+        class _FailClickRT(_FakeRuntime):
+            def click(self, x: int, y: int, *, post_delay: float = 0.0) -> bool:
+                del post_delay
+                self.clicks.append((x, y))
+                return False
+
+        rt_fail = _FailClickRT(
+            frames=["hud_rod"],
+            ocr_by_frame={
+                "reward": [_FakeOCRHit("获得物品"), _FakeOCRHit("点击屏幕继续")],
+                "hud_rod": [],
+            },
+        )
+        cleared_fail, _ = dismiss_fishing_blocking_popup(rt_fail, "reward")
+        self.assertFalse(cleared_fail)
+        self.assertEqual(len(rt_fail.clicks), 1)
+
+        stuck_frame = np.full((32, 32, 3), 80, dtype=np.uint8)
+        rt_stuck = _FakeRuntime(
+            frames=[stuck_frame, stuck_frame],
+            ocr_by_frame={},
+        )
+        rt_stuck.ocr = lambda *, roi=None, frame=None: (
+            [_FakeOCRHit("获得物品"), _FakeOCRHit("点击屏幕继续")] if roi == BLOCKING_PROMPT_ROI else []
+        )
+        cleared_stuck, _ = dismiss_fishing_blocking_popup(rt_stuck, stuck_frame)
+        self.assertFalse(cleared_stuck)
+        self.assertEqual(len(rt_stuck.clicks), 1)
+
+    def test_ensure_fishing_rod_skips_retract_and_returns_false_on_map_overlay(self) -> None:
+        map_frame = np.full((720, 1280, 3), 120, dtype=np.uint8)
+        rt = _FakeRuntime(frames=[map_frame], ocr_by_frame={})
+        retract_calls: list[str] = []
+
+        class _ActiveRodVision:
+            rod_action_ready = True
+            tool_tab_ready = True
+
+            def is_fishing_rod_equipped(self, _f) -> bool:
+                return False
+
+            def is_fishing_rod_active(self, _f) -> bool:
+                return True
+
+            def is_line_cast_icon_visible(self, _f) -> bool:
+                return False
+
+            def is_tool_visible(self, _f) -> bool:
+                return False
+
+        class _Adapter:
+            buttons: set[int] = set()
+            mouse_clicks = 0
+
+            def click_mouse(self, *_a, **_kw) -> None:
+                self.mouse_clicks += 1
+
+        adapter = _Adapter()
+        import river_vision
+        import navigation.beacon_nav as beacon_nav
+
+        with (
+            mock.patch.object(river_vision, "is_map_overlay_frame", return_value=True),
+            mock.patch.object(beacon_nav, "_is_map_open", return_value=True),
+            mock.patch.object(fv_mod, "retract_cast_and_wait", side_effect=lambda *_a, **_kw: retract_calls.append("retract")),
+        ):
+            ok = ensure_fishing_rod_equipped(rt, adapter, _ActiveRodVision(), frame=map_frame)
+        self.assertFalse(ok)
+        self.assertEqual(retract_calls, [])
+        self.assertEqual(adapter.mouse_clicks, 0)
+
+    def test_overeat_cancel_failure_and_hidden_or_none_hud_after_cancel_return_false(self) -> None:
+        cancel_box = (470, 455, 100, 36)
+        overeat_ocr = {
+            "overeat": [
+                _FakeOCRHit("还不是很饿，继续食用将无法完全恢复力气"),
+                _FakeOCRHit("取消", box=cancel_box),
+            ],
+            "overeat_no_btn": [_FakeOCRHit("还不是很饿，需要吃饭吗？")],
+            "still_hidden": [],
+        }
+
+        class _FailInputRT(_FakeRuntime):
+            def click_box(self, box, *, post_delay: float = 0.0) -> bool:
+                del post_delay
+                self.clicked_boxes.append(tuple(box))
+                return False
+
+            def press_key(self, target, *, post_delay: float = 0.0) -> bool:
+                del post_delay
+                self.keys.append(target)
+                return False
+
+        rt_btn_fail = _FailInputRT(frames=["still_hidden"], ocr_by_frame=overeat_ocr)
+        self.assertFalse(dismiss_overeat_confirm(rt_btn_fail, "overeat"))
+        rt_esc_fail = _FailInputRT(frames=["still_hidden"], ocr_by_frame=overeat_ocr)
+        self.assertFalse(dismiss_overeat_confirm(rt_esc_fail, "overeat_no_btn"))
+
+        # Cancel succeeds, but HUD remains hidden -> perform_safe_eat MUST return False (not True).
+        rt_hidden = _FakeRuntime(frames=["overeat", "still_hidden"], ocr_by_frame=overeat_ocr)
+        fv_hidden = _FakeFoodVision(
+            {
+                "hud_zero": (True, True, True),
+                "overeat": (False, False, False),
+                "still_hidden": (False, False, False),
+            }
+        )
+        ok_h, eats_h, latest_h = perform_safe_eat(
+            rt_hidden,
+            fv_hidden,
+            "hud_zero",
+            max_attempts=1,
+            settle_timeout_s=0.5,
+            poll_interval_s=0.15,
+        )
+        self.assertFalse(ok_h)
+        self.assertEqual(eats_h, 0)
+        self.assertEqual(latest_h, "still_hidden")
+
+        # Cancel succeeds, then capture() returns None -> MUST return False without crashing.
+        class _NoneAfterCancelRT(_FakeRuntime):
+            def capture(self):
+                if self._idx < len(self._frames):
+                    f = self._frames[self._idx]
+                    self._idx += 1
+                    return f
+                return None
+
+        rt_none = _NoneAfterCancelRT(frames=["overeat", None], ocr_by_frame=overeat_ocr)
+        ok_n, eats_n, latest_n = perform_safe_eat(
+            rt_none,
+            fv_hidden,
+            "hud_zero",
+            max_attempts=1,
+            settle_timeout_s=0.5,
+            poll_interval_s=0.15,
+        )
+        self.assertFalse(ok_n)
+        self.assertEqual(eats_n, 0)
+        self.assertIsNone(latest_n)
+
+    def test_perform_safe_eat_rejects_failed_z_and_persistent_low_stamina_toast(self) -> None:
+        class _FailZRT(_FakeRuntime):
+            def press_key(self, target, *, post_delay: float = 0.0) -> bool:
+                del post_delay
+                self.keys.append(target)
+                return False
+
+        fv_zero = _FakeFoodVision({"zero": (True, True, True), "ok": (True, False, True)})
+        rt_fail_z = _FailZRT(frames=["ok"], ocr_by_frame={})
+        ok_z, eats_z, latest_z = perform_safe_eat(rt_fail_z, fv_zero, "zero", max_attempts=2)
+        self.assertFalse(ok_z)
+        self.assertEqual(eats_z, 0)
+        self.assertEqual(latest_z, "zero")
+        self.assertEqual(rt_fail_z.keys, [VK_Z])
+
+        class _ToastFoodVision:
+            def __init__(self, states: dict[str, FoodStatus]) -> None:
+                self._states = states
+
+            def is_hud_visible(self, frame) -> bool:
+                return self._states[str(frame)].hud_visible
+
+            def inspect(self, frame) -> FoodStatus:
+                return self._states[str(frame)]
+
+        fv_toast = _ToastFoodVision(
+            {
+                "toast_on": FoodStatus(hud_visible=True, hunger_zero=False, food_configured=True, low_stamina_toast=True),
+                "toast_off": FoodStatus(hud_visible=True, hunger_zero=False, food_configured=True, low_stamina_toast=False),
+            }
+        )
+        rt_stuck_toast = _FakeRuntime(frames=["toast_on", "toast_on", "toast_on"], ocr_by_frame={})
+        ok_st, eats_st, _ = perform_safe_eat(
+            rt_stuck_toast,
+            fv_toast,
+            "toast_on",
+            max_attempts=1,
+            settle_timeout_s=0.5,
+            poll_interval_s=0.25,
+        )
+        self.assertFalse(ok_st)
+        self.assertEqual(eats_st, 0)
+
+        rt_clear_toast = _FakeRuntime(frames=["toast_on", "toast_off"], ocr_by_frame={})
+        ok_cl, eats_cl, latest_cl = perform_safe_eat(
+            rt_clear_toast,
+            fv_toast,
+            "toast_on",
+            max_attempts=1,
+            settle_timeout_s=1.0,
+            poll_interval_s=0.15,
+        )
+        self.assertTrue(ok_cl)
+        self.assertEqual(eats_cl, 1)
+        self.assertEqual(latest_cl, "toast_off")
+
+    def test_dismiss_blocking_popup_guards_map_and_ignores_animation_shimmer(self) -> None:
+        import navigation.beacon_nav as beacon_nav
+        import river_vision
+
+        map_frame = np.full((720, 1280, 3), 120, dtype=np.uint8)
+        rt_map = _FakeRuntime(frames=[map_frame], ocr_by_frame={})
+        rt_map.ocr = lambda *, roi=None, frame=None: [_FakeOCRHit("点击屏幕继续")]
+        with (
+            mock.patch.object(river_vision, "is_map_overlay_frame", return_value=True),
+            mock.patch.object(beacon_nav, "_is_map_open", return_value=True),
+        ):
+            cleared_map, _ = dismiss_fishing_blocking_popup(rt_map, map_frame)
+        self.assertFalse(cleared_map)
+        self.assertEqual(rt_map.clicks, [])
+
+        # Background shimmer changes pixels (mean absdiff = 40) while OCR stays identical -> NOT progressed.
+        f1 = np.full((32, 32, 3), 60, dtype=np.uint8)
+        f2 = np.full((32, 32, 3), 100, dtype=np.uint8)
+        rt_anim = _FakeRuntime(frames=[f2, f1, f2], ocr_by_frame={})
+        rt_anim.ocr = lambda *, roi=None, frame=None: (
+            [_FakeOCRHit("获得物品"), _FakeOCRHit("点击屏幕继续")] if roi == BLOCKING_PROMPT_ROI else []
+        )
+        cleared_anim, _ = dismiss_fishing_blocking_popup(rt_anim, f1, max_steps=4)
+        self.assertFalse(cleared_anim)
+        self.assertEqual(len(rt_anim.clicks), 1)
+
+        # Transition from non-map curr -> map chk right before retract_cast_and_wait must also skip retract.
+        world_frame = np.full((720, 1280, 3), 50, dtype=np.uint8)
+        rt_trans = _FakeRuntime(frames=[map_frame], ocr_by_frame={})
+        retract_calls: list[str] = []
+
+        class _ActiveRodVision:
+            rod_action_ready = True
+            tool_tab_ready = True
+
+            def is_fishing_rod_equipped(self, _f) -> bool:
+                return False
+
+            def is_fishing_rod_active(self, _f) -> bool:
+                return True
+
+            def is_line_cast_icon_visible(self, _f) -> bool:
+                return False
+
+            def is_tool_visible(self, _f) -> bool:
+                return False
+
+        class _Adapter:
+            buttons: set[int] = set()
+            mouse_clicks = 0
+
+            def click_mouse(self, *_a, **_kw) -> None:
+                self.mouse_clicks += 1
+
+        adapter = _Adapter()
+        with (
+            mock.patch.object(river_vision, "is_map_overlay_frame", side_effect=lambda f: f is map_frame),
+            mock.patch.object(beacon_nav, "_is_map_open", return_value=True),
+            mock.patch.object(fv_mod, "retract_cast_and_wait", side_effect=lambda *_a, **_kw: retract_calls.append("r")),
+        ):
+            ok = ensure_fishing_rod_equipped(rt_trans, adapter, _ActiveRodVision(), frame=world_frame)
+        self.assertFalse(ok)
+        self.assertEqual(retract_calls, [])
+        self.assertEqual(adapter.mouse_clicks, 0)
+
+    def test_dismiss_blocking_popup_rejects_same_kind_ocr_jitter_and_handles_two_layer_reward(self) -> None:
+        # 1) Same stuck reward_overlay with single-char OCR digit jitter -> <=2 clicks and returns False.
+        seq_jitter = [
+            [_FakeOCRHit("获得物品 x1"), _FakeOCRHit("点击屏幕继续")],
+            [_FakeOCRHit("获得物品 x2"), _FakeOCRHit("点击屏幕继续")],
+            [_FakeOCRHit("获得物品 x3"), _FakeOCRHit("点击屏幕继续")],
+            [_FakeOCRHit("获得物品 x4"), _FakeOCRHit("点击屏幕继续")],
+        ]
+        rt_jit = _FakeRuntime(frames=["f1", "f2", "f3", "f4"], ocr_by_frame={})
+        call_idx = {"f0": 0, "f1": 1, "f2": 2, "f3": 3, "f4": 3}
+        rt_jit.ocr = lambda *, roi=None, frame=None: (
+            list(seq_jitter[call_idx[str(frame)]]) if roi == BLOCKING_PROMPT_ROI else []
+        )
+        cleared_jit, _ = dismiss_fishing_blocking_popup(rt_jit, "f0", max_steps=4)
+        self.assertFalse(cleared_jit)
+        self.assertLessEqual(len(rt_jit.clicks), 2)
+
+        # 2) Genuine 2-layer same-kind reward popup that clears on 2nd click -> returns True.
+        rt_two = _FakeRuntime(frames=["r2", "hud_rod"], ocr_by_frame={})
+        two_map = {
+            "r1": [_FakeOCRHit("获得物品 鲫鱼"), _FakeOCRHit("点击屏幕继续")],
+            "r2": [_FakeOCRHit("获得物品 贝壳"), _FakeOCRHit("点击屏幕继续")],
+            "hud_rod": [],
+        }
+        rt_two.ocr = lambda *, roi=None, frame=None: (
+            list(two_map[str(frame)]) if roi == BLOCKING_PROMPT_ROI else []
+        )
+        cleared_two, latest_two = dismiss_fishing_blocking_popup(rt_two, "r1", max_steps=4)
+        self.assertTrue(cleared_two)
+        self.assertEqual(latest_two, "hud_rod")
+        self.assertEqual(len(rt_two.clicks), 2)
+
+    def test_perform_safe_eat_and_fishing_fallback_respect_ocr_stamina_toast_callback(self) -> None:
+        from _support import ensure_runtime_stubs
+
+        ensure_runtime_stubs()
+        from action.fishing import FishingAction
+
+        fv_miss_tpl = _FakeFoodVision(
+            {
+                "ocr_toast": (True, False, True),
+                "clear": (True, False, True),
+            }
+        )
+        fv_miss_tpl.ready = True
+
+        rt_stuck = _FakeRuntime(
+            frames=["ocr_toast", "ocr_toast"],
+            ocr_by_frame={"ocr_toast": [_FakeOCRHit("没有力气时无法使用工具")]},
+        )
+        ok_s, eats_s, _ = perform_safe_eat(
+            rt_stuck,
+            fv_miss_tpl,
+            "ocr_toast",
+            max_attempts=1,
+            settle_timeout_s=0.5,
+            poll_interval_s=0.25,
+            stamina_toast_active_fn=lambda f: str(f) == "ocr_toast",
+        )
+        self.assertFalse(ok_s)
+        self.assertEqual(eats_s, 0)
+
+        rt_ok = _FakeRuntime(frames=["ocr_toast", "clear"], ocr_by_frame={})
+        ok_c, eats_c, latest_c = perform_safe_eat(
+            rt_ok,
+            fv_miss_tpl,
+            "ocr_toast",
+            max_attempts=1,
+            settle_timeout_s=0.8,
+            poll_interval_s=0.15,
+            stamina_toast_active_fn=lambda f: str(f) == "ocr_toast",
+        )
+        self.assertTrue(ok_c)
+        self.assertEqual(eats_c, 1)
+        self.assertEqual(latest_c, "clear")
+
+        # FishingAction._try_fallback_eat forwards OCR stamina toast check even when template misses.
+        rt_fb = _FakeRuntime(
+            frames=["ocr_toast", "ocr_toast"],
+            ocr_by_frame={"ocr_toast": [_FakeOCRHit("没有力气时无法使用工具")]},
+        )
+        cont, ate_ok, next_rec = FishingAction._try_fallback_eat(
+            rt_fb,
+            fv_miss_tpl,
+            "ocr_toast",
+            auto_eat=True,
+            exhausted_recoveries=0,
+            reason="OCR 提示没有力气",
+        )
+        self.assertTrue(cont)
+        self.assertFalse(ate_ok)
+        self.assertEqual(next_rec, 1)
+
+    def test_dismiss_blocking_popup_rejects_static_frame_ocr_typo_miss(self) -> None:
+        static_frame = np.full((720, 1280, 3), 90, dtype=np.uint8)
+        same_copy = static_frame.copy()
+        ocr_calls = [0]
+
+        rt_typo = _FakeRuntime(frames=[same_copy, same_copy], ocr_by_frame={})
+
+        def _typo_ocr(*, roi=None, frame=None):
+            del frame
+            if roi != BLOCKING_PROMPT_ROI:
+                return []
+            ocr_calls[0] += 1
+            if ocr_calls[0] == 1:
+                return [_FakeOCRHit("获得物品"), _FakeOCRHit("点击继续")]
+            # 画面像素完全未变，仅 OCR 把「点击继续」误识为「点击继读」导致漏检。
+            return [_FakeOCRHit("点击继读")]
+
+        rt_typo.ocr = _typo_ocr
+        cleared, _ = dismiss_fishing_blocking_popup(rt_typo, static_frame, max_steps=4)
+        self.assertFalse(cleared)
+        self.assertEqual(len(rt_typo.clicks), 1)
+
+        # Even if HUD corner was already visible before clicking (semi-transparent overlay, pre_hud=True),
+        # static frame + single-frame OCR typo MUST NOT treat hud_visible_fn(nxt)==True as restored!
+        ocr_calls[0] = 0
+        rt_semi = _FakeRuntime(frames=[same_copy, same_copy], ocr_by_frame={})
+        rt_semi.ocr = _typo_ocr
+        cleared_semi, _ = dismiss_fishing_blocking_popup(
+            rt_semi, static_frame, max_steps=4, hud_visible_fn=lambda _f: True
+        )
+        self.assertFalse(cleared_semi)
+        self.assertEqual(len(rt_semi.clicks), 1)
+
+        # When modal ROI pixels genuinely change AND OCR clears -> returns True.
+        cleared_frame = static_frame.copy()
+        rx, ry, rw, rh = BLOCKING_PROMPT_ROI
+        cleared_frame[ry : ry + rh, rx : rx + rw] = 200
+        rt_real = _FakeRuntime(frames=[cleared_frame], ocr_by_frame={})
+        rt_real.ocr = lambda *, roi=None, frame=None: (
+            [_FakeOCRHit("点击继续")] if (frame is static_frame and roi == BLOCKING_PROMPT_ROI) else []
+        )
+        ok_real, latest_real = dismiss_fishing_blocking_popup(rt_real, static_frame, max_steps=4)
+        self.assertTrue(ok_real)
+        self.assertIs(latest_real, cleared_frame)
 
 
 if __name__ == "__main__":
