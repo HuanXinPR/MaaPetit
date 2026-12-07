@@ -44,6 +44,11 @@ COOK_START_BTN_ROI = (1030, 632, 230, 72)
 HQ_TITLE_ROI = (410, 118, 460, 62)
 HQ_CANCEL_ROI = (400, 548, 260, 78)
 HQ_CANCEL_FALLBACK = (531, 588)
+# Neutral empty-floor point on the 1280x720 cooking screen (between recipe grid x<=421 and
+# quantity slider x>=650, below dish card y<=468, and below HQ modal buttons y<=613).
+# Advances Stage 2 showcase & Stage 3 `点击屏幕继续` without ever risking closing the
+# cooking menu the way a stray Esc press during fade-back does.
+SAFE_CONTINUE_CLICK = (590, 660)
 
 # Right-column ingredient slot scan bounds & solid UI rarity swatches (BGR).
 SLOT_CENTER_X_CANDIDATES = (1206, 1204, 1208)
@@ -55,6 +60,7 @@ SLOT_RIM_MIN_RATIO = 0.62
 SLOT_RIM_MIN_CONTRAST = 24.0
 
 SLOT_SWATCH_NORMAL_BGR = np.array((198.0, 203.0, 203.0), dtype=np.float32)
+SLOT_SWATCH_BLUE_BGR = np.array((187.0, 181.0, 132.0), dtype=np.float32)
 SLOT_SWATCH_PURPLE_BGR = np.array((165.0, 133.0, 159.0), dtype=np.float32)
 SLOT_SWATCH_GOLD_BGR = np.array((60.0, 166.0, 207.0), dtype=np.float32)
 
@@ -129,10 +135,11 @@ class CookStartButton:
 class IngredientSlotInspection:
     center: tuple[int, int]
     rim_score: float
-    rarity: str  # "normal" | "purple" | "gold" | "unknown"
+    rarity: str  # "normal" | "blue" | "purple" | "gold" | "unknown"
     normal_ratio: float
     purple_ratio: float
     gold_ratio: float
+    blue_ratio: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -502,10 +509,10 @@ class CookingVision:
         )
 
     @staticmethod
-    def _classify_slot_bg_pixels(pts_bgr: np.ndarray) -> tuple[str, float, float, float]:
-        """Classify opaque circular slot background pixels fail-closed into normal/purple/gold/unknown."""
+    def _classify_slot_bg_pixels(pts_bgr: np.ndarray) -> tuple[str, float, float, float, float]:
+        """Classify opaque circular slot background pixels fail-closed into normal/blue/purple/gold/unknown."""
         if pts_bgr.size == 0:
-            return ("unknown", 0.0, 0.0, 0.0)
+            return ("unknown", 0.0, 0.0, 0.0, 0.0)
         b = pts_bgr[:, 0]
         g = pts_bgr[:, 1]
         r = pts_bgr[:, 2]
@@ -514,6 +521,7 @@ class CookingVision:
 
         d_purple = np.linalg.norm(pts_bgr - SLOT_SWATCH_PURPLE_BGR, axis=1)
         d_gold = np.linalg.norm(pts_bgr - SLOT_SWATCH_GOLD_BGR, axis=1)
+        d_blue = np.linalg.norm(pts_bgr - SLOT_SWATCH_BLUE_BGR, axis=1)
         d_normal = np.linalg.norm(pts_bgr - SLOT_SWATCH_NORMAL_BGR, axis=1)
 
         is_purple = (d_purple <= 24.0) | (
@@ -522,9 +530,24 @@ class CookingVision:
         is_gold = (d_gold <= 28.0) | (
             (r - b >= 90.0) & (g - b >= 65.0) & (r >= 155.0) & (g >= 120.0) & (b <= 115.0)
         )
+        is_blue = (
+            (~is_purple)
+            & (~is_gold)
+            & (
+                (d_blue <= 24.0)
+                | (
+                    (b - r >= 35.0)
+                    & (g - r >= 30.0)
+                    & (np.abs(b - g) <= 22.0)
+                    & (b >= 145.0)
+                    & (b <= 220.0)
+                )
+            )
+        )
         is_normal = (
             (~is_purple)
             & (~is_gold)
+            & (~is_blue)
             & (
                 (d_normal <= 22.0)
                 | ((max_c - min_c <= 18.0) & (max_c >= 172.0) & (max_c <= 228.0))
@@ -533,12 +556,19 @@ class CookingVision:
 
         purple_ratio = float(is_purple.mean())
         gold_ratio = float(is_gold.mean())
+        blue_ratio = float(is_blue.mean())
         normal_ratio = float(is_normal.mean())
 
         if purple_ratio >= SLOT_RARE_BLOCK_RATIO:
             rarity = "purple"
         elif gold_ratio >= SLOT_RARE_BLOCK_RATIO:
             rarity = "gold"
+        elif (
+            blue_ratio >= SLOT_NORMAL_MIN_RATIO
+            and purple_ratio < SLOT_RARE_CONTAMINATION_MAX
+            and gold_ratio < SLOT_RARE_CONTAMINATION_MAX
+        ):
+            rarity = "blue"
         elif (
             normal_ratio >= SLOT_NORMAL_MIN_RATIO
             and purple_ratio < SLOT_RARE_CONTAMINATION_MAX
@@ -547,10 +577,10 @@ class CookingVision:
             rarity = "normal"
         else:
             rarity = "unknown"
-        return (rarity, normal_ratio, purple_ratio, gold_ratio)
+        return (rarity, normal_ratio, purple_ratio, gold_ratio, blue_ratio)
 
     def inspect_slots(self, frame: np.ndarray | None) -> SlotSafetyReport:
-        """Locate all right-column circular ingredient slots and verify all are normal rarity."""
+        """Locate all right-column circular ingredient slots and verify all are normal or blue rarity."""
         if frame is None or frame.ndim != 3 or frame.shape[0] < 720 or frame.shape[1] < 1280:
             return SlotSafetyReport(slots=(), safe_normal_only=False, blocked_reason="no_slots")
 
@@ -592,7 +622,7 @@ class CookingVision:
         inspected: list[IngredientSlotInspection] = []
         for score, cx, cy in picked:
             patch = f[cy - rad : cy + rad + 1, cx - rad : cx + rad + 1]
-            rarity, n_ratio, p_ratio, g_ratio = self._classify_slot_bg_pixels(patch[_SLOT_BG_MASK])
+            rarity, n_ratio, p_ratio, g_ratio, b_ratio = self._classify_slot_bg_pixels(patch[_SLOT_BG_MASK])
             inspected.append(
                 IngredientSlotInspection(
                     center=(int(cx), int(cy)),
@@ -601,6 +631,7 @@ class CookingVision:
                     normal_ratio=n_ratio,
                     purple_ratio=p_ratio,
                     gold_ratio=g_ratio,
+                    blue_ratio=b_ratio,
                 )
             )
 
@@ -610,7 +641,7 @@ class CookingVision:
             return SlotSafetyReport(slots=tuple(inspected), safe_normal_only=False, blocked_reason="gold_slot")
         if any(s.rarity == "purple" for s in inspected):
             return SlotSafetyReport(slots=tuple(inspected), safe_normal_only=False, blocked_reason="purple_slot")
-        if any(s.rarity != "normal" for s in inspected):
+        if any(s.rarity not in ("normal", "blue") for s in inspected):
             return SlotSafetyReport(slots=tuple(inspected), safe_normal_only=False, blocked_reason="unknown_slot")
         return SlotSafetyReport(slots=tuple(inspected), safe_normal_only=True, blocked_reason="")
 

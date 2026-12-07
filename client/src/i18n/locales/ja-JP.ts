@@ -497,6 +497,8 @@ export default {
     expand: '上部パネルを展開',
     collapse: '上部パネルを折りたたむ',
     scrollToLogs: 'ログを表示',
+    freeOpenSourceNotice:
+      '【無料オープンソース宣言】MaaPetit は完全無料のオープンソースソフトであり、公式による販売は一切行っていません。有料で購入された場合は直ちに返金申請・通報を行ってください。公式リポジトリ：https://github.com/architect9331/MaaPetit · 無料 QQ グループ：1131051992 / 1139251633',
     // ログメッセージ
     messages: {
       // 接続メッセージ
@@ -564,6 +566,12 @@ export default {
     github: 'GitHub リポジトリ',
     supportProject: 'プロジェクトを応援',
     supportProjectHint: 'GitHub で {{projectName}} に Star を付ける',
+    freeNoticeTitle: '無料オープンソース・転売防止のお知らせ',
+    freeNoticeBody:
+      'MaaPetit は完全無料のオープンソースツールです。公式がフリマアプリや通販サイト等で有償販売したり、有料ライセンスキーを発行したりすることは一切ありません。有料で購入された場合は、直ちに返金申請および出品者の通報を行ってください。',
+    freeNoticeChannels: '公式無料 QQ グループ：1131051992 / 1139251633 · 公式リポジトリ：',
+    freeNoticeMirrorNote:
+      '※ MirrorChyan は任意のサードパーティ高速ダウンロードミラーであり、ソフト本体は 100% 無料です。',
   },
 
   // デバッグ
@@ -1154,9 +1162,16 @@ export default {
     stepNotice: 'ご利用案内',
     stepGoals: 'やりたいことを選ぶ',
     stepPrepare: 'ゲームの準備',
+    freeNoticeTitle: '無料オープンソース・転売防止のお知らせ',
+    freeNoticeBody:
+      'MaaPetit は完全無料のオープンソースツールです。公式がフリマアプリや通販サイト等で有償販売したり、有料ライセンスキーを発行したりすることは一切ありません。有料で購入された場合は、直ちに返金申請および出品者の通報を行ってください。',
+    freeNoticeChannels:
+      '公式リポジトリ：https://github.com/architect9331/MaaPetit · 公式無料 QQ グループ：1131051992 / 1139251633',
+    freeNoticeMirrorNote:
+      '※ MirrorChyan は任意のサードパーティ高速ダウンロードミラーであり、ソフト本体は 100% 無料です。',
     disclaimerBody: 'MaaPetit はゲーム開発元とは無関係の非公式オープンソースツールです。スクリーンショットと疑似入力のみを用いてプチプラネットを操作し、ゲームファイルの改変やメモリ読み書きは一切行いませんが、サードパーティツールの利用はゲーム規約に抵触する可能性があります。',
     disclaimerRisk: 'ご利用は自己責任でお願いいたします。',
-    acceptNotice: '内容を理解した上で続行する',
+    acceptNotice: '本ソフトが完全無料であることおよび上記内容を理解した上で続行する',
     goalsPrompt: 'MaaPetit に任せたい内容を選択してください。後からタスクリストでいつでも追加・削除・調整できます。',
     groupDailyTitle: '毎日おまかせ日課パック (T0 + T1)',
     groupDailyDetail: '毎日 06:00 更新：月パス、イベントログボ、無料ルーレット券、畑のかかし、スターエクスプレス、グレンの市場、銀河バザール、リトルコーナー、ポスト、ルーミの足跡報酬',

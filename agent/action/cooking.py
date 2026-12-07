@@ -23,17 +23,12 @@ from dataclasses import dataclass
 from maa.custom_action import CustomAction
 
 from client_config import parse_custom_param
-from cooking_vision import CookingSkipController, CookingVision
+from cooking_vision import CookingSkipController, CookingVision, SAFE_CONTINUE_CLICK
 from daily.runtime import Runtime
 from registration import agent_action
 from task_control import task_time
 
 VK_ESCAPE = 27
-# Neutral empty-floor point on the 1280x720 cooking screen (between recipe grid x<=421 and
-# quantity slider x>=650, below dish card y<=468, and below HQ modal buttons y<=613).
-# Advances Stage 2 showcase & Stage 3 `点击屏幕继续` without ever risking closing the
-# cooking menu the way a stray Esc press during fade-back does.
-SAFE_CONTINUE_CLICK = (590, 660)
 
 POST_RETURN_SETTLE_SEC = 0.35
 DOUBLE_CHECK_INTERVAL_SEC = 0.14
@@ -62,9 +57,9 @@ def _slot_block_message(reason: str) -> str:
         "purple_slot": "检测到紫色（特优）食材已进入右侧槽位，为防误消耗已安全停机。",
         "gold_slot": "检测到金色（顶级）食材已进入右侧槽位，为防误消耗已安全停机。",
         "no_slots": "未检测到右侧食材槽位，为防误消耗已安全停机。",
-        "unknown_slot": "右侧食材槽位底色未能确认为普通品质（可能材料不足、槽位遮挡或高阶品质），为防误消耗已安全停机。",
+        "unknown_slot": "右侧食材槽位底色未能确认为普通或蓝色品质（可能材料不足、槽位遮挡或高阶品质），为防误消耗已安全停机。",
     }
-    return messages.get(reason, "右侧食材槽位未通过普通品质校验，已安全停机。")
+    return messages.get(reason, "右侧食材槽位未通过普通/蓝色品质校验，已安全停机。")
 
 
 def _dismiss_hq_warning(
@@ -105,7 +100,7 @@ def run_auto_cook_loop(
     esc_presses = 0
     stop_reason = ""
     limit_desc = f"上限 {max_rounds} 轮" if max_rounds > 0 else "不限轮数"
-    runtime.log(f"自动做菜已启动（{limit_desc}；仅普通底色放行，高品质弹窗自动取消并安全停机）。")
+    runtime.log(f"自动做菜已启动（{limit_desc}；仅普通/蓝色底色放行，高品质弹窗自动取消并安全停机）。")
 
     # Wait briefly for the cooking screen (or clear a leftover cutscene/reward if started mid-cook).
     start_deadline = task_time.monotonic() + max(0.2, start_wait_sec)

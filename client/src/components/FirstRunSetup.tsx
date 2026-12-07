@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ArrowRight, Check, ShieldAlert, Sparkles } from 'lucide-react';
+import { ArrowRight, Check, ShieldAlert, ShieldCheck, Sparkles } from 'lucide-react';
 import clsx from 'clsx';
 import { useAppStore } from '@/stores/appStore';
 import { ModalPortal, useModalFocusTrap } from '@/components/ui/Modal';
@@ -65,6 +65,15 @@ export function FirstRunSetup() {
   };
 
   const notice = <div className="space-y-3 text-sm leading-6 text-text-secondary">
+    <div className="flex gap-2.5 rounded-lg border border-error/30 bg-error/5 p-3">
+      <ShieldCheck className="mt-1 h-4 w-4 shrink-0 text-error" />
+      <div className="space-y-1.5">
+        <p className="font-semibold text-error">{t('firstRun.freeNoticeTitle')}</p>
+        <p className="text-text-primary">{t('firstRun.freeNoticeBody')}</p>
+        <p className="text-xs leading-5 text-text-secondary">{t('firstRun.freeNoticeChannels')}</p>
+        <p className="text-xs leading-5 text-text-muted">{t('firstRun.freeNoticeMirrorNote')}</p>
+      </div>
+    </div>
     <div className="flex gap-2.5 rounded-lg border border-warning/30 bg-warning/5 p-3">
       <ShieldAlert className="mt-1 h-4 w-4 shrink-0 text-warning" />
       <p>{t('firstRun.disclaimerBody')}<strong className="font-medium text-text-primary">{t('firstRun.disclaimerRisk')}</strong></p>

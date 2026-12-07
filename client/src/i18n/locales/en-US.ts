@@ -493,6 +493,8 @@ export default {
     expand: 'Expand panels above',
     collapse: 'Collapse panels above',
     scrollToLogs: 'View logs',
+    freeOpenSourceNotice:
+      '[Free & Open-Source Notice] MaaPetit is 100% free and open-source and is never sold by the authors. If you paid for it, request a refund and report the seller immediately! Repo: https://github.com/architect9331/MaaPetit · Free QQ Groups: 1131051992 / 1139251633',
     // Log messages
     messages: {
       // Connection messages
@@ -560,6 +562,12 @@ export default {
     github: 'GitHub Repository',
     supportProject: 'Support the project',
     supportProjectHint: 'Star {{projectName}} on GitHub',
+    freeNoticeTitle: 'Free & Open-Source Statement',
+    freeNoticeBody:
+      'MaaPetit is 100% free and open-source. The authors never sell it on any marketplace or via paid activation keys. If you paid to obtain this software, please request a refund and report the seller immediately!',
+    freeNoticeChannels: 'Official free QQ groups: 1131051992 / 1139251633 · Official repository:',
+    freeNoticeMirrorNote:
+      'Note: MirrorChyan is only an optional third-party high-speed download mirror. MaaPetit itself is completely free and unaffiliated with any reseller.',
   },
 
   // Debug
@@ -1152,10 +1160,17 @@ export default {
     stepNotice: 'Notice',
     stepGoals: 'What would you like to automate?',
     stepPrepare: 'Prepare the Game',
+    freeNoticeTitle: 'Free & Open-Source Statement',
+    freeNoticeBody:
+      'MaaPetit is 100% free and open-source. The authors never sell it on any marketplace or via paid activation keys. If you paid to obtain this software, please request a refund and report the seller immediately!',
+    freeNoticeChannels:
+      'Official repository: https://github.com/architect9331/MaaPetit · Official free QQ groups: 1131051992 / 1139251633',
+    freeNoticeMirrorNote:
+      'Note: MirrorChyan is only an optional third-party high-speed download mirror. MaaPetit itself is completely free and unaffiliated with any reseller.',
     disclaimerBody:
       'MaaPetit is an unofficial open-source tool unaffiliated with the game developer. It only interacts with Petit Planet via screenshots and simulated input without modifying game files or reading/writing memory, though third-party tools may still violate game terms. ',
     disclaimerRisk: 'Use at your own risk.',
-    acceptNotice: 'I understand and want to continue',
+    acceptNotice: 'I understand MaaPetit is completely free and open-source and accept the notice above',
     goalsPrompt:
       'Choose what you want MaaPetit to handle. You can add, remove, or adjust tasks anytime later.',
     groupDailyTitle: 'All-in-One Daily Routine (T0 + T1)',

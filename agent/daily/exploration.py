@@ -681,7 +681,7 @@ class Exploration(Runtime):
     COOKING_ARMED_INTERVAL = 0.05
     COOKING_COOLDOWN = 0.40
     COOKING_SKIP_COOLDOWN = 0.18
-    COOKING_STAGE2_COOLDOWN = 0.06
+    COOKING_STAGE2_COOLDOWN = 0.10
     COOKING_STAGE2_BG_COOLDOWN = 0.25
     COOKING_MENU_ARM_WINDOW = 8.0
     COOKING_POST_SKIP_WINDOW = 10.0
@@ -897,6 +897,35 @@ class Exploration(Runtime):
         if foreground:
             return bool(self.controller.post_click(cx, cy).wait().succeeded)
         return adapter.click_window_pos(cx, cy, self._assist_pause, seconds=seconds, ref_size=viewport.frame_size)
+
+    def _click_point_restore_cursor(
+        self, adapter: ForegroundInput, point: tuple[int, int], foreground: bool, *, seconds: float = 0.04,
+    ) -> bool:
+        """Click a safe screen point and immediately restore the user's cursor position."""
+        viewport = self._input_viewport()
+        cx, cy = viewport.to_capture(*point)
+        if not foreground:
+            return adapter.click_window_pos(cx, cy, self._assist_pause, seconds=seconds, ref_size=viewport.frame_size)
+        user32 = getattr(adapter, "user32", None)
+        saved_pos: tuple[int, int] | None = None
+        if user32 is not None and hasattr(user32, "GetCursorPos") and hasattr(user32, "SetCursorPos"):
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                pt = wintypes.POINT()
+                if user32.GetCursorPos(ctypes.byref(pt)):
+                    saved_pos = (int(pt.x), int(pt.y))
+            except Exception:
+                saved_pos = None
+        try:
+            return bool(self.controller.post_click(cx, cy).wait().succeeded)
+        finally:
+            if saved_pos is not None and user32 is not None:
+                try:
+                    user32.SetCursorPos(saved_pos[0], saved_pos[1])
+                except Exception:
+                    pass
 
     def _press_escape(self, adapter: ForegroundInput, foreground: bool) -> bool:
         if foreground:
@@ -1168,8 +1197,10 @@ class Exploration(Runtime):
         else:
             run_rhythm_session = None
         cook_ctrl = None
+        cook_continue_pt = (590, 660)
         if cooking_on:
-            from cooking_vision import CookingSkipController, CookingVision
+            from cooking_vision import CookingSkipController, CookingVision, SAFE_CONTINUE_CLICK
+            cook_continue_pt = SAFE_CONTINUE_CLICK
             self._cooking_vision = CookingVision()
             if not self._cooking_vision.ready:
                 self.log("缺少辅助做菜识别模板（resource/image/exploration/cook_*.png），辅助做菜将跳过。")
@@ -1266,7 +1297,7 @@ class Exploration(Runtime):
         if rhythm_on:
             enabled_desc.append("自动节奏挑战（阿莱舞台对局中纯视觉识别动作并按节拍按键）")
         if cooking_on:
-            enabled_desc.append("辅助做菜（跳过烹饪过场、连按 Esc 加速展示与熟练度结算并关闭获得物品页，不抢鼠标）")
+            enabled_desc.append("辅助做菜（过场按 Esc 跳过，展示与获得物品页点击安全空白处并自动归位鼠标，防误按 Esc 退界面）")
         if footprints_on:
             enabled_desc.append("足迹手册自动领取（打开足迹手册时自动领取常驻与每日绕圈奖励）")
         if encyclopedia_on:
@@ -1959,7 +1990,15 @@ class Exploration(Runtime):
                             dialogue_active=dialogue_active_now,
                         )
                         if decision.action == "esc" and not self.stopped and adapter.window_alive():
-                            cook_acted = self._press_escape(adapter, is_fg)
+                            if decision.kind == "skip":
+                                cook_acted = self._press_escape(adapter, is_fg)
+                            else:
+                                cook_acted = self._click_point_restore_cursor(
+                                    adapter,
+                                    cook_continue_pt,
+                                    is_fg,
+                                    seconds=0.04,
+                                )
                             if cook_acted:
                                 cooking_clicks += 1
                                 now_done = wall_time.monotonic()
@@ -1968,8 +2007,8 @@ class Exploration(Runtime):
                                 if cooking_clicks == 1 or cooking_clicks % 10 == 0:
                                     stage_labels = {
                                         "skip": "按 Esc 跳过烹饪过场",
-                                        "stage2": "连按 Esc 加速第二阶段结算展示",
-                                        "reward": "按 Esc 关闭获得物品页",
+                                        "stage2": "点击安全空白处加速第二阶段结算展示",
+                                        "reward": "点击安全空白处关闭获得物品页",
                                     }
                                     stage = stage_labels.get(decision.kind, decision.kind)
                                     self.log(

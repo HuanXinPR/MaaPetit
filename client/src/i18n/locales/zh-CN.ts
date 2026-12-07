@@ -479,6 +479,8 @@ export default {
     expand: '展开上方面板',
     collapse: '折叠上方面板',
     scrollToLogs: '查看日志',
+    freeOpenSourceNotice:
+      '【免费开源声明】MaaPetit 完全免费开源，官方从未在闲鱼/淘宝等任何平台售卖，如您是付费购买请立即申请退款并举报商家！官方仓库：https://github.com/architect9331/MaaPetit · 免费用户 QQ 群：1131051992 / 1139251633',
     // 日志消息
     messages: {
       // 连接消息
@@ -544,6 +546,12 @@ export default {
     github: 'GitHub 仓库',
     supportProject: '支持项目',
     supportProjectHint: '在 GitHub 上给 {{projectName}} 点个 Star',
+    freeNoticeTitle: '免费开源防骗声明',
+    freeNoticeBody:
+      'MaaPetit 完全免费开源，官方从未在闲鱼、淘宝、拼多多等任何平台售卖，也不存在付费卡密或激活码。如果你是通过付费购买获得的本软件，请立即申请退款并举报商家！',
+    freeNoticeChannels: '官方免费用户 QQ 群：1131051992 / 1139251633 · 官方仓库：',
+    freeNoticeMirrorNote:
+      '注：Mirror酱 仅为可选第三方高速下载通道，软件本体 100% 免费，与任何收费商家无关。',
   },
 
   // 调试
@@ -1122,10 +1130,17 @@ export default {
     stepNotice: '使用须知',
     stepGoals: '你想用它做什么',
     stepPrepare: '准备游戏',
+    freeNoticeTitle: '免费开源防骗声明',
+    freeNoticeBody:
+      'MaaPetit 完全免费开源，官方从未在闲鱼、淘宝、拼多多等任何平台售卖，也不存在付费卡密或激活码。如果你是通过付费购买获得的本软件，请立即申请退款并举报商家！',
+    freeNoticeChannels:
+      '官方免费仓库：https://github.com/architect9331/MaaPetit · 官方免费用户 QQ 群：1131051992 / 1139251633',
+    freeNoticeMirrorNote:
+      '注：Mirror酱 仅为可选第三方高速下载通道，软件本体 100% 免费，与任何收费商家无关。',
     disclaimerBody:
       'MaaPetit 是非官方的开源工具，与游戏开发商无关。它只通过截图和模拟键鼠操作《星布谷地》，不修改游戏文件，也不读写内存，但第三方工具仍可能不符合游戏规则。',
     disclaimerRisk: '使用风险由你自行承担。',
-    acceptNotice: '我已了解以上内容，继续使用',
+    acceptNotice: '我已知晓本软件完全免费开源及上述使用风险，继续使用',
     goalsPrompt: '选择想让 MaaPetit 处理的内容，之后也可以随时在任务列表中增减或调整。',
     groupDailyTitle: '日常一条龙（T0 + T1）',
     groupDailyDetail:

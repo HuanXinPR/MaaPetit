@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Info, Mail, FileText, Loader2, Sparkles, Star, ExternalLink } from 'lucide-react';
+import { Info, Mail, FileText, Loader2, Sparkles, Star, ExternalLink, ShieldCheck } from 'lucide-react';
 import clsx from 'clsx';
 import { openUrl } from '@tauri-apps/plugin-opener';
 
@@ -41,7 +41,8 @@ export function AboutSection() {
 
   const projectName =
     resolveI18nText(projectInterface?.label, translations) || projectInterface?.name || 'MXU';
-  const repositoryUrl = projectInterface?.github || 'https://github.com/architect9331/MaaPetit';
+  const officialRepositoryUrl = 'https://github.com/architect9331/MaaPetit';
+  const repositoryUrl = projectInterface?.github || officialRepositoryUrl;
   //   const version = projectInterface?.version || '0.1.0';
 
   // 解析内容（支持文件路径、URL、国际化）
@@ -126,6 +127,39 @@ export function AboutSection() {
             {resolvedContent.description && (
               <div className="mb-6 text-center">{renderMarkdown(resolvedContent.description)}</div>
             )}
+
+            {/* 免费开源防骗声明（内置于客户端，避免配置文件被篡改抹去） */}
+            <div className="mb-4 rounded-xl border border-error/30 bg-error/5 p-4 text-sm leading-6">
+              <div className="flex items-start gap-2.5">
+                <ShieldCheck className="mt-1 h-4 w-4 shrink-0 text-error" aria-hidden="true" />
+                <div className="min-w-0 space-y-1.5">
+                  <p className="font-semibold text-error">{t('about.freeNoticeTitle')}</p>
+                  <p className="text-text-primary">{t('about.freeNoticeBody')}</p>
+                  <p className="text-xs leading-5 text-text-secondary">
+                    {t('about.freeNoticeChannels')}{' '}
+                    <a
+                      href={officialRepositoryUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={(event) => {
+                        if (isTauri()) {
+                          event.preventDefault();
+                          void openUrl(officialRepositoryUrl).catch((error) => {
+                            loggers.ui.error('打开项目仓库失败:', error);
+                          });
+                        }
+                      }}
+                      className="text-accent hover:underline break-all"
+                    >
+                      {officialRepositoryUrl}
+                    </a>
+                  </p>
+                  <p className="text-xs leading-5 text-text-muted">
+                    {t('about.freeNoticeMirrorNote')}
+                  </p>
+                </div>
+              </div>
+            </div>
 
             {/* 信息列表 */}
             <div className="space-y-2">

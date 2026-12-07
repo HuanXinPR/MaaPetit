@@ -490,6 +490,8 @@ export default {
     expand: '상단 패널 펼치기',
     collapse: '상단 패널 접기',
     scrollToLogs: '로그 보기',
+    freeOpenSourceNotice:
+      '[무료 오픈소스 안내] MaaPetit은 100% 무료 오픈소스 도구이며 공식적으로 판매하지 않습니다. 유료로 구매하셨다면 즉시 환불을 신청하고 판매자를 신고하세요! 공식 저장소: https://github.com/architect9331/MaaPetit · 무료 QQ 그룹: 1131051992 / 1139251633',
     // 로그 메시지
     messages: {
       // 연결 메시지
@@ -556,6 +558,12 @@ export default {
     github: 'GitHub 저장소',
     supportProject: '프로젝트 응원하기',
     supportProjectHint: 'GitHub에서 {{projectName}}에 Star 남기기',
+    freeNoticeTitle: '무료 오픈소스 및 되팔이 주의 안내',
+    freeNoticeBody:
+      'MaaPetit은 100% 무료 오픈소스 도구이며, 개발자는 어떤 플랫폼에서도 유료로 판매하거나 유료 인증키를 발급하지 않습니다. 비용을 지불하고 구매하셨다면 즉시 환불을 신청하고 판매자를 신고해 주세요!',
+    freeNoticeChannels: '공식 무료 QQ 그룹: 1131051992 / 1139251633 · 공식 저장소:',
+    freeNoticeMirrorNote:
+      '참고: MirrorChyan은 선택 사항인 제3자 고속 다운로드 미러일 뿐이며, 소프트웨어 본체는 완전히 무료입니다.',
   },
 
   // 디버그
@@ -1140,9 +1148,16 @@ export default {
     stepNotice: '이용 안내',
     stepGoals: '자동화할 작업 선택',
     stepPrepare: '게임 준비',
+    freeNoticeTitle: '무료 오픈소스 및 되팔이 주의 안내',
+    freeNoticeBody:
+      'MaaPetit은 100% 무료 오픈소스 도구이며, 개발자는 어떤 플랫폼에서도 유료로 판매하거나 유료 인증키를 발급하지 않습니다. 비용을 지불하고 구매하셨다면 즉시 환불을 신청하고 판매자를 신고해 주세요!',
+    freeNoticeChannels:
+      '공식 저장소: https://github.com/architect9331/MaaPetit · 공식 무료 QQ 그룹: 1131051992 / 1139251633',
+    freeNoticeMirrorNote:
+      '참고: MirrorChyan은 선택 사항인 제3자 고속 다운로드 미러일 뿐이며, 소프트웨어 본체는 완전히 무료입니다.',
     disclaimerBody: 'MaaPetit은 비공식 오픈소스 도구로 게임 개발사와 무관합니다. 게임 파일을 수정하거나 메모리를 읽고 쓰지 않고 화면 캡처와 키보드·마우스 입력 시뮬레이션만으로 Petit Planet을 조작하지만, 서드파티 도구는 여전히 게임 약관에 위배될 수 있습니다. ',
     disclaimerRisk: '사용에 따른 책임은 사용자 본인에게 있습니다.',
-    acceptNotice: '위 내용을 이해했으며 계속 사용합니다',
+    acceptNotice: '본 소프트웨어가 완전 무료 오픈소스임과 위 내용을 이해했으며 계속 사용합니다',
     goalsPrompt: 'MaaPetit으로 처리할 항목을 선택하세요. 이후에도 작업 목록에서 언제든 추가, 삭제 또는 조정할 수 있습니다.',
     groupDailyTitle: '일일 루틴 올인원 (T0 + T1)',
     groupDailyDetail: '매일 06:00 초기화: 월정액, 이벤트 출석, 무료 룰렛 티켓, 농장 허수아비, 별빛 배송, 글렌의 시장, 은하 바자회, 작은 모퉁이, 우편함 및 루미의 발자취 보상',

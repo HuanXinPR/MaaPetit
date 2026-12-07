@@ -70,7 +70,7 @@ import { getAllLogsFromBackend, type LogEntryDto } from '@/utils/logStdout';
 import { cleanupExpiredLogs } from '@/utils/logRetention';
 import { useMaaCallbackLogger, useMaaAgentLogger } from '@/utils/useMaaCallbackLogger';
 import { subscribeBackendEvent } from '@/utils/backendEvent';
-import { getInterfaceLangKey } from '@/i18n';
+import i18n, { getInterfaceLangKey } from '@/i18n';
 import { applyTheme, resolveThemeMode, registerCustomAccent, clearCustomAccents } from '@/themes';
 import { Toaster, toast } from 'sonner';
 import { loadWebUIAppearance, loadWebUILayout } from '@/services/appearanceStorage';
@@ -100,6 +100,7 @@ import { useRunResultNotifier } from '@/utils/useRunResultNotifier';
 
 /** Keep in step with SETUP_VERSION in FirstRunSetup, which stays lazily loaded. */
 const SETUP_VERSION = 1;
+const STARTUP_FREE_NOTICE_LOG_ID = 'maapetit-startup-free-notice';
 import { startGlobalCallbackListener } from './components/connection/callbackCache';
 import { useIsMobile } from '@/hooks/useIsMobile';
 import { ScrollText } from 'lucide-react';
@@ -911,6 +912,36 @@ function App() {
         }
       } catch (err) {
         log.warn('恢复运行日志失败:', err);
+      }
+
+      // 每次启动在运行日志首行展示免费开源防骗声明（按固定 ID 去重，避免跨会话堆积）
+      {
+        const latestStore = useAppStore.getState();
+        const instanceIds = latestStore.instances.map((item) => item.id);
+        if (instanceIds.length > 0) {
+          const noticeMessage = i18n.t('logs.freeOpenSourceNotice');
+          const noticeTimestamp = new Date();
+          const rawLimit = Number.isFinite(latestStore.maxLogsPerInstance)
+            ? latestStore.maxLogsPerInstance
+            : 500;
+          const limit = Math.min(10000, Math.max(100, Math.floor(rawLimit)));
+          const nextLogs = { ...latestStore.instanceLogs };
+          for (const instanceId of instanceIds) {
+            const existing = (nextLogs[instanceId] || []).filter(
+              (entry) => entry.id !== STARTUP_FREE_NOTICE_LOG_ID,
+            );
+            nextLogs[instanceId] = [
+              ...existing,
+              {
+                id: STARTUP_FREE_NOTICE_LOG_ID,
+                timestamp: noticeTimestamp,
+                type: 'warning' as const,
+                message: noticeMessage,
+              },
+            ].slice(-limit);
+          }
+          useAppStore.setState({ instanceLogs: nextLogs });
+        }
       }
 
       // 检查 MaaFramework 版本兼容性
