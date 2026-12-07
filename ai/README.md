@@ -1,5 +1,7 @@
 # AI 工具接入标准
 
+完整配置指南见[AI 助手与 MCP 接入](../docs/zh-cn/manual/ai-assistant.md)，JSON-RPC 2.0 报文与字段定义见[MCP 工具协议](../docs/zh-cn/protocol/mcp-protocol.md)。
+
 MaaPetit 不内置模型。使用 Codex、Claude Code 等工具的用户，可以用自己的 AI 帮忙完成配置。接入命令在软件的「设置 → AI 助手」里，已经填好本机路径。
 
 - `mcp_server.py`：MCP 服务器，通过 stdio 通信，用运行包自带的 Python 启动，不需要联网。

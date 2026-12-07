@@ -1,0 +1,45 @@
+# 文档中心
+
+**简体中文** · [English](../en-us/README.md) · [仓库首页](../../README.md) · [更新日志](../../CHANGELOG.md)
+
+这里是 MaaPetit 的中文文档总入口。日常使用与排障可直接从「使用文档」按需翻阅；需要查阅任务定义或参与代码贡献时，再看「协议规范」与「开发文档」。
+
+![MaaPetit 主界面](../images/overview-light.png)
+
+## 使用文档
+
+面向《星布谷地》玩家，涵盖安装配置、HDR 画面兼容、各项自动化任务、常驻辅助、三大离线工作台与故障排查。
+
+- [手册导览与主界面](manual/README.md)：主界面分区布局、预设页签与快捷看板说明。
+- [快速开始与安装](manual/quick-start.md)：系统要求、运行包解压、Visual C++ 运行库准备与首次启动步骤。
+- [连接、画面与 HDR](manual/connection.md)：窗口自动绑定、16:9 与 16:10 画面配置、Windows HDR 色调映射、切出游戏时的运行行为与管理员权限。
+- [功能与任务队列](manual/features/README.md)：四套内置预设、单条或队列执行、游戏自动启停、定时任务与 Webhook 推送。
+  - [日常领奖与自动寻路](manual/features/daily.md)：飞件箱、活动中心、足迹手册、万象收藏、星空街市每日交游、兑换码与 3D 自动寻路。
+  - [自动钓鱼](manual/features/fishing.md)：海岸巡逻、星空街市绕桥与定点钓鱼三种模式，含金边筛选、焕彩鱼获统计与自动进食保护。
+  - [安全自动做菜](manual/features/cooking.md)：灶台连续烹饪与紫/金高品质食材双保险停机保护。
+  - [常驻辅助（11 项）](manual/features/resident-assist.md)：手动探索期间的 11 项后台辅助、全局热键、对话菜单避让与自动拾取过滤。
+  - [内置规划工作台](manual/features/workbenches.md)：农作物与堆肥 N-P-K、13 花系杂交排阵、165 道料理食谱与手头食材反查。
+- [设置、主题与更新](manual/settings.md)：语言与 8 套配色主题、游戏键位、局域网 Web 服务、在线增量更新与匿名诊断采样。
+- [AI 助手与 MCP 接入](manual/ai-assistant.md)：连接你自己的 Codex 或 Claude Code，通过本地 stdio MCP 读取手册或修改配置。
+- [常见问题与排障](manual/faq.md)：运行库报错、截图黑屏、按键无响应、HDR 偏色、钓鱼漏抛与日志导出反馈。
+
+## 协议规范
+
+面向进阶用户、配置编写者与 AI 工具接入者，说明仓库内的结构化配置与本地通信契约。
+
+- [协议规范总览](protocol/README.md)：三类协议文档的适用范围与源码对应位置。
+- [Interface 与任务配置](protocol/interface-schema.md)：`interface.json`、`tasks/*.json` 与 `options/*.json` 的字段结构及键值表。
+- [Pipeline 与模型约定](protocol/pipeline-schema.md)：`resource/pipeline/` 节点写法、自定义识别/动作注册名与 ONNX 模型清单。
+- [MCP 工具协议](protocol/mcp-protocol.md)：`ai/mcp_server.py` 的 JSON-RPC 2.0 传输、8 个工具参数与写入备份规则。
+
+## 开发文档
+
+面向参与代码开发、模型调优、构建打包与文档维护的贡献者。
+
+- [开发者导览](develop/README.md)：仓库目录职责、锁定工具链版本与阅读路线。
+- [系统架构](develop/architecture.md)：Tauri/React/Rust 客户端、HDR CustomController、Python Agent、Web 服务与遥测隐私边界。
+- [本地构建与打包](develop/build.md)：Windows x64 开发环境搭建、`scripts/build.ps1` 各动作与本地热同步。
+- [Agent 扩展开发](develop/custom-agent.md)：新增自定义 Action / Recognition、协同任务控制、寻路伺服与 `ort_ctypes` 推理。
+- [测试、CI 与发布](develop/testing-and-ci.md)：`unittest` 单测套件、`release.py check`、GitHub Actions 与增量补丁发布流程。
+- [参与贡献与 PR 指南](develop/contributing.md)：分支协作、提交规范、改动边界、实机验证与 AGPL-3.0-only 许可要求。
+- [文档编写规范](develop/documentation-guidelines.md)：中英双语镜像、`nav.json` 维护、截图路径与去 AI 味写作要求。

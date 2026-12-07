@@ -1,0 +1,59 @@
+# Contributing & PR Guide
+
+Contributions for bug fixes, game patch updates, UI fixes, and bilingual docs are welcome. Focused pull requests tested in-game get reviewed much faster.
+
+## Fork & Branch Workflow
+
+1. Fork `architect9331/MaaPetit` and create a focused topic branch off `main` (for example, `fix/fishing-bite-roi` or `docs/hdr-troubleshooting`).
+2. Keep each pull request scoped to **one logical change**. Do not bundle unrelated formatting sweeps, dependency bumps, or opportunistic refactors into a feature or bug-fix PR.
+3. Never commit personal AI editor instructions or workspace scratch files (`CLAUDE*.md`, `AGENTS*.md`, `GEMINI*.md`, `SKILL.md`, `.claude/`, `.cursor/`, `.codex/`, `.mcp.json`, `.build/`, `artifacts/`). `scripts/release.py` explicitly excludes local helper patterns; `ai/` is reserved solely for MaaPetit's shipped user setup MCP server.
+
+## Version, Lockfile & Localization Rules
+
+- **Do not bump release tags in feature PRs**: Leave `interface.json` `version` and release tags untouched in ordinary pull requests. Instead, add a concise user-facing summary bullet under `## [待发布]` at the top of `CHANGELOG.md`. Automated `workflow_dispatch` release runs handle version bumping and tag creation.
+- **Three-file client version parity**: Whenever client versions are updated, `client/package.json`, `client/src-tauri/Cargo.toml`, and `client/src-tauri/tauri.conf.json` must match identically (`python scripts/release.py check` enforces this).
+- **Zero unnecessary runtime bloat**: Do not add heavyweight Python packages (`onnxruntime`, `torch`, `pillow`, etc.) without maintainer discussion. Use `agent/ort_ctypes.py` against MaaFramework's bundled `onnxruntime_maa.dll` and OpenCV/NumPy primitives already locked in `build/runtime.lock.json`. If a dependency or OCR model change is approved, update `requirements.txt`, `requirements.lock`, `build/runtime.lock.json`, `build/resource-models.lock.json`, and `THIRD_PARTY_NOTICES.md` in the same commit.
+- **Bilingual parity**:
+  - Any new or modified task/option label in `tasks/*.json` or `options/*.json` must update both `resource/i18n/zh_cn.json` and `resource/i18n/en_us.json`.
+  - Any documentation change under `docs/zh-cn/` must be mirrored at the matching path under `docs/en-us/` (see [Documentation Guidelines](documentation-guidelines.md)).
+
+## Pre-PR Verification & In-Game Testing
+
+Run all applicable automated checks locally before opening your pull request:
+
+```powershell
+# Always run manifest, hash, i18n, docs, and unit tests
+python scripts/release.py check
+python -m unittest discover -s tests -p "test_*.py" -v
+
+# Run when modifying client/src/
+cd client && pnpm install --frozen-lockfile && pnpm run build
+
+# Run when modifying client/src-tauri/
+cd client/src-tauri && cargo check --locked && cargo test --locked
+```
+
+### Mandatory In-Game Verification
+
+Unit tests and runtime import checks confirm code structure and offline vision math, **not** live game behavior. Changes touching `agent/`, `resource/pipeline/`, `resource/image/`, `tasks/`, `options/`, or `client/src-tauri/src/hdr/` must be tested against a live Petit Planet client on Windows.
+
+In your PR description, state clearly:
+
+1. **What changed** and why.
+2. **Automated checks executed** (exact commands passed).
+3. **In-game verification performed** (resolution and `GameDisplayProfile` such as `1920x1080` `Windowed16x9` or `Fullscreen16x10`, HDR mode `auto`/`force`/`off` if capture-related, and edge cases tested).
+4. **Unexecuted checks**: if you could not test a specific resolution, HDR monitor setup, or hardware path, mark it explicitly as not executed rather than assuming it works.
+
+## Licensing & Attribution
+
+By submitting a pull request, you agree to license your code contributions under **GNU Affero General Public License v3.0 only (`AGPL-3.0-only`)**, matching root `LICENSE`.
+
+- MaaPetit is free, open-source software; commercial reselling or paid bundling is strictly prohibited.
+- Do not copy code or binary models from incompatible licenses. Third-party assets, templates, or models with permissive or LGPL terms must be documented in `THIRD_PARTY_NOTICES.md` and `licenses/`.
+- Redact player UIDs and personal account identifiers from all committed test fixtures and documentation screenshots.
+
+## Developer Community
+
+- **Developer & contributor QQ group**: `1136899996` (architecture discussion, vision model coordination, and PR reviews).
+- **Player feedback QQ groups**: Group 1 `1131051992`, Group 2 `1139251633`.
+- **Issue tracker**: [GitHub Issues](https://github.com/architect9331/MaaPetit/issues).

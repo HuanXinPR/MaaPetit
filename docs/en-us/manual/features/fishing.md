@@ -1,0 +1,52 @@
+# Auto-Fishing
+
+MaaPetit includes three dedicated auto-fishing tasks, each preconfigured as its own top preset tab so you can match shoreline geometry, water color, and camera behavior to your location.
+
+![Coastal Patrol Auto-Fishing preset and options](../../../images/fishing-coastal.png)
+
+## Choosing the Right Fishing Mode
+
+| Mode | Where to Use | Starting Prep | Core Behavior |
+| --- | --- | --- | --- |
+| **Coastal Patrol Auto-Fishing** | **Home-planet or island ocean beaches and shallows** | Stand on the beach or shallow shore; zoom camera out slightly and turn off GPU filter overlays | Auto-equips the rod, tilts top-down along the shoreline, runs offline ONNX vision across day, dusk, night, and Windows HDR to detect sea, wooden piers, and ordinary/golden-rim shadows, aims with closed-loop reticle lock, and patrols back and forth |
+| **Galactic Bazaar Bridge Auto-Fishing** | **Galactic Bazaar canal arch bridge** | Stand near the arch bridge entrance or any of the four bridge corner ledges | Auto-equips the rod, calibrates top-down view from the bridge, loops all four corners in an H-shaped route with canal-tuned shadow detection, yields occupied spots (**Avoid Stealing Fish**), and retracts drifting bobbers in real time |
+| **Spot Auto-Fishing** | **Freshwater rivers, ponds, pools, or fixed spots** | Stand facing water with a fishing rod equipped (or cast manually before clicking Start) | Auto-aims at visible fish shadows before releasing (or casts with a fixed charge duration), reels with red-line protection, and auto-switches to canal fish detection at royal-blue Galactic Bazaar pools |
+
+> [!IMPORTANT]
+> Do not start **Coastal Patrol Auto-Fishing** inside town plazas or beside inland freshwater rivers/ponds. If started in town or at a freshwater spot, Coastal Patrol stops safely in place and logs a prompt telling you to switch to **Spot Auto-Fishing** (or **Bazaar Bridge Auto-Fishing** at the Galactic Bazaar).
+
+## Coastal Patrol Navigation & Recovery
+
+Coastal Patrol is built for long AFK sessions across starter and expanded Level 2/3 home islands:
+
+- **Adaptive Patrol Sprint & Instant Braking**: Sprints automatically along open stretches of shoreline to cover empty water faster, then brakes immediately as soon as a fish shadow, wooden pier, sharp corner, or obstacle enters range.
+- **Pier Gliding & Layered Obstacle Bypass**: Follows the water line at a steady seaward viewing angle, skirts around coastal wooden piers, and steps inland around small rocks or deep shallow-water bays before slanting back to the coast.
+- **Smooth 180-Degree Turnaround**: Uses an S-curve camera-turn servo when reversing direction at dead-end reefs or island boundaries, adapting to full-island coastlines and bright nearshore surf bands. If terrain blocks movement repeatedly, it escalates to unstuck recovery and recenters the camera before retrying.
+- **Map-Based Return to Sea (`M` Map Recovery)**: If obstacle detours push your character inland away from the water, MaaPetit opens the world map (`M`), runs multi-ring 2D coastline localization to find the nearest sea direction, walks back to the shore, and clears any temporary map tracking beacon automatically.
+
+## Fishing Options Reference
+
+| Option | Applies To | Values (Default First) | Description |
+| --- | --- | --- | --- |
+| **Target Catch Count** | Coastal Patrol, Bazaar Bridge | `Unlimited` (default), `20 fish`, `50 fish`, `100 fish` | Continues until your backpack fills up, quick-slot food runs out, or the chosen catch count is reached |
+| **Planned Cast Count** | Spot Auto-Fishing | `20 casts (Recommended)` (default), `10 casts`, `50 casts`, `100 casts` | Stops after completing the selected number of casts or when the backpack is full |
+| **Fish Shadow Priority** | Coastal Patrol, Spot Auto-Fishing | `All fish shadows (Default)`, `Prioritize golden-rim fish shadows`, `Golden-rim fish shadows only` (Coastal Patrol only) | Controls whether normal shadows are caught, deprioritized behind golden-rim shadows, or skipped entirely |
+| **Avoid Stealing Fish** | Bazaar Bridge | `Enabled (Recommended)` (default), `Disabled` | Cancels aiming and moves to the next bridge corner immediately if another player casts into the current spot |
+| **Auto-Aim at Fish Shadows** | Spot Auto-Fishing | `Enabled` (default), `Disabled (fixed-duration cast)` | Sweeps and locks the landing reticle onto visible shadows; disable to use fixed charge timing instead |
+| **Cast Charge Duration** | Spot Auto-Fishing | `Medium cast (0.35s, Recommended)` (default), `Short cast (0.20s)`, `Long cast (0.65s)` | Hold duration for Left Mouse Button when casting without shadow lock |
+| **Auto-Eat Food at 0 Stamina** | All 3 modes | `Enabled` (default), `Disabled` | Eats quick-slot food (`Z`) at `0` stamina before casting; stops safely when no food remains |
+| **Log Caught Fish Names** | All 3 modes | `Enabled` (default), `Disabled` | Recognizes caught species names and writes session totals to logs and the Fishing Report |
+
+## Shared Protections
+
+- **4-Class Reticle Lock & Bite Control**: Combines a 4-class landing-reticle classifier (solid white ring, dashed white ring, dry-sand red ring, non-reticle) with cross-cast mouse sensitivity memory and 6-way micro-probing around the fish shadow. Once a bite icon appears, MaaPetit hooks immediately, pulse-releases whenever red line tension rises (including HDR tone-mapped frames), dismisses new-entry popups, and declines incoming Neighbor call overlays that would block the HUD.
+- **Safe Auto-Eat Pre-Check (`Z`)**: Before pressing `Z` at `0` stamina, MaaPetit verifies that no tool action is mid-swing (reeling in an active line first if needed) and that no map, dialogue bubble, or popup covers the main HUD, preventing swallowed `Z` inputs. It also waits for the eating animation to finish so full-stamina HUD transitions are never misread as empty food supplies.
+
+## Radiant Catches & Fishing Report
+
+MaaPetit parses both standard catch toasts and descriptive dialogue bubbles shown on first-time catches or **Radiant** specimens, recording exact species names alongside purple, gold, golden-rim, and **Radiant** flags.
+
+Click **Statistics & Fishing Report** (bar-chart icon in the top-right title bar) to inspect:
+
+- **06:00 Game-Day Calendar & Trends**: Monthly catch heatmaps, rarity dots, and daily haul charts across Spot, Coastal Patrol, Bazaar Bridge, and Resident Auto-Reel sessions.
+- **Rarity & Radiant Filtering**: Dedicated badges, pinned tags, and leaderboard filters for purple-quality, gold-quality, golden-rim, and **Radiant** fish, plus local JSON/CSV export and reset controls.

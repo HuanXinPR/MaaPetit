@@ -23,11 +23,10 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 CACHE = ROOT / ".build" / "downloads"
-SOURCE_DIRS = ("agent", "ai", "client", "resource", "tasks", "options", "docs/images", "build", "scripts", "tests", "licenses", ".github")
+SOURCE_DIRS = ("agent", "ai", "client", "resource", "tasks", "options", "docs", "build", "scripts", "tests", "licenses", ".github")
 SOURCE_FILES = ("interface.json", ".gitignore", ".gitattributes", ".node-version",
                 "rust-toolchain.toml", "requirements.txt", "requirements.lock",
-                "README.md", "README.en.md", "CHANGELOG.md", "BUILDING.md",
-                "docs/manual.md", "docs/manual.en.md", "docs/architecture.md",
+                "README.md", "README.en.md", "CHANGELOG.md",
                 "THIRD_PARTY_NOTICES.md", "LICENSE", "LICENSE.md")
 RUNTIME_DIRS = ("agent", "ai", "resource", "tasks", "options")
 GENERATED_DIRS = {"node_modules", "target", "dist", "__pycache__", ".git", "schemas", ".cloudflare", ".wrangler"}
@@ -246,9 +245,8 @@ def prepare(output: Path, *, verify: bool = True) -> Path:
     shutil.copy2(ROOT / "interface.json", output / "interface.json")
     if (ROOT / "licenses").is_dir():
         shutil.copytree(ROOT / "licenses", output / "licenses", dirs_exist_ok=True)
-    shutil.copytree(ROOT / "docs/images", output / "docs/images", dirs_exist_ok=True)
-    for name in ("README.md", "README.en.md", "CHANGELOG.md", "BUILDING.md",
-                 "docs/manual.md", "docs/manual.en.md", "docs/architecture.md",
+    shutil.copytree(ROOT / "docs", output / "docs", ignore=runtime_ignored, dirs_exist_ok=True)
+    for name in ("README.md", "README.en.md", "CHANGELOG.md",
                  "THIRD_PARTY_NOTICES.md", "LICENSE", "LICENSE.md"):
         if (ROOT / name).is_file():
             (output / name).parent.mkdir(parents=True, exist_ok=True)

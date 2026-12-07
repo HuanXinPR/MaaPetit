@@ -1,0 +1,62 @@
+# 参与贡献与 PR 指南
+
+欢迎为 MaaPetit 提交问题修复、游戏机制适配、性能优化或文档改进。为减少评审往返并保护所有用户的本地配置与账号安全，提交 Pull Request 前请阅读以下协作约定。
+
+## Fork 与分支工作流
+
+1. Fork 上游仓库 `architect9331/MaaPetit` 到个人账号，从最新的上游 `main` 分支切出独立的功能或修复分支（例如 `feat/bazaar-route`、`fix/hdr-crop`、`docs/fishing-faq`）。
+2. 保持每个 PR 聚焦单一议题。如果同时发现了另一处不相关的缺陷或想顺手做代码清理，请拆分成单独的 PR 提交，方便维护者独立审阅、测试与按需回滚。
+3. 提交说明建议采用简明的前缀分类（如 `feat(fishing): ...`、`fix(hdr): ...`、`docs(manual): ...`、`test(coastal): ...`），直接写清改了什么和为什么改。
+
+## 改动范围与仓库卫生边界
+
+- **最小改动原则**：不要在功能 PR 中对未触及的文件批量运行格式化工具、重排无关导入或重命名既有的公开配置键名（修改 `tasks/*.json` 与 `options/*.json` 中已发布的 `name` 会导致老用户 `config/mxu-MaaPetit.json` 中的保存项失效）。
+- **禁止提交个人本地 AI 辅助文件**：`scripts/release.py` 定义了严格的 `LOCAL_HELPER_PATTERNS` 过滤表。请勿向仓库提交个人开发环境生成的 `AGENTS*.md`、`CLAUDE*.md`、`GEMINI*.md`、`.agents/`、`.codex/`、`.claude/`、`.gemini/`、`.cursor/`、`.windsurf/`、`.mcp.json` 或 `.github/copilot-instructions.md` 等文件（仓库根目录下的 `ai/` 是随发行包公开给终端用户使用的标准 MCP 组件，不属于此类个人临时文件）。
+- **禁止提交运行期产物与隐私数据**：确认 `git status` 中不包含 `.build/`、`artifacts/`、`config/`、`logs/`、`debug/`、测试生成的临时截图，以及任何硬编码的 Token、Webhook URL、本地绝对路径或未涂黑右下角玩家 UID 的游戏画面。
+
+## 版本号与锁文件一致性规则
+
+1. **项目版本号**：日常 PR **不要**自行修改 `interface.json` 中的 `version`。项目版本号统一由维护者在触发 `Build Windows x64` 发版工作流时自动递增。
+2. **三端客户端版本号**：`client/package.json`、`client/src-tauri/Cargo.toml` 与 `client/src-tauri/tauri.conf.json` 中的 `version` 字段必须时刻保持一致（不一致会导致 `python scripts/release.py check` 报错拦截）。日常修改 `client/` 代码时同样无需手动改版本号，发版工作流检测到 `client/` 变更后会自动同步递增这三处。
+3. **Python 依赖三锁同步**：非必要不新增第三方二进制 wheel，以控制运行包体积（例如 ONNX 推理直接复用 `agent/ort_ctypes.py`）。确需升级或调整 Python 依赖时，必须同时更新 `build/runtime.lock.json`（含官方 wheel URL 与 SHA-256）、`requirements.txt` 与 `requirements.lock`。
+4. **OCR 模型锁同步**：更新 `resource/model/ocr/` 下的文件时，必须同步更新 `build/resource-models.lock.json` 的 `size`、`sha256`、`source` 元数据以及 `THIRD_PARTY_NOTICES.md`。
+5. **双语资源同步**：新增或修改任务/选项的 `$` 文案时，必须同时更新 `resource/i18n/zh_cn.json` 与 `resource/i18n/en_us.json`；修改 `docs/` 文档时，同步维护 `docs/zh-cn/`、`docs/en-us/` 及 `docs/nav.json`（详见 [文档编写规范](documentation-guidelines.md)）。
+
+## 本地自测与游戏内实机验收
+
+### 提交前必跑自动化检查
+
+在提交 PR 前，请先在本机通过以下命令（详见 [测试、CI 与发布](testing-and-ci.md)）：
+
+```powershell
+python scripts/release.py check
+python -m unittest discover -s tests -p "test_*.py" -v
+```
+
+若改动涉及 `client/src/` 前端代码，额外运行 `pnpm --dir client run build`；若涉及 `client/src-tauri/` Rust 代码，额外运行 `cargo check --manifest-path client/src-tauri/Cargo.toml --locked` 与 `cargo test`。为新增的复杂识别逻辑、过滤规则或状态机补充对应的 `tests/test_*.py` 离线单测能显著加快合入速度。
+
+### 游戏内实机运行验收
+
+自动化单测和构建检查只能验证代码结构与离线样本，无法代替真实游戏客户端。凡涉及以下领域的改动，提交前必须在《星布谷地》游戏内实机验证：
+
+- 界面 OCR、模板匹配、鱼影/火焰色彩判定与 HDR 色调映射。
+- 3D 寻路、`M` 地图返海、平滑掉头与键鼠模拟输入。
+- 日常领奖流程、自动做菜紫/金食材双保险拦截与 11 项常驻辅助。
+
+在 PR 描述中请如实写明：
+
+- **已验证的环境**：游戏分辨率与比例（如 `1920x1080` 16:9 窗口模式、`2560x1600` 16:10 全屏模式）、Windows 系统 HDR 开启/关闭状态、测试轮数与实际效果。
+- **未覆盖的范围**：如果你手头没有 16:10 显示器或 HDR 显示器导致某条分支尚未实机跑过，请在 PR 描述中明确标出「未实机执行」，便于维护者或其他贡献者协助补测。
+
+## 更新日志（`CHANGELOG.md`）记录规范
+
+凡是终端用户可感知的新增功能、交互调整或缺陷修复，请在 `CHANGELOG.md` 顶部的 `## [待发布]` 章节下补充简明记录（纯内部重构、测试补充或拼写修正可不写）：
+
+- 若顶部尚无 `## [待发布]` 标题，在最上方新建 `## [待发布]`（不要自己编造版本号或填写日期）。
+- 按既有三级分类（如 `### 新增`、`### 优化`、`### 修复`）用平实的一两句话写清对用户的实际影响与操作变化。
+
+## 开源许可与社区交流
+
+- **AGPL-3.0-only 许可**：MaaPetit 项目代码采用 `AGPL-3.0-only` 许可证（见根目录 `LICENSE`）。向本仓库提交 Pull Request 即表示你拥有所提交代码的合法权利，并同意按 `AGPL-3.0-only` 条款公开授权。
+- **第三方素材与代码合规**：严禁引入许可证不兼容（如闭源专有代码或禁止商业/演绎分发的素材）的片段。引入宽松许可（MIT / Apache-2.0 / BSD / LGPL-3.0）的上游组件或视觉模板时，须在 `licenses/` 保存许可原文并在 `THIRD_PARTY_NOTICES.md` 中添加来源署名。
+- **开发交流渠道**：遇到架构疑问、计划开展较大规模的模块开发或希望认领待办功能前，欢迎先在 GitHub Issues 发起讨论，或加入 **MaaPetit 开发 QQ 群：`1136899996`** 与维护团队沟通方案。
