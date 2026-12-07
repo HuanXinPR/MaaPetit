@@ -14,14 +14,142 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  preflight:
+    name: Preflight & Manifest Checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      python: ${{ steps.changes.outputs.python }}
+      client: ${{ steps.changes.outputs.client }}
+      rust: ${{ steps.changes.outputs.rust }}
+      docs: ${{ steps.changes.outputs.docs }}
+      github_yaml: ${{ steps.changes.outputs.github_yaml }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.10'
+      - name: Detect changed areas
+        id: changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          python - <<'PY'
+          import os, re, subprocess
+
+          def git_diff(spec: str) -> list[str] | None:
+              res = subprocess.run(
+                  ["git", "diff", "--name-only", spec],
+                  capture_output=True,
+                  text=True,
+              )
+              if res.returncode != 0:
+                  return None
+              return [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+
+          def has_commit(sha: str) -> bool:
+              if not sha or set(sha) == {"0"}:
+                  return False
+              return subprocess.run(
+                  ["git", "cat-file", "-e", f"{sha}^{{commit}}"],
+                  capture_output=True,
+              ).returncode == 0
+
+          event = os.environ.get("EVENT_NAME", "")
+          files: list[str] | None = None
+          if event == "pull_request":
+              base_sha = os.environ.get("PR_BASE_SHA", "")
+              head_sha = os.environ.get("PR_HEAD_SHA", "")
+              if has_commit(base_sha) and has_commit(head_sha):
+                  files = git_diff(f"{base_sha}...{head_sha}")
+              if files is None:
+                  files = git_diff("HEAD^1..HEAD")
+          elif event == "push":
+              before = os.environ.get("PUSH_BEFORE_SHA", "")
+              head = os.environ.get("HEAD_SHA", "HEAD")
+              if has_commit(before) and has_commit(head):
+                  files = git_diff(f"{before}..{head}")
+
+          # Fail open when diff range cannot be determined or ci.yml itself changes.
+          run_all = files is None or ".github/workflows/ci.yml" in files
+          py_re = re.compile(
+              r"^(agent|tests|scripts|tasks|options|resource|ai|build)/"
+              r"|^(interface\.json|requirements\.txt|requirements\.lock|CHANGELOG\.md)$"
+              r"|^client/src/utils/cuisineRecipes(En)?\.ts$"
+              r"|^client/src-tauri/(Cargo\.toml|tauri\.conf\.json)$"
+          )
+          client_re = re.compile(
+              r"^client/(src|public)/"
+              r"|^client/(index\.html|package\.json|pnpm-lock\.yaml|tsconfig.*\.json|vite\.config\..*)$"
+              r"|^\.node-version$"
+          )
+          rust_re = re.compile(r"^client/src-tauri/|^rust-toolchain\.toml$")
+          docs_re = re.compile(
+              r"^(docs|ai|licenses)/"
+              r"|^(README(\.en)?\.md|CHANGELOG\.md|LICENSE|THIRD_PARTY_NOTICES\.md)$"
+              r"|^tests/test_docs_and_mcp\.py$"
+          )
+          yaml_re = re.compile(r"^\.github/.*\.ya?ml$")
+
+          flags = {
+              "python": run_all or any(py_re.match(f) for f in files),
+              "client": run_all or any(client_re.match(f) for f in files),
+              "rust": run_all or any(rust_re.match(f) for f in files),
+              "docs": run_all or any(docs_re.match(f) for f in files),
+              "github_yaml": run_all or any(yaml_re.match(f) for f in files),
+          }
+          print("Changed files count:", "ALL(fallback)" if files is None else len(files))
+          for k, v in flags.items():
+              print(f"  {k}={str(v).lower()}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              for k, v in flags.items():
+                  fh.write(f"{k}={str(v).lower()}\n")
+          PY
+      - name: Verify source manifests & model hashes
+        run: python scripts/release.py check
+      - name: Validate .github YAML files
+        if: steps.changes.outputs.github_yaml == 'true'
+        run: |
+          if /usr/bin/python3 -c "import yaml" 2>/dev/null; then
+            /usr/bin/python3 - <<'PY'
+          import pathlib, yaml
+          for p in sorted(pathlib.Path(".github").rglob("*.y*ml")):
+              if p.suffix.lower() not in (".yml", ".yaml"):
+                  continue
+              data = yaml.safe_load(p.read_text(encoding="utf-8"))
+              assert isinstance(data, dict), f"{p}: top-level YAML must be a mapping"
+              if p.parent.name == "ISSUE_TEMPLATE" and p.name != "config.yml":
+                  for req in ("name", "description", "body"):
+                      assert data.get(req), f"{p}: missing required Issue Form field '{req}'"
+              print(f"YAML OK: {p}")
+          PY
+          else
+            ruby -ryaml -e 'Dir.glob(".github/**/*.{yml,yaml}").sort.each { |f| d = YAML.safe_load_file(f, permitted_classes: [Date, Time], aliases: true); raise "#{f}: not a mapping" unless d.is_a?(Hash); puts "YAML OK: #{f}" }'
+          fi
+      - name: Run lightweight docs & MCP tests
+        if: steps.changes.outputs.docs == 'true' && steps.changes.outputs.python != 'true'
+        run: python -m unittest discover -s tests -p "test_docs_and_mcp.py" -v
+
   python-checks:
     name: Python & Manifest Checks
+    needs: preflight
+    if: needs.preflight.outputs.python == 'true'
     runs-on: windows-2022
     timeout-minutes: 15
     env:
       PYTHONUTF8: '1'
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12.10'
@@ -35,13 +163,14 @@ jobs:
           $req = Get-Content requirements.txt | Where-Object { $_ -match '^(numpy|opencv-python)==' }
           $pkgs = $req | ForEach-Object { $_ -replace '^opencv-python==', 'opencv-python-headless==' }
           if (-not $pkgs) { throw 'Failed to parse numpy/opencv-python versions from requirements.txt' }
-          python -m pip install --upgrade pip
-          python -m pip install @pkgs
+          python -m pip install --disable-pip-version-check @pkgs
       - name: Run Python unit tests
         run: python -m unittest discover -s tests -p "test_*.py" -v
 
   client-checks:
     name: Client Typecheck & Build
+    needs: preflight
+    if: needs.preflight.outputs.client == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     defaults:
@@ -49,6 +178,8 @@ jobs:
         working-directory: client
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version-file: .node-version
@@ -56,7 +187,7 @@ jobs:
         id: pnpm
         run: |
           version=$(node -p "const pm = require('./package.json').packageManager || ''; const m = pm.match(/^pnpm@(\d+\.\d+\.\d+)/); if (!m) process.exit(1); m[1]")
-          npm install --global "pnpm@${version}"
+          npm install --global --no-audit --no-fund --loglevel=error "pnpm@${version}"
           echo "store=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v4
         with:
@@ -68,3 +199,44 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Typecheck and build frontend
         run: pnpm run build
+
+  rust-checks:
+    name: Rust Check & Unit Tests
+    needs: preflight
+    if: needs.preflight.outputs.rust == 'true'
+    runs-on: windows-2022
+    timeout-minutes: 25
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Exclude Rust build dirs from Windows Defender
+        shell: pwsh
+        run: |
+          try {
+            $paths = @(
+              $env:GITHUB_WORKSPACE,
+              (Join-Path $env:USERPROFILE '.cargo')
+            ) | Where-Object { $_ }
+            foreach ($p in $paths) {
+              Add-MpPreference -ExclusionPath $p -ErrorAction SilentlyContinue
+            }
+          } catch {
+            Write-Warning "Skipping Windows Defender exclusion: $_"
+          }
+      - name: Install pinned Rust toolchain
+        shell: pwsh
+        run: rustup show
+      - name: Restore Rust compilation cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: client/src-tauri
+          prefix-key: v1-rust-ci
+          cache-on-failure: false
+      - name: Check Rust client (locked)
+        run: cargo check --manifest-path client/src-tauri/Cargo.toml --locked
+      - name: Run Rust library unit tests (locked)
+        run: cargo test --manifest-path client/src-tauri/Cargo.toml --lib --locked

@@ -28,6 +28,7 @@ jobs:
       should_build: ${{ steps.prepare.outputs.should_build }}
       sha: ${{ steps.prepare.outputs.sha }}
       version: ${{ steps.prepare.outputs.version }}
+      mirror_enabled: ${{ steps.mirror-cfg.outputs.enabled }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -43,6 +44,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           INPUT_VERSION: ${{ inputs.version || '' }}
         run: python scripts/publish_release.py prepare
+      - name: Check mirror sync configuration
+        id: mirror-cfg
+        run: |
+          python - <<'PY'
+          import json, os
+          cfg = json.load(open("build/update-mirrors.json", encoding="utf-8"))
+          enabled = bool(cfg.get("sourceforge_project"))
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"enabled={str(enabled).lower()}\n")
+          PY
 
   build:
     needs: prepare
@@ -53,6 +64,21 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+      - name: Exclude build directories from Windows Defender
+        shell: pwsh
+        run: |
+          try {
+            $paths = @(
+              $env:GITHUB_WORKSPACE,
+              (Join-Path $env:USERPROFILE '.cargo')
+            ) | Where-Object { $_ }
+            foreach ($p in $paths) {
+              Add-MpPreference -ExclusionPath $p -ErrorAction SilentlyContinue
+            }
+          } catch {
+            Write-Warning "Skipping Windows Defender exclusion: $_"
+          }
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12.10'
@@ -82,16 +108,30 @@ jobs:
         if: steps.verify-client-cache.outputs.valid != 'true'
         with:
           node-version-file: .node-version
-      - name: Restore pnpm cache
+      - name: Read pinned pnpm version
+        id: pnpm-ver
+        if: steps.verify-client-cache.outputs.valid != 'true'
+        shell: pwsh
+        run: |
+          $pm = (Get-Content -LiteralPath 'client/package.json' -Raw | ConvertFrom-Json).packageManager
+          if ($pm -notmatch '^pnpm@(\d+\.\d+\.\d+)') {
+            throw "client/package.json must pin an exact pnpm version in packageManager (got: $pm)"
+          }
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "version=$($Matches[1])"
+      - name: Restore pnpm store cache
         if: steps.verify-client-cache.outputs.valid != 'true'
         uses: actions/cache@v4
         with:
-          path: |
-            .build/pnpm-store
-            .build/build-tools
-          key: pnpm-v1-${{ runner.os }}-${{ hashFiles('client/pnpm-lock.yaml', 'client/package.json') }}
+          path: .build/pnpm-store
+          key: pnpm-store-v2-${{ runner.os }}-${{ hashFiles('client/pnpm-lock.yaml') }}
           restore-keys: |
-            pnpm-v1-${{ runner.os }}-
+            pnpm-store-v2-${{ runner.os }}-
+      - name: Restore pnpm CLI tool cache
+        if: steps.verify-client-cache.outputs.valid != 'true'
+        uses: actions/cache@v4
+        with:
+          path: .build/build-tools
+          key: pnpm-tools-v1-${{ runner.os }}-${{ steps.pnpm-ver.outputs.version }}
       - name: Install pinned Rust toolchain
         if: steps.verify-client-cache.outputs.valid != 'true'
         shell: pwsh
@@ -102,8 +142,11 @@ jobs:
         with:
           workspaces: client/src-tauri
           prefix-key: v1-rust
+          cache-on-failure: false
       - name: Build and verify release packages
         shell: pwsh
+        env:
+          CARGO_INCREMENTAL: '0'
         run: ./scripts/build.ps1 -Action Package -ClientCache .build/client-cache -SaveClientCache .build/client-cache -PnpmStore .build/pnpm-store
       - name: Upload npm diagnostics on failure
         if: failure()
@@ -119,6 +162,7 @@ jobs:
           name: MaaPetit-Windows-x64
           path: artifacts/*
           if-no-files-found: error
+          retention-days: 14
 
   publish:
     needs: [prepare, build]
@@ -160,7 +204,7 @@ jobs:
 
   mirrors:
     needs: [prepare, publish]
-    if: needs.prepare.outputs.should_build == 'true'
+    if: needs.prepare.outputs.should_build == 'true' && needs.prepare.outputs.mirror_enabled == 'true'
     uses: ./.github/workflows/sync-update-mirrors.yml
     with:
       ref: ${{ needs.prepare.outputs.sha }}

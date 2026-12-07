@@ -4,7 +4,7 @@
 
 - 🔗 关联 Issue / Related Issue: <!-- e.g. Closes #123 或 无 / None -->
 
-> 💡 **协作与 CI 提示 / PR & CI Notice**：请保持单个 PR 聚焦单一议题（详见 [参与贡献与 PR 指南](https://github.com/architect9331/MaaPetit/blob/main/docs/zh-cn/develop/contributing.md) / [Contributing Guide](https://github.com/architect9331/MaaPetit/blob/main/docs/en-us/develop/contributing.md)）。推送后 `CI` 工作流将自动运行 `python-checks`（`windows-2022`）与 `client-checks`（`ubuntu-24.04`），不读取任何仓库 Secrets；首次贡献者的 Fork PR 需等待维护者批准触发 CI。
+> 💡 **协作与 CI 提示 / PR & CI Notice**：请保持单个 PR 聚焦单一议题（详见 [参与贡献与 PR 指南](https://github.com/architect9331/MaaPetit/blob/main/docs/zh-cn/develop/contributing.md) / [Contributing Guide](https://github.com/architect9331/MaaPetit/blob/main/docs/en-us/develop/contributing.md)）。推送后 `CI` 工作流将运行 `preflight`（清单与 `.github` YAML 校验），并按改动路径自动触发 `python-checks` / `client-checks` / `rust-checks`（均不读取仓库 Secrets；首次贡献者的 Fork PR 需等待维护者批准触发 CI）。
 
 ---
 
