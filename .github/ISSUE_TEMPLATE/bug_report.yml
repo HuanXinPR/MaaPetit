@@ -1,72 +1,118 @@
-name: Bug 反馈（Bug Report）
-description: 反馈程序崩溃、识别异常、窗口连接失败或任务卡住等问题
+name: "🐛 Bug 反馈 / Bug Report"
+description: "反馈程序崩溃、识别异常、窗口连接/HDR 采集失败或任务卡住等问题 / Report crashes, recognition misses, capture/HDR issues, or stuck tasks"
 title: "fix: "
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        感谢反馈！提交前请先确认已升级到 [最新版本](https://github.com/architect9331/MaaPetit/releases)，并阅读过基本环境要求（16:9 窗口模式、关闭 HDR、管理员权限匹配）。
+        感谢反馈！提交前请先确认已升级至 [最新版本](https://github.com/architect9331/MaaPetit/releases)，并阅读 [常见问题与排障](https://github.com/architect9331/MaaPetit/blob/main/docs/zh-cn/manual/faq.md) 与 [连接、画面与 HDR 说明](https://github.com/architect9331/MaaPetit/blob/main/docs/zh-cn/manual/connection.md)（支持 16:9 窗口 / 16:10 全屏及 Windows HDR 兼容模式）。
+        > 🔒 **隐私提醒 / Privacy Warning**：上传截图前请务必遮黑右下角游戏 **UID** 及角色/好友昵称；粘贴日志前请确认不含 **GitHub Token**、**Webhook URL** 或个人账号信息（客户端内置「导出日志」已自动脱敏）。
+
+        Thanks for reporting! Please verify you are on the [latest release](https://github.com/architect9331/MaaPetit/releases) and check the [FAQ](https://github.com/architect9331/MaaPetit/blob/main/docs/en-us/manual/faq.md) first.
 
   - type: input
     id: version
     attributes:
-      label: MaaPetit 版本
-      placeholder: 例如 v0.1.8
+      label: "🏷️ MaaPetit 版本 / App Version"
+      description: "填写客户端标题栏/关于页显示的版本号（源码运行请附 commit SHA）/ Version shown in About page (or commit SHA if built from source)"
+      placeholder: "e.g. v0.1.19-beta.1"
+    validations:
+      required: true
+
+  - type: input
+    id: os_env
+    attributes:
+      label: "💻 系统与运行环境 / Windows & Environment"
+      description: "Windows 版本、单/多显示器、系统缩放 DPI、是否以管理员权限运行 / Windows version, multi-monitor setup, DPI scaling, and admin elevation"
+      placeholder: "e.g. Windows 11 24H2，双屏，125% DPI，管理员权限运行"
     validations:
       required: true
 
   - type: dropdown
     id: region
     attributes:
-      label: 游戏区服与客户端
+      label: "🌍 游戏区服与客户端 / Game Region & Client"
       options:
-        - 国服（《星布谷地》）
-        - 国际服（PetitPlanet）
-        - 其他 / 不确定
+        - "国服（《星布谷地》）/ CN"
+        - "国际服（Petit Planet）/ Global"
+        - "其他或不确定 / Other or Unsure"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: display_hdr
+    attributes:
+      label: "🖥️ 画面比例与 HDR 模式 / Display Profile & HDR Mode"
+      options:
+        - "16:9 窗口模式 — 系统 HDR 关闭 / Windowed, HDR Off"
+        - "16:9 窗口模式 — 系统 HDR 开启（自动 / 强制色调映射）/ Windowed, HDR Tonemap On"
+        - "16:9 窗口模式 — 系统 HDR 开启（兼容模式关闭）/ Windowed, HDR Compat Off"
+        - "16:10 全屏模式（原生 / 上下黑边）— 系统 HDR 关闭 / Fullscreen, HDR Off"
+        - "16:10 全屏模式 — 系统 HDR 开启 / Fullscreen, HDR On"
+        - "开启了 Win11 自动色彩管理（ACM）/ Win11 Auto Color Management"
+        - "其他分辨率或显示模式（请在下方注明）/ Other"
     validations:
       required: true
 
   - type: input
-    id: display
+    id: display_detail
     attributes:
-      label: 显示设置与权限
-      description: 分辨率、窗口/全屏模式、是否关闭 HDR、是否以管理员权限运行
-      placeholder: 例如 1920x1080 窗口模式，已关闭 HDR，管理员运行
+      label: "📐 分辨率与采集设置 / Resolution & Capture Settings"
+      description: "游戏内分辨率、窗口/全屏细节、是否修改过默认键位或 HDR 亮度补偿 / In-game resolution, custom keybinds, or HDR brightness slider value"
+      placeholder: "e.g. 1920x1080 窗口模式，默认键位，HDR 自动（亮度 100%）"
     validations:
       required: true
 
   - type: dropdown
     id: module
     attributes:
-      label: 涉及模块
+      label: "📦 涉及模块 / Affected Module"
       options:
-        - 窗口连接 / 启动与关闭游戏
-        - 日常领奖（飞件箱 / 活动 / 足迹 / 万象收藏 / 街市 / 兑换码）
-        - 海岸巡逻自动钓鱼
-        - 定点自动钓鱼
-        - 常驻辅助（对话 / 拾取 / 提竿 / 吃食 / 跳跃 / 赶海 / 捕虫）
-        - 3D 自动寻路
-        - 花朵杂交工作台 / 客户端界面 / 更新
-        - 其他
+        - "🔌 窗口连接 / 启动与关闭游戏 / HDR 画面采集"
+        - "🎁 日常领奖与兑换码（飞件箱 / 活动 / 足迹 / 万象收藏 / 街市交游）"
+        - "🎣 海岸巡逻自动钓鱼（含平滑掉头 / M 图返海）"
+        - "🌉 星空街市绕桥自动钓鱼"
+        - "🪝 定点自动钓鱼"
+        - "🍳 安全自动做菜"
+        - "🧭 3D 自动寻路（前往星空街市 / 找友邻）"
+        - "✨ 常驻辅助（11 项：对话 / 拾取 / 提竿 / 吃食 / 跳跃 / 赶海 / 捕虫 / 音游 / 辅助做菜等）"
+        - "🌻 内置规划工作台（农作物 / 花朵杂交 / 料理食谱）与渔获统计"
+        - "🤖 AI 助手与本地 MCP 服务（ai/mcp_server.py）"
+        - "🖥️ 客户端界面、主题、定时任务、Web 远程服务或在线更新"
+        - "🛠️ 源码构建与 CI"
+        - "📌 其他 / Other"
     validations:
       required: true
 
   - type: textarea
-    id: description
+    id: steps
     attributes:
-      label: 复现步骤与异常现象
-      description: 请简述如何触发、实际发生了什么、以及你期望的行为
+      label: "📋 复现步骤与异常现象 / Steps to Reproduce & Behavior"
+      description: "请简述操作步骤、实际发生了什么、预期表现以及复现频率 / Describe steps, actual vs. expected behavior, and reproducibility"
       placeholder: |
         1. ...
         2. ...
-        实际表现：...
-        预期表现：...
+        实际表现 / Actual: ...
+        预期表现 / Expected: ...
+        复现频率 / Frequency: 必现 (Always) / 偶发 (Sometimes)
     validations:
       required: true
 
   - type: textarea
     id: evidence
     attributes:
-      label: 日志或脱敏截图（可选，但非常有助于定位）
-      description: 可粘贴软件「设置 → 导出日志」中的关键片段，或开发者模式「一键采图与 OCR 校准导出」生成的 `debug/calibration/` 截图（已自动遮罩 UID）
+      label: "📎 脱敏日志或截图（可选，强烈推荐）/ Redacted Logs or Screenshots (Optional)"
+      description: "可附上客户端「设置 → 调试 → 导出日志」生成的诊断 zip（已自动脱敏）、`debug/messages/` 或 `debug/maafw.log` 关键片段，或开发者模式「一键采图与 OCR 校准导出」生成的 `debug/calibration/` 截图（已自动遮罩 UID）/ Paste key redacted log lines or UID-masked screenshots"
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: "✅ 提交前核对 / Pre-Submission Checklist"
+      options:
+        - label: "我已检索现有 Issue 与手册 FAQ，未找到重复问题 / I searched existing issues and FAQ"
+          required: true
+        - label: "我已确认截图遮黑了右下角 UID，且日志不含 GitHub Token、Webhook URL 或个人隐私 / I verified UID, tokens, and webhooks are redacted"
+          required: true
+        - label: "我使用的是官方免费开源版本，不涉及内存修改、注入或网络封包篡改 / Using official free open-source build without memory/packet tampering"
+          required: true
