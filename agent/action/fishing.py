@@ -60,8 +60,10 @@ from fishing_vision import (
     inspect_catch_toast_rarity,
     is_cast_line_active,
     make_idle_hud_ready_fn,
+    make_pre_eat_ready_fn,
     recognize_catch_name,
     retract_cast_and_wait,
+    retract_if_line_still_active,
     run_reel_loop,
     set_left_hold as _set_left_hold,
 )
@@ -112,17 +114,26 @@ class FishingAction(CustomAction):
         exhausted_recoveries: int,
         reason: str,
         fishing_vision: FishingVision | None = None,
+        adapter=None,
+        dialogue_detector=None,
     ) -> tuple[bool, bool, int]:
         """Attempt one fallback `[Z]` eat after a stamina toast.
 
         Returns `(should_continue, ate_succeeded, next_exhausted_recoveries)`.
         """
+        if adapter is not None:
+            adapter.release()
         if not auto_eat or exhausted_recoveries >= MAX_EAT_ATTEMPTS:
             runtime.log(f"{reason}，自动钓鱼安全停止。")
             return (False, False, exhausted_recoveries)
-        st_now = food_vision.inspect(ref_frame) if food_vision.ready else None
+        st_now = food_vision.inspect(ref_frame) if (food_vision.ready and ref_frame is not None) else None
         if st_now is not None and st_now.hud_visible and not st_now.food_configured:
             runtime.log("检测到角色没有力气且快捷栏未配置食物，自动钓鱼安全停止。")
+            return (False, False, exhausted_recoveries)
+        ref_frame = retract_if_line_still_active(
+            runtime, adapter, fishing_vision, ref_frame, retract_fn=retract_cast_and_wait
+        )
+        if runtime.stopped:
             return (False, False, exhausted_recoveries)
         next_recoveries = exhausted_recoveries + 1
         toast_chk = (
@@ -137,6 +148,8 @@ class FishingAction(CustomAction):
             max_attempts=1,
             stamina_toast_active_fn=toast_chk,
             idle_hud_ready_fn=make_idle_hud_ready_fn(fishing_vision),
+            pre_eat_ready_fn=make_pre_eat_ready_fn(fishing_vision, dialogue_detector=dialogue_detector),
+            pre_eat_settle_s=0.12 if adapter is not None else 0.0,
         )
         return (True, ate_ok, next_recoveries)
 
@@ -251,12 +264,15 @@ class FishingAction(CustomAction):
                             runtime.log("检测到饥饿值为 0，但快捷栏未配置食物，自动钓鱼安全停止。")
                             break
                         if food_st.should_eat:
+                            adapter.release()
                             ate_ok, eaten_now, after_eat = perform_safe_eat(
                                 runtime,
                                 food_vision,
                                 pre_frame,
                                 max_attempts=MAX_EAT_ATTEMPTS,
                                 idle_hud_ready_fn=make_idle_hud_ready_fn(vision),
+                                pre_eat_ready_fn=make_pre_eat_ready_fn(vision, dialogue_detector=detector),
+                                pre_eat_settle_s=0.12,
                             )
                             if after_eat is not None:
                                 pre_frame = after_eat
@@ -329,6 +345,8 @@ class FishingAction(CustomAction):
                             exhausted_recoveries=exhausted_recoveries,
                             reason="检测到角色没有力气无法使用鱼竿",
                             fishing_vision=vision,
+                            adapter=adapter,
+                            dialogue_detector=detector,
                         )
                         if not cont:
                             break
@@ -385,6 +403,8 @@ class FishingAction(CustomAction):
                                 exhausted_recoveries=exhausted_recoveries,
                                 reason="检测到角色没有力气无法继续抛竿",
                                 fishing_vision=vision,
+                                adapter=adapter,
+                                dialogue_detector=detector,
                             )
                             if not cont:
                                 break
@@ -455,6 +475,8 @@ class FishingAction(CustomAction):
                             exhausted_recoveries=exhausted_recoveries,
                             reason="检测到角色没有力气无法继续抛竿",
                             fishing_vision=vision,
+                            adapter=adapter,
+                            dialogue_detector=detector,
                         )
                         if not cont:
                             break
@@ -529,6 +551,8 @@ class FishingAction(CustomAction):
                             exhausted_recoveries=exhausted_recoveries,
                             reason="检测到角色没有力气无法抛竿",
                             fishing_vision=vision,
+                            adapter=adapter,
+                            dialogue_detector=detector,
                         )
                         if not cont:
                             break

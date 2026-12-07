@@ -1159,6 +1159,52 @@ def make_idle_hud_ready_fn(vision: FishingVision | None):
     return lambda frame: is_idle_hud(vision, frame)
 
 
+def make_pre_eat_ready_fn(
+    vision: FishingVision | None,
+    *,
+    dialogue_detector=None,
+    check_map: bool = True,
+    check_call_popup: bool = True,
+):
+    """构造按 `Z` 进食前的零 OCR 空闲检查器（`<0.3ms`），确认未在使用工具且无界面/弹窗遮挡。
+
+    当 `vision` 为 `None` 且未提供 `dialogue_detector`（或既无模板也关闭了所有检查项）时安全退化为 `None`。
+    """
+    has_hud_tpl = bool(
+        vision is not None
+        and (getattr(vision, "tool_tab_ready", False) or getattr(vision, "rod_action_ready", False))
+    )
+    detect_dialogue = getattr(dialogue_detector, "detect", None) if dialogue_detector is not None else None
+    has_dialogue = callable(detect_dialogue)
+    if vision is None and not has_dialogue:
+        return None
+    if not (has_hud_tpl or has_dialogue or check_map or check_call_popup):
+        return None
+
+    def _ready(frame: np.ndarray | None) -> bool:
+        if frame is None:
+            return False
+        if has_hud_tpl and vision is not None:
+            if not is_idle_hud(vision, frame):
+                return False
+            if is_cast_line_active(vision, frame):
+                return False
+            # 即使 Tab 徽章尚未完全淡出，若钓竿图标已切入激活槽位（瞄准/抛竿瞬间），同样禁止按 Z。
+            if getattr(vision, "rod_action_ready", False):
+                is_act = getattr(vision, "is_fishing_rod_active", None)
+                if callable(is_act) and is_act(frame):
+                    return False
+        if check_map and is_map_overlay_frame(frame):
+            return False
+        if check_call_popup and detect_incoming_call_popup(frame) is not None:
+            return False
+        if has_dialogue and detect_dialogue(frame) is not None:
+            return False
+        return True
+
+    return _ready
+
+
 def is_cast_line_active(vision: FishingVision, frame: np.ndarray | None) -> bool:
     """Return True only when the HUD confirms a fishing line is actively cast/aiming (not idle/eating)."""
     if frame is None or is_idle_hud(vision, frame):
@@ -1168,6 +1214,47 @@ def is_cast_line_active(vision: FishingVision, frame: np.ndarray | None) -> bool
         if callable(is_act):
             return bool(is_act(frame))
     return bool(getattr(vision, "tool_tab_ready", False))
+
+
+def retract_if_line_still_active(
+    runtime,
+    adapter,
+    vision: FishingVision | None,
+    ref_frame: np.ndarray | None,
+    *,
+    settle_s: float = 0.18,
+    retract_fn=None,
+) -> np.ndarray | None:
+    """松键后二次核验鱼线是否真正在水中；仅确认仍激活时才收竿，返回最新帧。
+
+    为什么绝不只凭旧 `ref_frame` 或仅 `Tab` 隐藏直接调用 `retract_cast_and_wait`：
+    瞄准阶段提示「没有力气」的截图采自松开左键之前，零体力空挥拒抛也会短暂隐藏 `Tab`；
+    而 `retract_cast_and_wait` 首轮直接点左键，若误触发会对已回到空闲的角色二次空抛。
+    """
+    if adapter is None or vision is None or ref_frame is None:
+        return ref_frame
+    if not getattr(vision, "rod_action_ready", False):
+        return ref_frame
+    is_act = getattr(vision, "is_fishing_rod_active", None)
+    if not callable(is_act):
+        return ref_frame
+    if is_idle_hud(vision, ref_frame) or not is_act(ref_frame):
+        return ref_frame
+
+    if float(settle_s) > 0.0:
+        runtime.sleep(float(settle_s))
+    if getattr(runtime, "stopped", False):
+        return ref_frame
+    live_frame = runtime.capture()
+    if live_frame is None:
+        return None
+    if not is_idle_hud(vision, live_frame) and is_act(live_frame):
+        call_retract = retract_cast_and_wait if retract_fn is None else retract_fn
+        call_retract(runtime, adapter, vision)
+        if getattr(runtime, "stopped", False):
+            return live_frame
+        return runtime.capture()
+    return live_frame
 
 
 def retract_cast_and_wait(

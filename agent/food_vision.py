@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+import math
 from pathlib import Path
 
 import cv2
@@ -176,6 +177,9 @@ def perform_safe_eat(
     poll_interval_s: float = EAT_POLL_INTERVAL_S,
     stamina_toast_active_fn: Callable[[np.ndarray], bool] | None = None,
     idle_hud_ready_fn: Callable[[np.ndarray], bool] | None = None,
+    pre_eat_ready_fn: Callable[[np.ndarray], bool] | None = None,
+    pre_eat_timeout_s: float = 2.6,
+    pre_eat_settle_s: float = 0.0,
 ) -> tuple[bool, int, np.ndarray | None]:
     """Press `[Z]` patiently to recover from 0 hunger while preventing double-Z overeat popups.
 
@@ -271,12 +275,83 @@ def perform_safe_eat(
             if settled is not None:
                 return settled
 
+    def _wait_pre_eat_ready(attempt_idx: int) -> tuple[bool, int, np.ndarray | None] | None:
+        """按 Z 前等待主界面恢复空闲（未在使用工具且无弹窗/地图/对话遮挡），避免吞 Z。
+
+        返回 `None` 表示已就绪可按 Z；返回三元组表示提前结束（已恢复/食物耗尽/停止/超时跳过）。
+        仅当调用方显式传入 `pre_eat_ready_fn` 时启用，保持既有 `idle_hud_ready_fn` 行为零变更。
+        """
+        nonlocal latest
+        assert pre_eat_ready_fn is not None
+        if latest is None:
+            latest = runtime.capture()
+            if latest is None:
+                return (False, 0, None)
+        step_s = max(0.10, min(0.20, float(poll_interval_s)))
+        pre_deadline = task_time.monotonic() + max(0.0, float(pre_eat_timeout_s))
+        while not runtime.stopped:
+            if bool(pre_eat_ready_fn(latest)):
+                st_pre = food_vision.inspect(latest)
+                if st_pre.hud_visible and not st_pre.food_configured:
+                    return (False, 0, latest)
+                # 首次尝试允许短暂稳定等待并复抓确认，防止刚松开移动键或界面恰好弹出时误按 Z。
+                if attempt_idx == 1 and float(pre_eat_settle_s) > 0.0:
+                    runtime.sleep(float(pre_eat_settle_s))
+                    if runtime.stopped:
+                        return (False, 0, latest)
+                    rechk = runtime.capture()
+                    if rechk is None:
+                        return (False, 0, None)
+                    latest = rechk
+                    if bool(pre_eat_ready_fn(latest)):
+                        st_re = food_vision.inspect(latest)
+                        if st_re.hud_visible and not st_re.food_configured:
+                            return (False, 0, latest)
+                        return None
+                else:
+                    return None
+            else:
+                if (
+                    not food_vision.is_hud_visible(latest)
+                    and not _is_gameplay_hud_visible(latest)
+                    and dismiss_overeat_confirm(runtime, latest)
+                ):
+                    settled_pre = _after_overeat_dismiss()
+                    if settled_pre is not None:
+                        return settled_pre
+                    if latest is None:
+                        return (False, 0, None)
+                    continue
+            rem = pre_deadline - task_time.monotonic()
+            if rem <= 0.0:
+                break
+            runtime.sleep(min(step_s, rem))
+            if runtime.stopped:
+                return (False, 0, latest)
+            nxt = runtime.capture()
+            if nxt is None:
+                return (False, 0, None)
+            latest = nxt
+        if not runtime.stopped:
+            log_fn = getattr(runtime, "log", None)
+            if callable(log_fn):
+                log_fn("进食前等待空闲主界面超时（仍在使用工具或存在界面遮挡），本次跳过按 Z。", detail=True)
+        return (False, 0, latest)
+
     for _attempt in range(1, max(1, int(max_attempts)) + 1):
         if runtime.stopped:
             return (False, 0, latest)
+        if pre_eat_ready_fn is not None:
+            early = _wait_pre_eat_ready(_attempt)
+            if early is not None:
+                return early
+        press_at = task_time.monotonic()
         runtime.press_key(VK_Z, post_delay=0.0)
         deadline = task_time.monotonic() + max(0.5, float(settle_timeout_s))
         saw_modal = False
+        saw_eat_anim = False
+        toast_wait_polls = 0
+        max_toast_wait_polls = max(1, math.ceil(0.9 / max(0.15, float(poll_interval_s))))
         while not runtime.stopped:
             remaining = deadline - task_time.monotonic()
             sleep_s = min(max(0.15, float(poll_interval_s)), max(0.0, remaining))
@@ -288,7 +363,26 @@ def perform_safe_eat(
             z_hud_up = food_vision.is_hud_visible(latest)
             hud_up = _is_gameplay_hud_visible(latest, z_hud_visible=z_hud_up)
             st = food_vision.inspect(latest)
+            if (
+                (not hud_up)
+                or (not z_hud_up)
+                or (ref_st is not None and bool(ref_st.hunger_zero) != bool(st.hunger_zero))
+            ):
+                saw_eat_anim = True
             if _is_recovered(latest, st, hud_visible=hud_up):
+                # 由力气不足 toast 触发且启用进食前守卫时，若按 Z 后 <0.9s toast 就自然消失且从未见到
+                # HUD 隐藏/饥饿值变化，继续短暂观察避免把工具残余提示淡出误判为吃成功。
+                now_poll = task_time.monotonic()
+                if (
+                    started_from_toast
+                    and pre_eat_ready_fn is not None
+                    and (not saw_eat_anim)
+                    and toast_wait_polls < max_toast_wait_polls
+                    and (now_poll - press_at) < 0.9
+                    and now_poll < deadline
+                ):
+                    toast_wait_polls += 1
+                    continue
                 return (True, 1, latest)
             # If pressing Z opened an overeat confirmation modal (occluding the bottom-right HUD),
             # cancel it immediately and wait for the dialog/toast to settle without double-pressing Z.

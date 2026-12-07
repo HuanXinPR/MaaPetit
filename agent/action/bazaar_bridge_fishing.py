@@ -70,8 +70,10 @@ from fishing_vision import (
     format_harvest_summary,
     inspect_catch_toast_rarity,
     make_idle_hud_ready_fn,
+    make_pre_eat_ready_fn,
     recognize_catch_name,
     retract_cast_and_wait,
+    retract_if_line_still_active,
     run_reel_loop,
 )
 from food_vision import FoodVision, dismiss_overeat_confirm, perform_safe_eat
@@ -154,6 +156,7 @@ class BazaarBridgeFishingAction(CustomAction):
         *,
         auto_eat: bool,
         fishing_vision: FishingVision | None = None,
+        dialogue_detector=None,
     ) -> tuple[bool, int, object]:
         if not food_vision.ready:
             return (True, 0, frame)
@@ -175,6 +178,8 @@ class BazaarBridgeFishingAction(CustomAction):
             frame,
             max_attempts=MAX_EAT_ATTEMPTS,
             idle_hud_ready_fn=make_idle_hud_ready_fn(fishing_vision),
+            pre_eat_ready_fn=make_pre_eat_ready_fn(fishing_vision, dialogue_detector=dialogue_detector),
+            pre_eat_settle_s=0.12,
         )
         if ate_ok:
             if eaten_now > 0:
@@ -192,13 +197,22 @@ class BazaarBridgeFishingAction(CustomAction):
         auto_eat: bool,
         reason: str,
         fishing_vision: FishingVision | None = None,
+        adapter: ForegroundInput | None = None,
+        dialogue_detector=None,
     ) -> tuple[bool, bool]:
+        if adapter is not None:
+            adapter.release()
         if not auto_eat:
             runtime.log(f"{reason}，街市绕桥钓鱼安全停止。")
             return (False, False)
-        st_now = food_vision.inspect(ref_frame) if food_vision.ready else None
+        st_now = food_vision.inspect(ref_frame) if (food_vision.ready and ref_frame is not None) else None
         if st_now is not None and st_now.hud_visible and not st_now.food_configured:
             runtime.log("检测到角色没有力气且快捷栏未配置食物，街市绕桥钓鱼安全停止。")
+            return (False, False)
+        ref_frame = retract_if_line_still_active(
+            runtime, adapter, fishing_vision, ref_frame, retract_fn=retract_cast_and_wait
+        )
+        if runtime.stopped:
             return (False, False)
         toast_chk = (
             (lambda f: runtime.find_text(NO_STAMINA_KEYWORDS, roi=CENTER_TOAST_ROI, frame=f) is not None)
@@ -212,6 +226,8 @@ class BazaarBridgeFishingAction(CustomAction):
             max_attempts=1,
             stamina_toast_active_fn=toast_chk,
             idle_hud_ready_fn=make_idle_hud_ready_fn(fishing_vision),
+            pre_eat_ready_fn=make_pre_eat_ready_fn(fishing_vision, dialogue_detector=dialogue_detector),
+            pre_eat_settle_s=0.12 if adapter is not None else 0.0,
         )
         return (True, ate_ok)
 
@@ -670,6 +686,8 @@ class BazaarBridgeFishingAction(CustomAction):
                 auto_eat=auto_eat,
                 reason="检测到角色没有力气无法抛竿",
                 fishing_vision=vision,
+                adapter=adapter,
+                dialogue_detector=detector,
             )
             if not cont:
                 return ("stop", eats_added)
@@ -796,6 +814,8 @@ class BazaarBridgeFishingAction(CustomAction):
                     auto_eat=auto_eat,
                     reason="检测到角色没有力气导致抛竿中断",
                     fishing_vision=vision,
+                    adapter=adapter,
+                    dialogue_detector=detector,
                 )
                 if not cont:
                     return ("stop", eats_added)
@@ -1039,6 +1059,7 @@ class BazaarBridgeFishingAction(CustomAction):
                 frame,
                 auto_eat=auto_eat,
                 fishing_vision=fishing_vision,
+                dialogue_detector=detector,
             )
             eats_added += eat_inc
             if not can_cont:
@@ -1161,6 +1182,8 @@ class BazaarBridgeFishingAction(CustomAction):
                     auto_eat=auto_eat,
                     reason="抛竿时检测到角色没有力气",
                     fishing_vision=fishing_vision,
+                    adapter=adapter,
+                    dialogue_detector=detector,
                 )
                 if not cont:
                     return ("stop", catches_added, casts_added, eats_added)

@@ -604,7 +604,7 @@ class DialogueDetector:
         return False
 
     def detect(self, frame: np.ndarray | None, *, include_waiting: bool = False) -> DialogueHit | None:
-        if frame is None or frame.ndim != 3 or frame.shape[0] < 720 or frame.shape[1] < 1280:
+        if frame is None or getattr(frame, "ndim", 0) != 3 or frame.shape[0] < 720 or frame.shape[1] < 1280:
             return None
         if not self._has_cream_bubble_body(frame):
             return None
@@ -939,6 +939,26 @@ class Exploration(Runtime):
         sq_score = 1.0 - float(cv2.matchTemplate(patch, tpl, cv2.TM_SQDIFF_NORMED)[0, 0])
         return sq_score >= 0.75
 
+    def _is_auto_eat_hud_clear(self, frame: np.ndarray | None, *, tab_visible: bool | None) -> bool:
+        """确认常驻自动吃食物按 Z 前既未在使用工具（含抛竿），也未打开大地图/来电/菜单等界面。"""
+        if frame is None:
+            return False
+        if tab_visible is False:
+            return False
+        from fishing_vision import detect_incoming_call_popup, is_cast_line_active, is_map_overlay_frame
+
+        fv = getattr(self, "_fishing_vision", None)
+        if fv is not None:
+            if is_cast_line_active(fv, frame):
+                return False
+            if getattr(fv, "rod_action_ready", False):
+                is_act = getattr(fv, "is_fishing_rod_active", None)
+                if callable(is_act) and is_act(frame):
+                    return False
+        if is_map_overlay_frame(frame) or detect_incoming_call_popup(frame) is not None:
+            return False
+        return True
+
     def _assist_click(self, adapter: ForegroundInput, x: int, y: int, post_delay: float = 0.65) -> bool:
         if self.stopped or not adapter.foreground():
             return False
@@ -1173,7 +1193,7 @@ class Exploration(Runtime):
                 self.log("缺少橙色礼物角标模板（resource/image/ui/gift_badge.png），足迹手册/万象收藏自动领取将跳过。")
                 footprints_on = False
                 encyclopedia_on = False
-        if (cooking_on or footprints_on or encyclopedia_on) and not fishing_on:
+        if (auto_eat_on or cooking_on or footprints_on or encyclopedia_on) and not fishing_on:
             self._load_tool_tab_template()
         if not any((
             dialogue_on,
@@ -1713,7 +1733,11 @@ class Exploration(Runtime):
                         elif not in_dialogue_guard:
                             food_st = self._food_vision.inspect(frame)
                             if food_st.should_eat:
-                                if now_e >= eat_cooldown_until:
+                                # 使用工具（浇水/挥网/抛竿/做菜）或打开任意界面（Tab 隐藏/地图/来电）时
+                                # 直接跳过，既不盲按 Z 也不累加 eat_stall_streak 落入 8.0s 长冷却。
+                                if not self._is_auto_eat_hud_clear(frame, tab_visible=_get_tab_visible()):
+                                    pass
+                                elif now_e >= eat_cooldown_until:
                                     eat_acted = bool(self.controller.post_click_key(VK_Z).wait().succeeded)
                                     if eat_acted:
                                         eats += 1
@@ -1760,7 +1784,9 @@ class Exploration(Runtime):
                         and not self.stopped
                     ):
                         bite = self._fishing_vision.detect_assist_bite(frame, tab_visible=_get_tab_visible())
-                        if bite is not None and not _check_auto_eat():
+                        # 鱼咬钩瞬间鱼竿正抛在水中，强行按 Z 既吃不到食物又会错过提竿时机；
+                        # 已通过上方 `not eat_blocks_stamina_tools` 避免与正在进行的进食动画冲突。
+                        if bite is not None:
                             fishing_acted = True
                             reels += 1
                             result = self._run_auto_reel(adapter, self._fishing_vision)

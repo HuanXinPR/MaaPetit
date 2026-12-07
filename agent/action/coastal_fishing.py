@@ -79,8 +79,10 @@ from fishing_vision import (
     is_idle_hud,
     is_map_overlay_frame,
     make_idle_hud_ready_fn,
+    make_pre_eat_ready_fn,
     recognize_catch_name,
     retract_cast_and_wait,
+    retract_if_line_still_active,
     run_reel_loop,
 )
 from food_vision import FoodVision, dismiss_overeat_confirm, perform_safe_eat
@@ -138,11 +140,13 @@ class CoastalFishingAction(CustomAction):
         *,
         auto_eat: bool,
         fishing_vision: FishingVision | None = None,
+        dialogue_detector=None,
     ) -> tuple[bool, int, object]:
         """Ensure character is not at 0 hunger before continuing.
 
         Returns `(can_continue, eats_added, latest_frame)`.
         """
+        self._last_ensure_stamina_released = False
         if not food_vision.ready:
             return (True, 0, frame)
         food_st = food_vision.inspect(frame)
@@ -150,6 +154,7 @@ class CoastalFishingAction(CustomAction):
             return (True, 0, frame)
 
         adapter.release()
+        self._last_ensure_stamina_released = True
         if not auto_eat:
             runtime.log("检测到饥饿值为 0 且未开启自动吃食物，海岸巡逻钓鱼安全停止。")
             return (False, 0, frame)
@@ -163,6 +168,8 @@ class CoastalFishingAction(CustomAction):
             frame,
             max_attempts=MAX_EAT_ATTEMPTS,
             idle_hud_ready_fn=make_idle_hud_ready_fn(fishing_vision),
+            pre_eat_ready_fn=make_pre_eat_ready_fn(fishing_vision, dialogue_detector=dialogue_detector),
+            pre_eat_settle_s=0.12,
         )
         if ate_ok:
             if eaten_now > 0:
@@ -181,13 +188,22 @@ class CoastalFishingAction(CustomAction):
         exhausted_recoveries: int,
         reason: str,
         fishing_vision: FishingVision | None = None,
+        adapter: ForegroundInput | None = None,
+        dialogue_detector=None,
     ) -> tuple[bool, bool, int]:
+        if adapter is not None:
+            adapter.release()
         if not auto_eat or exhausted_recoveries >= MAX_EAT_ATTEMPTS:
             runtime.log(f"{reason}，海岸巡逻钓鱼安全停止。")
             return (False, False, exhausted_recoveries)
-        st_now = food_vision.inspect(ref_frame) if food_vision.ready else None
+        st_now = food_vision.inspect(ref_frame) if (food_vision.ready and ref_frame is not None) else None
         if st_now is not None and st_now.hud_visible and not st_now.food_configured:
             runtime.log("检测到角色没有力气且快捷栏未配置食物，海岸巡逻钓鱼安全停止。")
+            return (False, False, exhausted_recoveries)
+        ref_frame = retract_if_line_still_active(
+            runtime, adapter, fishing_vision, ref_frame, retract_fn=retract_cast_and_wait
+        )
+        if runtime.stopped:
             return (False, False, exhausted_recoveries)
         next_recoveries = exhausted_recoveries + 1
         toast_chk = (
@@ -202,6 +218,8 @@ class CoastalFishingAction(CustomAction):
             max_attempts=1,
             stamina_toast_active_fn=toast_chk,
             idle_hud_ready_fn=make_idle_hud_ready_fn(fishing_vision),
+            pre_eat_ready_fn=make_pre_eat_ready_fn(fishing_vision, dialogue_detector=dialogue_detector),
+            pre_eat_settle_s=0.12 if adapter is not None else 0.0,
         )
         return (True, ate_ok, next_recoveries)
 
@@ -362,6 +380,8 @@ class CoastalFishingAction(CustomAction):
                 exhausted_recoveries=0,
                 reason="检测到角色没有力气无法抛竿",
                 fishing_vision=vision,
+                adapter=adapter,
+                dialogue_detector=detector,
             )
             if not cont:
                 return ("stop", eats_added)
@@ -456,6 +476,8 @@ class CoastalFishingAction(CustomAction):
                     exhausted_recoveries=0,
                     reason="检测到角色没有力气导致抛竿中断",
                     fishing_vision=vision,
+                    adapter=adapter,
+                    dialogue_detector=detector,
                 )
                 if not cont:
                     return ("stop", eats_added)
@@ -1641,7 +1663,12 @@ class CoastalFishingAction(CustomAction):
                     frame,
                     auto_eat=auto_eat,
                     fishing_vision=fishing_vision,
+                    dialogue_detector=detector,
                 )
+                # `_ensure_stamina` 内部一旦调用过 `adapter.release()`（即便取消「还不是很饿」返回 eat_inc==0），
+                # 必须同步将 `walking` 置 False，防止外层误以为仍在按住前进键导致状态失步。
+                if getattr(self, "_last_ensure_stamina_released", False):
+                    walking = False
                 eats += eat_inc
                 if not can_cont:
                     break
@@ -1864,6 +1891,8 @@ class CoastalFishingAction(CustomAction):
                                     exhausted_recoveries=0,
                                     reason="抛竿时检测到角色没有力气",
                                     fishing_vision=fishing_vision,
+                                    adapter=adapter,
+                                    dialogue_detector=detector,
                                 )
                                 if not cont:
                                     break
