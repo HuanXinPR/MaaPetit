@@ -1,2 +1,53 @@
 """Screenshot-based navigation, independent of daily-task selection."""
+from __future__ import annotations
 
+# 仅导出零 OpenCV / numpy 依赖的核心异常、数据契约与 Protocol，避免包导入时急切加载重模块。
+from .models import (
+    GameWindowClosed,
+    MINIMAP_CENTER,
+    MINIMAP_POSITION_SCORE,
+    MINIMAP_RADIUS,
+    MapLocator,
+    MapPose,
+    MapSession,
+    MapSpec,
+    MotionDriver,
+    MotionState,
+    NavDecision,
+    NavStrategy,
+    NavigationError,
+    NavigationStuckError,
+    OdometryTracker,
+    Point,
+    Route,
+    TerrainMask,
+    TerrainProvider,
+    load_route,
+    maps,
+    parse_route,
+)
+
+__all__ = [
+    "GameWindowClosed",
+    "MINIMAP_CENTER",
+    "MINIMAP_POSITION_SCORE",
+    "MINIMAP_RADIUS",
+    "MapLocator",
+    "MapPose",
+    "MapSession",
+    "MapSpec",
+    "MotionDriver",
+    "MotionState",
+    "NavDecision",
+    "NavStrategy",
+    "NavigationError",
+    "NavigationStuckError",
+    "OdometryTracker",
+    "Point",
+    "Route",
+    "TerrainMask",
+    "TerrainProvider",
+    "load_route",
+    "maps",
+    "parse_route",
+]

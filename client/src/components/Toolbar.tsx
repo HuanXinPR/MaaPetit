@@ -59,6 +59,7 @@ import { PermissionModal } from './toolbar/PermissionModal';
 import { PreflightDialog } from './PreflightDialog';
 import { preflightIssues, type PreflightIssue } from '@/utils/preflight';
 import { ScheduleButton } from './toolbar/ScheduleButton';
+import { MinimapToolbarButtons } from './MinimapToolbarButtons';
 import {
   startGlobalCallbackListener,
   waitForResResult,
@@ -1908,6 +1909,7 @@ export function Toolbar({
 
   const barContent = desktopHeaderMode ? (
     <div className={clsx('inline-flex items-center gap-2 shrink-0', className)}>
+      <MinimapToolbarButtons desktopHeaderMode />
       <div ref={scheduleAnchorRef} className="relative">
         <ScheduleButton
           desktopHeaderMode
@@ -2007,6 +2009,7 @@ export function Toolbar({
 
       {/* 右侧执行按钮组 */}
       <div className="flex items-center gap-1.5 relative shrink-0">
+        <MinimapToolbarButtons />
         {/* 定时执行按钮和状态气泡 */}
         <ScheduleButton
           enabledCount={enabledPolicies.length}

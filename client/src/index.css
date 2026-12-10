@@ -812,3 +812,10 @@ body {
 .has-background-image .bg-bg-elevated {
   background-color: var(--mxu-bg-elevated) !important;
 }
+
+html.minimap-transparent,
+html.minimap-transparent body,
+html.minimap-transparent #root {
+  background: transparent !important;
+  overflow: hidden;
+}

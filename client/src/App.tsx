@@ -1544,20 +1544,21 @@ function App() {
 
   // 全局快捷键（窗口失焦时也生效；支持键盘及鼠标中键/侧键）
   const hotkeys = useAppStore((state) => state.hotkeys);
+  const minimapEditHotkey = useAppStore((state) => state.minimapSettings.editHotkey);
   useEffect(() => {
     const { setGlobalHotkeyError } = useAppStore.getState();
-    if (!hotkeys?.globalEnabled) {
-      setGlobalHotkeyError(null);
-      if (isTauri()) {
-        void invoke('set_mouse_hotkeys', { bindings: [] }).catch(() => {});
-      }
-      return;
-    }
     if (!isTauri()) return; // 浏览器环境不支持全局快捷键
 
-    const startKey = hotkeys.startTasks || 'F10';
-    const stopKey = hotkeys.stopTasks || 'F11';
-    const toggleDialogueKey = hotkeys.toggleDialogue || 'F9';
+    const cleanMinimapKey = (minimapEditHotkey || '').trim();
+    const globalEnabled = Boolean(hotkeys?.globalEnabled);
+    if (!globalEnabled) {
+      setGlobalHotkeyError(null);
+      void invoke('set_mouse_hotkeys', { bindings: [] }).catch(() => {});
+    }
+
+    const startKey = hotkeys?.startTasks || 'F10';
+    const stopKey = hotkeys?.stopTasks || 'F11';
+    const toggleDialogueKey = hotkeys?.toggleDialogue || 'F9';
     const mouseVkMap: Record<string, number> = {
       MouseMiddle: 0x04,
       MouseX1: 0x05,
@@ -1630,57 +1631,74 @@ function App() {
 
     let unlistenMouse: (() => void) | null = null;
     const registerKeys = async () => {
-      let registeringKey = startKey;
-      try {
-        const entries: { action: 'start' | 'stop' | 'toggleDialogue'; key: string }[] = [
-          { action: 'start', key: startKey },
-        ];
-        if (stopKey !== startKey) entries.push({ action: 'stop', key: stopKey });
-        if (toggleDialogueKey !== startKey && toggleDialogueKey !== stopKey) {
-          entries.push({ action: 'toggleDialogue', key: toggleDialogueKey });
-        }
-
-        const mouseBindings: { action: string; vk: number }[] = [];
-        const keyboardEntries: typeof entries = [];
-        for (const item of entries) {
-          const vk = mouseVkMap[item.key];
-          if (vk) mouseBindings.push({ action: item.action, vk });
-          else keyboardEntries.push(item);
-        }
-
-        if (keyboardEntries.length > 0) {
-          const { register } = await getGlobalShortcut();
-          for (const item of keyboardEntries) {
-            registeringKey = item.key;
-            await register(toTauriKey(item.key), () => triggerAction(item.action));
+      const usedKeys = new Set<string>();
+      if (globalEnabled) {
+        let registeringKey = startKey;
+        try {
+          const entries: { action: 'start' | 'stop' | 'toggleDialogue'; key: string }[] = [
+            { action: 'start', key: startKey },
+          ];
+          if (stopKey !== startKey) entries.push({ action: 'stop', key: stopKey });
+          if (toggleDialogueKey !== startKey && toggleDialogueKey !== stopKey) {
+            entries.push({ action: 'toggleDialogue', key: toggleDialogueKey });
           }
-        }
 
-        await invoke('set_mouse_hotkeys', { bindings: mouseBindings });
-        if (mouseBindings.length > 0) {
-          const { listen } = await import('@tauri-apps/api/event');
-          unlistenMouse = await listen<string>('mxu-mouse-hotkey', (event) => {
-            const act = event.payload;
-            if (act === 'start' || act === 'stop' || act === 'toggleDialogue') {
-              triggerAction(act);
+          const mouseBindings: { action: string; vk: number }[] = [];
+          const keyboardEntries: typeof entries = [];
+          for (const item of entries) {
+            const vk = mouseVkMap[item.key];
+            if (vk) mouseBindings.push({ action: item.action, vk });
+            else keyboardEntries.push(item);
+          }
+
+          if (keyboardEntries.length > 0) {
+            const { register } = await getGlobalShortcut();
+            for (const item of keyboardEntries) {
+              registeringKey = item.key;
+              await register(toTauriKey(item.key), () => triggerAction(item.action));
+              usedKeys.add(toTauriKey(item.key).toLowerCase());
             }
+          }
+
+          await invoke('set_mouse_hotkeys', { bindings: mouseBindings });
+          if (mouseBindings.length > 0) {
+            const { listen } = await import('@tauri-apps/api/event');
+            unlistenMouse = await listen<string>('mxu-mouse-hotkey', (event) => {
+              const act = event.payload;
+              if (act === 'start' || act === 'stop' || act === 'toggleDialogue') {
+                triggerAction(act);
+              }
+            });
+          }
+
+          log.info('全局快捷键已注册:', startKey, stopKey, toggleDialogueKey);
+          setGlobalHotkeyError(null);
+        } catch (err) {
+          log.error('注册全局快捷键失败:', err);
+
+          const message = err instanceof Error ? err.message : String(err);
+          let conflict = /already registered/i.test(message);
+          if (!conflict) {
+            conflict = await getGlobalShortcut()
+              .then(({ isRegistered }) => isRegistered(toTauriKey(registeringKey)))
+              .catch(() => false);
+          }
+
+          setGlobalHotkeyError({ combo: registeringKey, conflict, message });
+        }
+      }
+
+      if (cleanMinimapKey && !usedKeys.has(toTauriKey(cleanMinimapKey).toLowerCase())) {
+        try {
+          const { register } = await getGlobalShortcut();
+          await register(toTauriKey(cleanMinimapKey), () => {
+            void invoke<boolean>('get_minimap_edit_mode')
+              .then((cur) => invoke('set_minimap_edit_mode', { editing: !cur }))
+              .catch((err) => log.warn('切换小地图编辑态失败:', err));
           });
+        } catch (err) {
+          log.warn('注册悬浮小地图编辑快捷键失败:', cleanMinimapKey, err);
         }
-
-        log.info('全局快捷键已注册:', startKey, stopKey, toggleDialogueKey);
-        setGlobalHotkeyError(null);
-      } catch (err) {
-        log.error('注册全局快捷键失败:', err);
-
-        const message = err instanceof Error ? err.message : String(err);
-        let conflict = /already registered/i.test(message);
-        if (!conflict) {
-          conflict = await getGlobalShortcut()
-            .then(({ isRegistered }) => isRegistered(toTauriKey(registeringKey)))
-            .catch(() => false);
-        }
-
-        setGlobalHotkeyError({ combo: registeringKey, conflict, message });
       }
     };
 
@@ -1692,7 +1710,76 @@ function App() {
         .then(({ unregisterAll }) => unregisterAll())
         .catch(() => {});
     };
-  }, [hotkeys?.globalEnabled, hotkeys?.startTasks, hotkeys?.stopTasks, hotkeys?.toggleDialogue]);
+  }, [hotkeys?.globalEnabled, hotkeys?.startTasks, hotkeys?.stopTasks, hotkeys?.toggleDialogue, minimapEditHotkey]);
+
+  // 同步悬浮小地图几何/外观/autoShow/语言到 Rust 权威态（解决独立 WebView2 存储隔离与重启几何丢失）
+  const minimapSettings = useAppStore((state) => state.minimapSettings);
+  const resolvedMinimapLang = i18n.resolvedLanguage || i18n.language || language;
+  const minimapLangSyncedRef = useRef<string | undefined>(undefined);
+  const minimapFromChildRef = useRef(false);
+  useEffect(() => {
+    if (!isTauri()) return;
+    const langChanged = minimapLangSyncedRef.current !== resolvedMinimapLang;
+    minimapLangSyncedRef.current = resolvedMinimapLang;
+    const broadcast = !minimapFromChildRef.current || langChanged;
+    minimapFromChildRef.current = false;
+    void invoke('sync_minimap_settings', {
+      settings: {
+        autoShow: Boolean(minimapSettings.autoShow),
+        x: minimapSettings.x ?? null,
+        y: minimapSettings.y ?? null,
+        width: minimapSettings.width,
+        height: minimapSettings.height,
+        opacity: minimapSettings.opacity,
+        viewMode: minimapSettings.viewMode,
+        zoom: minimapSettings.zoom,
+        language: resolvedMinimapLang,
+        windowMode: minimapSettings.windowMode ?? 'overlay',
+        allowCapture: minimapSettings.allowCapture ?? true,
+      },
+      broadcast,
+    }).catch(() => {});
+  }, [
+    minimapSettings.autoShow,
+    minimapSettings.x,
+    minimapSettings.y,
+    minimapSettings.width,
+    minimapSettings.height,
+    minimapSettings.opacity,
+    minimapSettings.viewMode,
+    minimapSettings.zoom,
+    minimapSettings.windowMode,
+    minimapSettings.allowCapture,
+    resolvedMinimapLang,
+  ]);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    let alive = true;
+    let unlistenPrefs: (() => void) | null = null;
+    void import('@tauri-apps/api/event').then(async ({ listen }) => {
+      const fn = await listen<Record<string, unknown>>('minimap:prefs-changed', (event) => {
+        if (!alive || !event.payload || typeof event.payload !== 'object') return;
+        const cur = useAppStore.getState().minimapSettings;
+        const diff: Record<string, unknown> = {};
+        for (const key of ['x', 'y', 'width', 'height', 'opacity', 'viewMode', 'zoom', 'windowMode', 'allowCapture'] as const) {
+          const val = event.payload[key];
+          if (val === undefined) continue;
+          if (cur[key] !== val) diff[key] = val;
+        }
+        if (Object.keys(diff).length > 0) {
+          minimapFromChildRef.current = true;
+          useAppStore.getState().updateMinimapSettings(diff);
+        }
+      });
+      if (alive) unlistenPrefs = fn;
+      else fn();
+    });
+    return () => {
+      alive = false;
+      if (unlistenPrefs) unlistenPrefs();
+    };
+  }, []);
 
   // 监听托盘菜单事件（开始/停止任务）
   useEffect(() => {
