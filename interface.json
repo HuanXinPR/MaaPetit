@@ -151,6 +151,7 @@
     "tasks/Daily.json",
     "tasks/Exploration.json",
     "tasks/Gathering.json",
+    "tasks/Navigation.json",
     "tasks/Presets.json"
   ],
   "task": []

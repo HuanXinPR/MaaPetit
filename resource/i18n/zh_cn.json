@@ -337,5 +337,13 @@
   "option.IslandMap_ExportDiagnostic.label": "导出标注诊断图",
   "option.IslandMap_ExportDiagnostic.description": "在 cache/islands/<island_id>/diagnostic_map.png 导出带树种、建筑、木桥、河流与悬崖标注的英文图例核查图。",
   "option.IslandMap_ExportDiagnostic.case.Yes": "开启（推荐）",
-  "option.IslandMap_ExportDiagnostic.case.No": "关闭"
+  "option.IslandMap_ExportDiagnostic.case.No": "关闭",
+  "task.map_player_locate.label": "大地图角色定位测试",
+  "task.map_player_locate.description": "底层大地图角色定位与闭环自动平移测试：自动打开 M 大地图，通过铭牌锚定、橙色方向箭头与离屏白箭头将角色拉回并居中至视野中央，日志输出归一化坐标与朝向。",
+  "option.MapLocate_TargetName.label": "目标角色名称（可选）",
+  "option.MapLocate_TargetName.description": "单人游玩留空即可自动定位；多人联机同屏出现多个玩家铭牌时，可填写角色名启用局部裁剪 OCR 消歧。",
+  "option.MapLocate_TargetName.input.target_name.label": "角色名",
+  "option.MapLocate_TargetName.input.target_name.description": "留空表示不启用名称过滤，直接定位视野内主角色。",
+  "option.MapLocate_CloseOnFinish.label": "定位后关闭大地图",
+  "option.MapLocate_CloseOnFinish.description": "关闭（默认）时保留大地图画面，方便直观核对角色是否已居中；开启后定位结束自动按 M 退出大地图。"
 }
