@@ -98,7 +98,11 @@ def align_chunk_grid_to_world(
     wide_xs = materialize_lattice_lines(idx_x, dx, ix0, k_ref - pad_c, k_ref + target_cx + pad_c)
     wide_ys = materialize_lattice_lines(idx_y, dy, iy0, m_ref - pad_c, m_ref + target_cy + pad_c)
     wide_cg = ChunkGrid(tuple(wide_xs), tuple(wide_ys), dx, dy, cs)
-    rect4, val4 = rectify_to_square_chunks(bgr, wide_cg, cell_px=4, valid_mask=valid_mask)
+
+    # 先中值滤除 16×16 荧光绿区块线，防止网格线伪梯度干扰海面采样与结构边互相关。
+    gmask_dil = cv2.dilate(gmask.astype(np.uint8), np.ones((3, 3), dtype=np.uint8)) > 0
+    bgr_clean = np.where(gmask_dil[:, :, None], cv2.medianBlur(bgr, 5), bgr)
+    rect4, val4 = rectify_to_square_chunks(bgr_clean, wide_cg, cell_px=4, valid_mask=valid_mask)
     cell_bgr = cv2.resize(rect4, (wide_cg.cells_x, wide_cg.cells_y), interpolation=cv2.INTER_AREA)
     cell_val = cv2.resize(val4, (wide_cg.cells_x, wide_cg.cells_y), interpolation=cv2.INTER_NEAREST) > 0
 
@@ -106,11 +110,25 @@ def align_chunk_grid_to_world(
     grad4 = np.hypot(cv2.Sobel(gray4, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(gray4, cv2.CV_32F, 0, 1, ksize=3))
     grad_cell = cv2.resize(grad4, (wide_cg.cells_x, wide_cg.cells_y), interpolation=cv2.INTER_AREA)
     p95 = float(np.percentile(grad_cell[cell_val], 95)) if np.any(cell_val) else 1.0
-    grad_norm = np.where(cell_val, grad_cell / max(1e-6, p95), 0.0)
+    grad_norm = np.where(cell_val, np.clip(grad_cell / max(1e-6, p95), 0.0, 1.5), 0.0)
 
-    hsv = cv2.cvtColor(cell_bgr, cv2.COLOR_BGR2HSV)
-    bf, gf, rf = cell_bgr[:, :, 0].astype(np.float32), cell_bgr[:, :, 1].astype(np.float32), cell_bgr[:, :, 2].astype(np.float32)
-    vis_water = (hsv[:, :, 0] >= 75) & (hsv[:, :, 0] <= 128) & (hsv[:, :, 1] >= 45) & ((bf + gf) > 2.15 * rf) & (hsv[:, :, 2] <= 210)
+    # 光照无关的自适应海面分割：从有效画布外围低梯度海面环带提取当前时段（正午/黄昏/夜晚）真实海面 Lab 色。
+    inner_val = cv2.erode(cell_val.astype(np.uint8), np.ones((13, 13), dtype=np.uint8)) > 0
+    rim_mask = cell_val & (~inner_val)
+    if np.any(rim_mask):
+        rim_grad_q65 = float(np.percentile(grad_norm[rim_mask], 65))
+        flat_rim = rim_mask & (grad_norm <= max(0.18, rim_grad_q65))
+        if not np.any(flat_rim):
+            flat_rim = rim_mask
+        cell_lab = cv2.cvtColor(cell_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+        sea_lab = np.median(cell_lab[flat_rim], axis=0)
+        lab_dist = np.linalg.norm(cell_lab - sea_lab[None, None, :], axis=2)
+        rim_d75 = float(np.percentile(lab_dist[flat_rim], 75))
+        sea_thr = max(14.0, min(30.0, rim_d75 * 1.45 + 6.0))
+        vis_water = (lab_dist <= sea_thr) & (grad_norm <= 0.35)
+    else:
+        hsv = cv2.cvtColor(cell_bgr, cv2.COLOR_BGR2HSV)
+        vis_water = (hsv[:, :, 0] >= 60) & (hsv[:, :, 0] <= 132) & (hsv[:, :, 1] >= 40) & (grad_norm <= 0.35)
     vis_land = cell_val & (~vis_water)
 
     # 构建缓存世界栅格的陆地轮廓与悬崖/河岸/海岸结构边。
@@ -135,6 +153,22 @@ def align_chunk_grid_to_world(
     for lname in ("Cliff", "RiverBank", "Fishing", "Farmland"):
         if lname in layers:
             gt_struct |= layers[lname].mask
+    non_struct = ~gt_struct
+
+    def _window_alignment_score(r0: int, c0: int) -> float:
+        v_sub = cell_val[r0 : r0 + gh, c0 : c0 + gw]
+        cov = float(np.mean(v_sub))
+        if cov < 0.45:
+            return -1.0
+        l_sub = vis_land[r0 : r0 + gh, c0 : c0 + gw]
+        # 严格对完整 gt_island 计算全岛 IoU（禁止用 `& v_sub` 截断真值，防止靠越界裁掉海面作弊偏移）。
+        inter = int(np.logical_and(l_sub, gt_island).sum())
+        union = int(np.logical_or(l_sub, gt_island).sum())
+        iou = inter / max(1, union)
+        g_sub = grad_norm[r0 : r0 + gh, c0 : c0 + gw]
+        edge_pos = float(g_sub[gt_struct].mean()) if np.any(gt_struct) else 0.0
+        edge_neg = float(g_sub[non_struct].mean()) if np.any(non_struct) else 0.0
+        return iou + 0.35 * (edge_pos - edge_neg) + 0.15 * cov
 
     gh, gw = world.grid.height, world.grid.width
     best_score = -1.0
@@ -147,17 +181,7 @@ def align_chunk_grid_to_world(
             r0 = (pad_c + dm) * cs
             if r0 < 0 or r0 + gh > wide_cg.cells_y:
                 continue
-            v_sub = cell_val[r0 : r0 + gh, c0 : c0 + gw]
-            if float(np.mean(v_sub)) < 0.45:
-                continue
-            l_sub = vis_land[r0 : r0 + gh, c0 : c0 + gw]
-            g_isl = gt_island & v_sub
-            inter = int(np.logical_and(l_sub, g_isl).sum())
-            union = int(np.logical_or(l_sub, g_isl).sum())
-            iou = inter / max(1, union)
-            st_mask = gt_struct & v_sub
-            edge_e = float(grad_norm[r0 : r0 + gh, c0 : c0 + gw][st_mask].mean()) if np.any(st_mask) else 0.0
-            score = iou + 0.25 * edge_e
+            score = _window_alignment_score(r0, c0)
             if score > best_score:
                 best_score = score
                 best_dk, best_dm = dk, dm
@@ -178,13 +202,7 @@ def align_chunk_grid_to_world(
             r0 = win_r0 + dr
             if r0 < 0 or r0 + gh > wide_cg.cells_y:
                 continue
-            v_sub = cell_val[r0 : r0 + gh, c0 : c0 + gw]
-            l_sub = vis_land[r0 : r0 + gh, c0 : c0 + gw]
-            g_isl = gt_island & v_sub
-            iou = int(np.logical_and(l_sub, g_isl).sum()) / max(1, int(np.logical_or(l_sub, g_isl).sum()))
-            st_mask = gt_struct & v_sub
-            edge_e = float(grad_norm[r0 : r0 + gh, c0 : c0 + gw][st_mask].mean()) if np.any(st_mask) else 0.0
-            sc = iou + 0.25 * edge_e
+            sc = _window_alignment_score(r0, c0)
             if sc > best_sub_score:
                 best_sub_score = sc
                 res_dc, res_dr = dc, dr

@@ -9,6 +9,7 @@ from dataclasses import replace
 import datetime as _dt
 from pathlib import Path
 from typing import Any, Callable
+import zlib
 
 import cv2
 import numpy as np
@@ -145,12 +146,13 @@ def attach_terrain(
             f"navmesh 外虚空 {counts['unmapped']}），可走 {counts['walkable_before']} -> {counts['walkable_after']}"
         )
     walkable = np.isfinite(grid.cost)
+    walk_crc = zlib.crc32(np.packbits(np.ascontiguousarray(walkable).reshape(-1)).tobytes()) & 0xFFFFFFFF
     cell_m = float(cell_meters)
-    key = f"{getattr(world, 'prefix', '')}:{grid.shape}:{cell_m:.4f}"
+    key = f"{getattr(world, 'prefix', '')}:{grid.shape}:{cell_m:.4f}:{walk_crc:08x}"
     if nav_path is not None:
         try:
             st = Path(nav_path).stat()
-            key = f"{nav_path}:{int(st.st_mtime)}:{st.st_size}:{grid.shape}:{cell_m:.4f}"
+            key = f"{nav_path}:{int(st.st_mtime)}:{st.st_size}:{grid.shape}:{cell_m:.4f}:{walk_crc:08x}"
         except OSError:
             pass
     try:

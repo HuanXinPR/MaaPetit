@@ -157,3 +157,51 @@ def test_minimap_goto_plans_logs_and_arrives(tmp_path: Path, monkeypatch) -> Non
     assert any("[路线规划]" in m for m in logs)
     assert any("[路线明细]" in m for m in logs)
     assert any("[定点到达]" in m for m in logs)
+
+
+def test_align_chunk_grid_lighting_invariant_sunset_sea() -> None:
+    from maapetit.agent.navigation.flat_map import detect_chunk_grid
+    from maapetit.agent.navigation.game_cache_map import align_chunk_grid_to_world
+
+    # 6x5 区块 = 96x80 格，模拟黄昏暖光海面 BGR=(76,101,64) [HSV H=70 < 75] 与暖色雪陆 BGR=(63,160,195)。
+    cx, cy, cs = 6, 5, 16
+    gw, gh = cx * cs, cy * cs
+    step_x, step_y = 200, 180
+    ox, oy = 40, 30
+    img = np.full((oy + cy * step_y + 30, ox + cx * step_x - 35, 3), (76, 101, 64), dtype=np.uint8)
+
+    open_mask = np.zeros((gh, gw), dtype=bool)
+    open_mask[16:64, 18:76] = True
+    # 绘入黄昏陆地像素
+    px0 = int(round(ox + (18 / cs) * step_x))
+    px1 = int(round(ox + (76 / cs) * step_x))
+    py0 = int(round(oy + (16 / cs) * step_y))
+    py1 = int(round(oy + (64 / cs) * step_y))
+    img[py0:py1, px0:px1] = (63, 160, 195)
+
+    # 绘入 M 图 16x16 荧光绿网格线（东侧最末一条落在画布外，模拟第 13 列相机止点）
+    for k in range(cx):
+        x = ox + k * step_x
+        if 0 <= x < img.shape[1]:
+            img[:, max(0, x - 1) : min(img.shape[1], x + 2)] = (60, 235, 110)
+    for m in range(cy + 1):
+        y = oy + m * step_y
+        if 0 <= y < img.shape[0]:
+            img[max(0, y - 1) : min(img.shape[0], y + 2), :] = (60, 235, 110)
+
+    wg = WorldGrid(gx_min=320, gz_min=128, width=gw, height=gh, meters_per_cell=0.6)
+    nav_h = np.where(open_mask, 1.2, np.nan).astype(np.float32)
+    nav_cov = np.where(open_mask, 1.0, 0.0).astype(np.float32)
+    world = SimpleNamespace(
+        grid=wg,
+        nav=SimpleNamespace(height=nav_h, coverage=nav_cov),
+        layers={"OpenArea": SimpleNamespace(mask=open_mask)},
+    )
+    base_cg = detect_chunk_grid(img)
+    assert base_cg is not None
+    aligned, (res_dc, res_dr), score = align_chunk_grid_to_world(img, base_cg, world)
+    assert aligned.chunks_x == cx and aligned.chunks_y == cy
+    assert abs(aligned.x_lines[0] - ox) <= 6.0
+    assert abs(aligned.y_lines[0] - oy) <= 6.0
+    assert abs(res_dc) <= 1 and abs(res_dr) <= 1
+    assert score > 0.70
