@@ -11,7 +11,7 @@ from pathlib import Path
 import time
 from typing import Any
 
-from maapetit.agent.file_io import write_json
+from maapetit.agent.file_io import read_json, write_json
 
 from .island_cache import IslandCacheStore
 
@@ -26,6 +26,38 @@ def default_minimap_state_path(cache_root: Path | str | None = None) -> Path:
     else:
         base = Path(cache_root)
     return base / "runtime" / "minimap_state.json"
+
+
+def default_minimap_nav_target_path(cache_root: Path | str | None = None) -> Path:
+    """返回悬浮小地图定点寻路指令文件路径（默认 `<repo>/cache/runtime/minimap_nav_target.json`）。"""
+    if cache_root is None:
+        from maapetit.paths import app_root
+        base = app_root() / "cache"
+    else:
+        base = Path(cache_root)
+    return base / "runtime" / "minimap_nav_target.json"
+
+
+def read_minimap_nav_target(cache_root: Path | str | None = None) -> dict[str, Any] | None:
+    """读取最新的小地图点击定点目标 `{seq, island_id, x, y}`；文件不存在或格式非法时返回 None。"""
+    path = default_minimap_nav_target_path(cache_root)
+    if not path.is_file():
+        return None
+    raw = read_json(path)
+    if not isinstance(raw, dict):
+        return None
+    try:
+        x = float(raw["x"])
+        y = float(raw["y"])
+        seq = int(raw.get("seq", 0) or 0)
+    except (KeyError, TypeError, ValueError):
+        return None
+    return {
+        "seq": seq,
+        "island_id": str(raw.get("island_id") or "").strip(),
+        "x": x,
+        "y": y,
+    }
 
 
 def _serialize_pose(pose: Any | None) -> dict[str, Any] | None:
@@ -180,6 +212,7 @@ class MinimapStatePublisher:
         current_path: Any = (),
         remaining_route_ids: Sequence[str] = (),
         current_target_id: str | None = None,
+        target_xy: Sequence[float] | None = None,
         progress: dict[str, Any] | None = None,
         trees: Sequence[Any] = (),
         overrides_revision: int = 0,
@@ -198,6 +231,11 @@ class MinimapStatePublisher:
         ):
             return False
 
+        ser_target = (
+            [round(float(target_xy[0]), 2), round(float(target_xy[1]), 2)]
+            if (target_xy is not None and len(target_xy) >= 2)
+            else None
+        )
         payload: dict[str, Any] = {
             "schema_version": MINIMAP_SCHEMA_VERSION,
             "updated_at_ms": int(self._wall_ms()),
@@ -214,6 +252,7 @@ class MinimapStatePublisher:
             "current_path": _serialize_path(current_path),
             "remaining_route_ids": [str(rid) for rid in remaining_route_ids],
             "current_target_id": str(current_target_id) if current_target_id else None,
+            "target_xy": ser_target,
             "progress": _serialize_progress(progress),
             "trees": _serialize_trees(trees),
             "overrides_revision": max(0, int(overrides_revision)),
@@ -255,6 +294,7 @@ class MinimapStatePublisher:
             base["status_text"] = str(status_text)
         base["current_path"] = []
         base["current_target_id"] = None
+        base["target_xy"] = None
         write_json(self.state_path, base)
         self._last_write_t = float(self._clock())
         self._last_phase = str(phase)
@@ -284,6 +324,8 @@ def poll_overrides_if_changed(
 __all__ = [
     "MINIMAP_SCHEMA_VERSION",
     "MinimapStatePublisher",
+    "default_minimap_nav_target_path",
     "default_minimap_state_path",
     "poll_overrides_if_changed",
+    "read_minimap_nav_target",
 ]

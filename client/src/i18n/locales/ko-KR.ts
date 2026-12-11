@@ -2199,6 +2199,8 @@ export default {
     viewOverview: '섬 전체 보기로 전환',
     badgeFollow: '추적',
     badgeOverview: '전체',
+    toolNavigate: '지점 길찾기 테스트 (클릭한 위치로 경로 계획 및 이동)',
+    navDispatched: '목표 지점 전송됨',
     toolToggle: '나무 클릭으로 제외 / 복원',
     toolIncludeRect: '벌목 포함 영역 드래그',
     toolExcludeRect: '벌목 제외 영역 드래그',

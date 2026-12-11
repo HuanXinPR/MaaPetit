@@ -2213,6 +2213,8 @@ export default {
     viewOverview: '島全体オーバービューに切替',
     badgeFollow: '追従',
     badgeOverview: '全体',
+    toolNavigate: '地点指定ナビテスト（クリックした場所へ経路計画・移動）',
+    navDispatched: '目的地を送信しました',
     toolToggle: '木をクリックして除外／復元',
     toolIncludeRect: '伐採対象エリアを枠指定',
     toolExcludeRect: '除外エリアを枠指定',

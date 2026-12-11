@@ -636,12 +636,44 @@ pub fn list_cached_islands() -> Result<Vec<IslandSummary>, String> {
                 if t.get("species").and_then(Value::as_str) == Some("fruit") { fruit += 1; } else { plain += 1; }
             }
         }
+        let res_px = meta
+            .get("tile_px")
+            .and_then(Value::as_f64)
+            .or_else(|| meta.get("grid_resolution_px").and_then(Value::as_f64))
+            .unwrap_or(10.0);
+        let cg = meta.get("chunk_grid");
+        let inferred_w = cg
+            .and_then(|g| g.get("cells_x"))
+            .and_then(Value::as_u64)
+            .map(|cx| (cx as f64 * res_px).round() as u32)
+            .filter(|v| *v > 0);
+        let inferred_h = cg
+            .and_then(|g| g.get("cells_y"))
+            .and_then(Value::as_u64)
+            .map(|cy| (cy as f64 * res_px).round() as u32)
+            .filter(|v| *v > 0);
+        let pano_w = meta
+            .get("pano_w")
+            .and_then(Value::as_u64)
+            .map(|v| v as u32)
+            .filter(|v| *v > 0)
+            .or(inferred_w)
+            .or_else(|| meta.get("canvas_w").and_then(Value::as_u64).map(|v| v as u32))
+            .unwrap_or(0);
+        let pano_h = meta
+            .get("pano_h")
+            .and_then(Value::as_u64)
+            .map(|v| v as u32)
+            .filter(|v| *v > 0)
+            .or(inferred_h)
+            .or_else(|| meta.get("canvas_h").and_then(Value::as_u64).map(|v| v as u32))
+            .unwrap_or(0);
         items.push(IslandSummary {
             island_id: name.to_string(),
             planet_name: meta.get("planet_name").and_then(Value::as_str).unwrap_or(name).to_string(),
-            pano_w: meta.get("canvas_w").and_then(Value::as_u64).unwrap_or(0) as u32,
-            pano_h: meta.get("canvas_h").and_then(Value::as_u64).unwrap_or(0) as u32,
-            tile_px: meta.get("tile_px").and_then(Value::as_f64).unwrap_or(10.0),
+            pano_w,
+            pano_h,
+            tile_px: res_px,
             tree_count: total, fruit_count: fruit, plain_count: plain,
             updated_at: meta.get("updated_at").or_else(|| meta.get("built_at")).and_then(Value::as_str).unwrap_or("").to_string(),
         });
@@ -696,4 +728,40 @@ pub fn save_minimap_overrides(app: AppHandle, island_id: String, patch: MinimapO
     write_atomic(&path, payload.as_bytes()).map_err(|e| format!("原子写入 user_overrides.json 失败: {e}"))?;
     let _ = app.emit_to(MINIMAP_WINDOW_LABEL, "minimap:overrides-updated", json!({ "island_id": island_id, "overrides": merged }));
     Ok(merged)
+}
+
+#[tauri::command]
+pub fn request_minimap_navigate(
+    app: AppHandle,
+    state: State<'_, Arc<MinimapState>>,
+    island_id: String,
+    x: f64,
+    y: f64,
+) -> Result<Value, String> {
+    let valid_id = validate_island_id(&island_id)?;
+    if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 {
+        return Err("目标坐标非法。".into());
+    }
+    let dir = get_exe_directory()?.join("cache").join("runtime");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建运行时缓存目录失败: {e}"))?;
+    let seq = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let payload = json!({
+        "seq": seq,
+        "island_id": valid_id,
+        "x": (x * 100.0).round() / 100.0,
+        "y": (y * 100.0).round() / 100.0,
+    });
+    let mut text = serde_json::to_string_pretty(&payload).map_err(|e| format!("序列化目标坐标失败: {e}"))?;
+    text.push('\n');
+    let out_path = dir.join("minimap_nav_target.json");
+    write_atomic(&out_path, text.as_bytes()).map_err(|e| format!("原子写入定点目标失败: {e}"))?;
+    state.inner().watcher_rescan.store(true, Ordering::SeqCst);
+    ensure_watcher_started(&app, state.inner());
+    let _ = app.emit_to("main", "minimap:navigate-requested", &payload);
+    let _ = app.emit_to(MINIMAP_WINDOW_LABEL, "minimap:navigate-requested", &payload);
+    log::info!("已下发小地图定点寻路指令: island={}, xy=({:.1}, {:.1}), seq={}", valid_id, x, y, seq);
+    Ok(payload)
 }

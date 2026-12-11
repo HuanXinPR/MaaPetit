@@ -2174,6 +2174,8 @@ export default {
     viewOverview: '切換全島總覽',
     badgeFollow: '跟隨',
     badgeOverview: '總覽',
+    toolNavigate: '定點尋路測試（點擊任意位置自動規劃路線並前往）',
+    navDispatched: '已下發定點尋路',
     toolToggle: '點選排除／恢復單棵樹',
     toolIncludeRect: '框選僅砍區域',
     toolExcludeRect: '框選排除區域',

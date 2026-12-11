@@ -25,6 +25,7 @@ export interface MinimapRenderInput {
   currentPath: MinimapWaypoint[];
   remainingRouteIds: string[];
   currentTargetId: string | null;
+  targetPoint?: [number, number] | null;
   draftRect: { kind: 'include' | 'exclude'; rect: RectTuple } | null;
   pulsePhase: number;
 }
@@ -297,12 +298,62 @@ function drawPlayerPose(ctx: CanvasRenderingContext2D, pose: MinimapPose, vp: Vi
   ctx.restore();
 }
 
+function drawTargetPin(
+  ctx: CanvasRenderingContext2D,
+  pt: [number, number],
+  vp: ViewportTransform,
+  pulsePhase: number,
+): void {
+  const [sx, sy] = worldToScreen(pt[0], pt[1], vp);
+  const pulse = 7.5 + Math.sin(pulsePhase * 1.4) * 2.8;
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(sx, sy, pulse + 3.0, 0, Math.PI * 2);
+  ctx.strokeStyle = 'rgba(16, 185, 129, 0.45)';
+  ctx.lineWidth = 1.6;
+  ctx.stroke();
+
+  ctx.beginPath();
+  ctx.arc(sx, sy, pulse, 0, Math.PI * 2);
+  ctx.strokeStyle = 'rgba(56, 189, 248, 0.96)';
+  ctx.lineWidth = 2.0;
+  ctx.stroke();
+
+  // 准星十字线
+  ctx.strokeStyle = 'rgba(15, 23, 42, 0.88)';
+  ctx.lineWidth = 3.0;
+  ctx.beginPath();
+  ctx.moveTo(sx - 9, sy);
+  ctx.lineTo(sx + 9, sy);
+  ctx.moveTo(sx, sy - 9);
+  ctx.lineTo(sx, sy + 9);
+  ctx.stroke();
+
+  ctx.strokeStyle = '#38bdf8';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(sx - 9, sy);
+  ctx.lineTo(sx + 9, sy);
+  ctx.moveTo(sx, sy - 9);
+  ctx.lineTo(sx, sy + 9);
+  ctx.stroke();
+
+  ctx.beginPath();
+  ctx.arc(sx, sy, 3.2, 0, Math.PI * 2);
+  ctx.fillStyle = '#34d399';
+  ctx.fill();
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 1.1;
+  ctx.stroke();
+  ctx.restore();
+}
+
 /** 渲染单帧悬浮小地图并返回当前视口变换（供点击/框选命中测试复用）。 */
 export function renderMinimapCanvas(input: MinimapRenderInput): ViewportTransform {
   const {
     ctx, cssW, cssH, dpr, panoImg, worldW, worldH, viewMode, zoom,
     displayPose, trees, overrides, currentPath, remainingRouteIds,
-    currentTargetId, draftRect, pulsePhase,
+    currentTargetId, targetPoint, draftRect, pulsePhase,
   } = input;
 
   ctx.save();
@@ -383,6 +434,10 @@ export function renderMinimapCanvas(input: MinimapRenderInput): ViewportTransfor
   for (const t of trees) {
     const eff = resolveEffectiveState(t, currentTargetId, excludedSet, forcedSet, fpSet);
     drawTreeMarker(ctx, t, eff, vp, pulsePhase);
+  }
+
+  if (targetPoint) {
+    drawTargetPin(ctx, targetPoint, vp, pulsePhase);
   }
 
   if (displayPose) {

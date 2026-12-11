@@ -4,7 +4,7 @@ import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
 import { emitTo, listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { AppWindow, Camera, Compass, Eye, Layers, Lock, Maximize2, MousePointerClick, Shield, SquareDashed, SquareX, Trash2, X } from 'lucide-react';
+import { AppWindow, Camera, Compass, Eye, Layers, Lock, Maximize2, MousePointerClick, Navigation, Shield, SquareDashed, SquareX, Trash2, X } from 'lucide-react';
 import { pickTreeAtScreen, renderMinimapCanvas, screenToWorld } from './minimapCanvas';
 import {
   DEFAULT_MINIMAP_SETTINGS,
@@ -69,6 +69,7 @@ export const MinimapOverlay: React.FC = () => {
   const [previewTrees, setPreviewTrees] = useState<MinimapTreeItem[]>([]);
   const [overrides, setOverrides] = useState<MinimapOverrides>(EMPTY_OVERRIDES);
   const [draftRect, setDraftRect] = useState<{ kind: 'include' | 'exclude'; rect: RectTuple } | null>(null);
+  const [pendingTarget, setPendingTarget] = useState<[number, number] | null>(null);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -269,11 +270,12 @@ export const MinimapOverlay: React.FC = () => {
       lastDimReloadKeyRef.current = '';
     }
     const dimKey = snapshot.pano_w > 0 && snapshot.pano_h > 0 ? `${activeIslandId}:${snapshot.pano_w}x${snapshot.pano_h}` : '';
-    const dimMismatch = Boolean(
-      curImg && dimKey && (curImg.naturalWidth !== snapshot.pano_w || curImg.naturalHeight !== snapshot.pano_h),
+    const aspectMismatch = Boolean(
+      curImg && dimKey && curImg.naturalHeight > 0 && snapshot.pano_h > 0
+      && Math.abs(curImg.naturalWidth / curImg.naturalHeight - snapshot.pano_w / snapshot.pano_h) > 0.03,
     );
-    // 同一目标尺寸仅触发一次 dimMismatch 重载，防止磁盘图与旧快照尺寸不一致时 10Hz 持续重拉风暴。
-    const shouldDimReload = dimMismatch && lastDimReloadKeyRef.current !== dimKey;
+    // 同一目标尺寸仅触发一次重载（底图预览 pano_preview.jpg 为降采样等比图，仅在宽高比真正改变或 ready 更新时清缓存重载）。
+    const shouldDimReload = aspectMismatch && lastDimReloadKeyRef.current !== dimKey;
     const shouldReload = shouldDimReload || (readyUpdated && (hadPrevReady || imgCacheRef.current.has(activeIslandId) || curImg !== null));
     if (!shouldReload) return;
     if (shouldDimReload) {
@@ -378,15 +380,18 @@ export const MinimapOverlay: React.FC = () => {
         const hasSnapDims = Boolean(snapshot?.island_id === activeIslandId && snapshot.pano_w > 0 && snapshot.pano_h > 0);
         const snapDimKey = hasSnapDims && snapshot ? `${activeIslandId}:${snapshot.pano_w}x${snapshot.pano_h}` : '';
         const dimMismatch = Boolean(
-          panoImg && hasSnapDims && snapshot
-          && (panoImg.naturalWidth !== snapshot.pano_w || panoImg.naturalHeight !== snapshot.pano_h),
+          panoImg && hasSnapDims && snapshot && panoImg.naturalHeight > 0 && snapshot.pano_h > 0
+          && Math.abs(panoImg.naturalWidth / panoImg.naturalHeight - snapshot.pano_w / snapshot.pano_h) > 0.03,
         );
-        // 仅运行态或首次尺寸重载途中隐藏旧图；空闲态重载完成后若磁盘图与旧快照仍不等则直接展示最新磁盘图。
+        // 仅宽高比不匹配的旧图重载途中隐藏；pano_preview.jpg 为等比缩略图，绘制到完整逻辑世界尺寸 [worldW, worldH]。
         const hideStaleImg = dimMismatch && (Boolean(snapshot?.active) || lastDimReloadKeyRef.current !== snapDimKey);
         const drawImg = hideStaleImg ? null : panoImg;
-        const useSnapWorld = hasSnapDims && (Boolean(snapshot?.active) || !drawImg);
-        const worldW = (useSnapWorld ? snapshot!.pano_w : 0) || drawImg?.naturalWidth || activeIslandMeta?.pano_w || 800;
-        const worldH = (useSnapWorld ? snapshot!.pano_h : 0) || drawImg?.naturalHeight || activeIslandMeta?.pano_h || 400;
+        const worldW = (hasSnapDims ? snapshot!.pano_w : 0) || activeIslandMeta?.pano_w || drawImg?.naturalWidth || 800;
+        const worldH = (hasSnapDims ? snapshot!.pano_h : 0) || activeIslandMeta?.pano_h || drawImg?.naturalHeight || 400;
+        const liveTarget: [number, number] | null =
+          (snapshot?.active && snapshot.target_xy && snapshot.target_xy.length >= 2)
+            ? [snapshot.target_xy[0], snapshot.target_xy[1]]
+            : pendingTarget;
         const ctx = canvas.getContext('2d');
         if (ctx) {
           vpRef.current = renderMinimapCanvas({
@@ -396,6 +401,7 @@ export const MinimapOverlay: React.FC = () => {
             currentPath: snapshot?.active ? snapshot.current_path : [],
             remainingRouteIds: snapshot?.active ? snapshot.remaining_route_ids : [],
             currentTargetId: snapshot?.active ? snapshot.current_target_id : null,
+            targetPoint: liveTarget,
             draftRect,
             pulsePhase: ts * 0.006,
           });
@@ -405,7 +411,7 @@ export const MinimapOverlay: React.FC = () => {
     };
     rafId = window.requestAnimationFrame(draw);
     return () => window.cancelAnimationFrame(rafId);
-  }, [panoImg, snapshot, activeIslandId, activeIslandMeta, viewMode, zoom, trees, overrides, draftRect]);
+  }, [panoImg, snapshot, activeIslandId, activeIslandMeta, viewMode, zoom, trees, overrides, draftRect, pendingTarget]);
 
   const applyOverridesPatch = useCallback(
     async (patch: MinimapOverridesPatch) => {
@@ -474,6 +480,23 @@ export const MinimapOverlay: React.FC = () => {
     const rect = e.currentTarget.getBoundingClientRect();
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
+
+    if (tool === 'navigate') {
+      const [rawWx, rawWy] = screenToWorld(sx, sy, vpRef.current);
+      const wx = Math.max(0, Math.min(vpRef.current.worldW - 1, rawWx));
+      const wy = Math.max(0, Math.min(vpRef.current.worldH - 1, rawWy));
+      setPendingTarget([wx, wy]);
+      void invoke('request_minimap_navigate', {
+        islandId: activeIslandId,
+        x: Math.round(wx * 100) / 100,
+        y: Math.round(wy * 100) / 100,
+      })
+        .then(() => {
+          showNotice(`${t('minimap.navDispatched')}: (${Math.round(wx)}, ${Math.round(wy)})`);
+        })
+        .catch(() => {});
+      return;
+    }
 
     if (tool === 'toggle') {
       const hit = pickTreeAtScreen(sx, sy, trees, vpRef.current, 12);
@@ -574,6 +597,13 @@ export const MinimapOverlay: React.FC = () => {
             title={viewMode === 'follow' ? t('minimap.viewOverview') : t('minimap.viewFollow')}
           >
             {viewMode === 'follow' ? <Maximize2 className="w-3 h-3" /> : <Compass className="w-3 h-3" />}
+          </button>
+          <button
+            onClick={() => setTool('navigate')}
+            className={`p-1 rounded ${tool === 'navigate' ? 'bg-cyan-400 text-slate-950' : 'bg-slate-800 hover:bg-slate-700'}`}
+            title={t('minimap.toolNavigate')}
+          >
+            <Navigation className="w-3 h-3" />
           </button>
           <button
             onClick={() => setTool('toggle')}

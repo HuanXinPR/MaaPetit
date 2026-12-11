@@ -71,6 +71,22 @@
         "MapLocate_TargetName",
         "MapLocate_CloseOnFinish"
       ]
+    },
+    {
+      "name": "minimap_goto",
+      "label": "$task.minimap_goto.label",
+      "description": "$task.minimap_goto.description",
+      "group": [
+        "developer"
+      ],
+      "default_check": false,
+      "entry": "MaaPetit_MinimapGoto",
+      "controller": [
+        "petit_windows",
+        "petit_linux_gamescope",
+        "petit_linux_portal"
+      ],
+      "option": []
     }
   ]
 }

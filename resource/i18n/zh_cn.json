@@ -345,5 +345,7 @@
   "option.MapLocate_TargetName.input.target_name.label": "角色名",
   "option.MapLocate_TargetName.input.target_name.description": "留空表示不启用名称过滤，直接定位视野内主角色。",
   "option.MapLocate_CloseOnFinish.label": "定位后关闭大地图",
-  "option.MapLocate_CloseOnFinish.description": "关闭（默认）时保留大地图画面，方便直观核对角色是否已居中；开启后定位结束自动按 M 退出大地图。"
+  "option.MapLocate_CloseOnFinish.description": "关闭（默认）时保留大地图画面，方便直观核对角色是否已居中；开启后定位结束自动按 M 退出大地图。",
+  "task.minimap_goto.label": "小地图定点寻路测试",
+  "task.minimap_goto.description": "在小地图上切换到「定点寻路」工具后点击任意位置，自动定位起点、规划 2.5D 跳跃路线、实时输出路线明细并驱动角色前往目标点（支持途中随时改点热重规划）。"
 }

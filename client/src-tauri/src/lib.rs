@@ -403,6 +403,7 @@ pub fn run() {
             commands::minimap::get_minimap_pano_data_url,
             commands::minimap::get_minimap_overrides,
             commands::minimap::save_minimap_overrides,
+            commands::minimap::request_minimap_navigate,
         ])
         .on_window_event(|window, event| {
             if window.label() != "main" {

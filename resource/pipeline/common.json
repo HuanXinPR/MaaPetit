@@ -308,5 +308,14 @@
       "close_on_finish": false
     },
     "timeout": 120000
+  },
+  "MaaPetit_MinimapGoto": {
+    "recognition": "DirectHit",
+    "action": "Custom",
+    "custom_action": "maapetit.minimap_goto",
+    "custom_action_param": {
+      "standby_sec": 25.0
+    },
+    "timeout": 900000
   }
 }

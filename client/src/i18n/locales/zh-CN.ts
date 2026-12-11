@@ -2190,6 +2190,8 @@ export default {
     viewOverview: '切换全岛总览',
     badgeFollow: '跟随',
     badgeOverview: '总览',
+    toolNavigate: '定点寻路测试（点击任意位置自动规划路线并前往）',
+    navDispatched: '已下发定点寻路',
     toolToggle: '点选排除 / 恢复单棵树',
     toolIncludeRect: '框选仅砍区域',
     toolExcludeRect: '框选排除区域',

@@ -345,5 +345,7 @@
   "option.MapLocate_TargetName.input.target_name.label": "Player Name",
   "option.MapLocate_TargetName.input.target_name.description": "Leave empty to skip name filtering and locate the primary player automatically.",
   "option.MapLocate_CloseOnFinish.label": "Close Map on Finish",
-  "option.MapLocate_CloseOnFinish.description": "When off (default), keeps the M-map open so you can visually verify centering; when on, presses M to close the map after locating."
+  "option.MapLocate_CloseOnFinish.description": "When off (default), keeps the M-map open so you can visually verify centering; when on, presses M to close the map after locating.",
+  "task.minimap_goto.label": "Minimap Point-to-Point Navigation Test",
+  "task.minimap_goto.description": "Click any target on the Minimap using the Point-to-Point Navigation tool to locate the player, plan a 2.5D jump-aware A* path, stream real-time route logs, and walk there (supports live mid-walk re-targeting)."
 }

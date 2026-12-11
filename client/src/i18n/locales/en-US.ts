@@ -2250,6 +2250,8 @@ export default {
     viewOverview: 'Switch to full-island overview',
     badgeFollow: 'Follow',
     badgeOverview: 'Overview',
+    toolNavigate: 'Point-to-point navigation test (click anywhere to plan route & walk)',
+    navDispatched: 'Target dispatched',
     toolToggle: 'Click tree to exclude / restore',
     toolIncludeRect: 'Draw include-only rectangle',
     toolExcludeRect: 'Draw exclude rectangle',

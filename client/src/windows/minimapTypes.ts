@@ -4,7 +4,7 @@ export type MinimapViewMode = 'follow' | 'overview';
 
 export type MinimapWindowMode = 'overlay' | 'windowed';
 
-export type MinimapEditTool = 'toggle' | 'include_rect' | 'exclude_rect';
+export type MinimapEditTool = 'navigate' | 'toggle' | 'include_rect' | 'exclude_rect';
 
 export type MinimapTreeState =
   | 'pending'
@@ -101,6 +101,7 @@ export interface MinimapSnapshot {
   current_path: MinimapWaypoint[];
   remaining_route_ids: string[];
   current_target_id: string | null;
+  target_xy?: [number, number] | null;
   progress: MinimapProgress;
   trees: MinimapTreeItem[];
   overrides_revision: number;

@@ -1757,6 +1757,7 @@ function App() {
     if (!isTauri()) return;
     let alive = true;
     let unlistenPrefs: (() => void) | null = null;
+    let unlistenNav: (() => void) | null = null;
     void import('@tauri-apps/api/event').then(async ({ listen }) => {
       const fn = await listen<Record<string, unknown>>('minimap:prefs-changed', (event) => {
         if (!alive || !event.payload || typeof event.payload !== 'object') return;
@@ -1774,10 +1775,20 @@ function App() {
       });
       if (alive) unlistenPrefs = fn;
       else fn();
+
+      const fnNav = await listen<Record<string, unknown>>('minimap:navigate-requested', () => {
+        if (!alive) return;
+        void import('@/services/minimapNavService').then(({ startMinimapNavigation }) => {
+          void startMinimapNavigation();
+        });
+      });
+      if (alive) unlistenNav = fnNav;
+      else fnNav();
     });
     return () => {
       alive = false;
       if (unlistenPrefs) unlistenPrefs();
+      if (unlistenNav) unlistenNav();
     };
   }, []);
 
