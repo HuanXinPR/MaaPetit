@@ -22,7 +22,7 @@ from maapetit.agent.navigation.jump_edges import DEGRADE_NOTE, build_grid_terrai
 from maapetit.agent.navigation.map_objects import MapObjectDetector, MapObjectResult
 from maapetit.agent.navigation.map_rectify import build_island_id, compute_center_dhash, match_existing_island_id
 from maapetit.agent.navigation.terrain_cost import (
-    HardMaskConfig, TERRAIN_BRIDGE, TERRAIN_CLIFF_1, TERRAIN_FLAT,
+    HardMaskConfig, TERRAIN_BRIDGE, TERRAIN_BUILDING, TERRAIN_CLIFF_1, TERRAIN_FLAT,
     TERRAIN_RIVER_NARROW, TERRAIN_TREE_TRUNK, TERRAIN_WATER_DEEP, apply_hard_mask,
 )
 from maapetit.agent.navigation.weighted_grid import build_weighted_grid_from_panorama, decode_building_mask
@@ -41,20 +41,133 @@ def resolve_flat_map_dir(store: IslandCacheStore, raw: str | Path | None) -> Pat
     return store.root / "flat_map"
 
 
+def _compute_island_interior_mask(layers: dict[str, Any], nav_cov: np.ndarray, nav_h: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """区分岛屿陆地内包络 `inland_mask` 与外部连通海洋/大型水系 `water_body_mask`。
+
+    防止码头边海面夕阳阴影（`nav_cov=0` 的海面）被当成 3D 建筑孔洞，也防止陆地内部家具/悬崖微缝
+    被标成 `TERRAIN_WATER_DEEP`（半透明蓝水格）。
+    """
+    gh, gw = nav_cov.shape
+    sea_m = layers["SeaCatchingArea"].mask if "SeaCatchingArea" in layers else np.zeros((gh, gw), dtype=bool)
+    fish_m = layers["Fishing"].mask if "Fishing" in layers else np.zeros((gh, gw), dtype=bool)
+    dry_land = np.zeros((gh, gw), dtype=bool)
+    for lname in ("OpenArea", "Beach", "RiverBank", "Farmland", "Cliff"):
+        if lname in layers:
+            dry_land |= layers[lname].mask
+    solid_land = dry_land | ((nav_cov >= 0.22) & np.isfinite(nav_h) & (~sea_m) & (~fish_m))
+
+    # 从四边外海 floodFill 标记外部连通海洋，被陆地围合的内部建筑/障碍孔洞保留在 inland_mask 内。
+    pad = np.ones((gh + 2, gw + 2), dtype=np.uint8)
+    pad[1:-1, 1:-1] = (~solid_land).astype(np.uint8)
+    cv2.floodFill(pad, np.zeros((gh + 4, gw + 4), dtype=np.uint8), (0, 0), 2)
+    ext_ocean = pad[1:-1, 1:-1] == 2
+
+    # 内陆水体 = 钓鱼池塘层 + 面积 >= 18 格且非干地层的河道/水湾无网格区（排除家具/树隙等零星 1~6 格碰撞洞）。
+    raw_unwalk = (~solid_land) & (~ext_ocean)
+    river_like = np.zeros((gh, gw), dtype=bool)
+    if np.any(raw_unwalk):
+        n_cc, lbl, st, _ = cv2.connectedComponentsWithStats(raw_unwalk.astype(np.uint8), connectivity=8)
+        rb_m = layers["RiverBank"].mask if "RiverBank" in layers else np.zeros((gh, gw), dtype=bool)
+        rb_near = cv2.dilate(rb_m.astype(np.uint8), np.ones((3, 3), dtype=np.uint8)) > 0 if np.any(rb_m) else rb_m
+        for k in range(1, n_cc):
+            area = int(st[k, cv2.CC_STAT_AREA])
+            comp = lbl == k
+            if area >= 22 and np.any(comp & rb_near):
+                river_like |= comp
+    water_body = ext_ocean | fish_m | river_like | (sea_m & (~dry_land))
+    inland = (~ext_ocean) & (~fish_m) & (~river_like) & (~(sea_m & (~dry_land)))
+    return inland, water_body
+
+
+def _encode_mask_runs(mask: np.ndarray) -> list[int]:
+    """将二维布尔掩膜压缩为一维游程 `[start_idx, length, ...]`，便于无损存入 `grid.meta` JSON。"""
+    flat = np.asarray(mask, dtype=bool).reshape(-1)
+    if not np.any(flat):
+        return []
+    padded = np.concatenate(([False], flat, [False]))
+    diffs = np.diff(padded.astype(np.int8))
+    starts = np.where(diffs == 1)[0]
+    ends = np.where(diffs == -1)[0]
+    runs: list[int] = []
+    for s, e in zip(starts.tolist(), ends.tolist()):
+        runs.extend((int(s), int(e - s)))
+    return runs
+
+
+def decode_mask_runs(runs: Any, shape: tuple[int, int]) -> np.ndarray:
+    """从 `grid.meta` 的一维游程列表还原二维布尔掩膜。"""
+    gh, gw = int(shape[0]), int(shape[1])
+    total = gh * gw
+    flat = np.zeros(total, dtype=bool)
+    if isinstance(runs, (list, tuple)):
+        for idx in range(0, len(runs) - 1, 2):
+            try:
+                s = max(0, int(runs[idx]))
+                ln = max(0, int(runs[idx + 1]))
+            except (TypeError, ValueError):
+                continue
+            if s < total and ln > 0:
+                flat[s : min(total, s + ln)] = True
+    return flat.reshape((gh, gw))
+
+
+def compute_coastal_dock_mask(
+    layers: dict[str, Any], nav_cov: np.ndarray, nav_h: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """从 BTID + NVDB 提取外伸海面架空码头/栈桥掩膜 `dock_mask` 与陆地层外侧海区 `ext_outside_dry`。
+
+    判据（实测对齐 `2_10000040` 南部机场码头 310 格与 `2_10000031` 西/南双栈桥）：
+    - 伸出 BTID 干地层闭运算外包络、不属于 `SeaCatchingArea` 浅滩层、且 `nav_h >= -0.05m` 的架空导航网格为码头主体；
+    - 连带并入与码头主体紧邻（3 格内）的 `Beach` 引桥斜坡格（`nav_h >= 0.12m`），使巡海路线从引桥根部平滑绕过。
+    """
+    gh, gw = nav_cov.shape
+    nav_walk = (nav_cov >= 0.20) & np.isfinite(nav_h)
+    dry_btid = np.zeros((gh, gw), dtype=bool)
+    for lname in ("Beach", "OpenArea", "Cliff", "RiverBank", "Farmland"):
+        if lname in layers:
+            dry_btid |= layers[lname].mask
+    if not np.any(dry_btid):
+        return np.zeros((gh, gw), dtype=bool), np.zeros((gh, gw), dtype=bool)
+
+    dry_closed = cv2.morphologyEx(dry_btid.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((7, 7), dtype=np.uint8)) > 0
+    pad = np.ones((gh + 2, gw + 2), dtype=np.uint8)
+    pad[1:-1, 1:-1] = (~dry_closed).astype(np.uint8)
+    cv2.floodFill(pad, np.zeros((gh + 4, gw + 4), dtype=np.uint8), (0, 0), 2)
+    ext_outside_dry = pad[1:-1, 1:-1] == 2
+
+    sea_m = layers["SeaCatchingArea"].mask if "SeaCatchingArea" in layers else np.zeros((gh, gw), dtype=bool)
+    dock_core = nav_walk & ext_outside_dry & (~sea_m) & (nav_h >= -0.05)
+    if not np.any(dock_core):
+        return np.zeros((gh, gw), dtype=bool), ext_outside_dry
+
+    dock_near = cv2.dilate(dock_core.astype(np.uint8), np.ones((7, 7), dtype=np.uint8)) > 0
+    beach_m = layers["Beach"].mask if "Beach" in layers else np.zeros((gh, gw), dtype=bool)
+    raw_dock = dock_core | (nav_walk & beach_m & (nav_h >= 0.12) & dock_near)
+    n_cc, lbl, st, _ = cv2.connectedComponentsWithStats(raw_dock.astype(np.uint8), connectivity=8)
+    dock_mask = np.zeros((gh, gw), dtype=bool)
+    for k in range(1, n_cc):
+        if int(st[k, cv2.CC_STAT_AREA]) >= 16:
+            dock_mask |= lbl == k
+    return dock_mask, ext_outside_dry
+
+
 def filter_buildings_by_nav_world(
     obj_result: MapObjectResult, world: Any, resolution_px: int,
 ) -> MapObjectResult:
-    """在 1:1 区块对齐的世界栅格上，用 Unity 3D 烘焙的 NVDB 碰撞孔洞过滤 2D 误检假建筑（雪地露草、木码头、彩色广场）。"""
+    """在 1:1 区块对齐的世界栅格上，用 Unity 3D 烘焙的内陆 NVDB 碰撞孔洞过滤 2D 误检假建筑（雪地露草、木码头、海面夕阳阴影）。"""
     nav = getattr(world, "nav", None)
     wgrid = getattr(world, "grid", None)
     if nav is None or wgrid is None or not obj_result.buildings or resolution_px <= 0:
         return obj_result
     nav_cov = np.asarray(nav.coverage, dtype=np.float32)
+    nav_h = np.asarray(nav.height, dtype=np.float32)
     gh, gw = nav_cov.shape
     layers = getattr(world, "layers", {}) or {}
-    sea_m = layers["SeaCatchingArea"].mask if "SeaCatchingArea" in layers else np.zeros((gh, gw), dtype=bool)
-    fish_m = layers["Fishing"].mask if "Fishing" in layers else np.zeros((gh, gw), dtype=bool)
-    water_m = sea_m | fish_m
+    inland_mask, water_body = _compute_island_interior_mask(layers, nav_cov, nav_h)
+    dry_land = np.zeros((gh, gw), dtype=bool)
+    for lname in ("OpenArea", "Beach", "RiverBank", "Farmland", "Cliff"):
+        if lname in layers:
+            dry_land |= layers[lname].mask
 
     kept = []
     for bd in obj_result.buildings:
@@ -68,11 +181,19 @@ def filter_buildings_by_nav_world(
             fg_cells = cv2.resize((fg > 0).astype(np.uint8), (c1 - c0, r1 - r0), interpolation=cv2.INTER_AREA) > 0.25
         else:
             fg_cells = np.ones((r1 - r0, c1 - c0), dtype=bool)
-        land_fg = fg_cells & (~water_m[r0:r1, c0:c1])
-        if not np.any(land_fg):
+        tot_fg = max(1, int(np.count_nonzero(fg_cells)))
+        inland_fg = fg_cells & inland_mask[r0:r1, c0:c1] & (~water_body[r0:r1, c0:c1])
+        inland_cnt = int(np.count_nonzero(inland_fg))
+        # 绝不把落在海面/码头水影上的色块（如码头夕阳阴影）当成建筑。
+        if inland_cnt < 6 or (inland_cnt / float(tot_fg)) < 0.40:
             continue
-        hole_ratio = float((nav_cov[r0:r1, c0:c1][land_fg] < 0.45).mean())
-        if hole_ratio >= 0.30:
+        # 周围 1 格环带必须紧邻真实陆地层（排除孤立海上礁石/栈桥边缘灯柱）。
+        er0, ec0 = max(0, r0 - 1), max(0, c0 - 1)
+        er1, ec1 = min(gh, r1 + 1), min(gw, c1 + 1)
+        if float(dry_land[er0:er1, ec0:ec1].mean()) < 0.25:
+            continue
+        inland_holes = int(np.count_nonzero(inland_fg & (nav_cov[r0:r1, c0:c1] < 0.25)))
+        if inland_holes >= 5 and (inland_holes / float(inland_cnt)) >= 0.26:
             kept.append(bd)
     if len(kept) == len(obj_result.buildings):
         return obj_result
@@ -105,32 +226,63 @@ def attach_terrain(
         for lname in ("OpenArea", "Beach", "RiverBank", "Farmland", "Cliff"):
             if lname in layers:
                 dry_land |= layers[lname].mask
-        # 1) 被 2D 雪影/木栈道误封但 NVDB 实测完全可走（且非池塘/树干）的格子按真实地形恢复通行。
-        rescue = (
-            (~np.isfinite(grid.cost))
-            & (grid.terrain_code != TERRAIN_TREE_TRUNK)
-            & (nav_cov_raw >= 0.60)
+        inland_mask, water_body = _compute_island_interior_mask(layers, nav_cov_raw, nav_h_raw)
+
+        # 1) 4x4 亚格采样下只要 nav_cov >= 0.20 且非池塘/树干即真实可走（消除 2x2 采样在崖边/栈桥板缝处的散点死格）；
+        #    同时清理 2D 颜色在黄昏阴影下残留的伪窄河/伪深水标记。
+        walk_nav = (
+            (grid.terrain_code != TERRAIN_TREE_TRUNK)
+            & (nav_cov_raw >= 0.20)
             & np.isfinite(nav_h_raw)
             & (~fish_m)
         )
+        rescue = (~np.isfinite(grid.cost)) & walk_nav
         if np.any(rescue):
-            grid.cost[rescue] = np.where(cliff_m[rescue], 2.2, 1.0).astype(np.float32)
+            base_c = np.where(cliff_m[rescue], 2.2, np.where(nav_cov_raw[rescue] < 0.50, 1.6, 1.0))
+            grid.cost[rescue] = base_c.astype(np.float32)
             grid.terrain_code[rescue] = np.where(cliff_m[rescue], TERRAIN_CLIFF_1, TERRAIN_FLAT).astype(np.uint8)
-        # 2) 用 NVDB 硬可行域封死深海、内陆池塘（Fishing）、无桥河道与 3D 建筑碰撞孔洞；
-        #    保留有 NVDB 覆盖的北部延伸木码头（OpenArea, y≈-0.49m）及潮间带浅滩（高涉水代价 6.0，陆路寻路自动避开）。
+        false_2d_water = (
+            walk_nav
+            & dry_land
+            & ((grid.terrain_code == TERRAIN_RIVER_NARROW) | (grid.terrain_code == TERRAIN_WATER_DEEP))
+        )
+        if np.any(false_2d_water):
+            grid.terrain_code[false_2d_water] = np.where(cliff_m[false_2d_water], TERRAIN_CLIFF_1, TERRAIN_FLAT).astype(np.uint8)
+            grid.cost[false_2d_water] = np.where(cliff_m[false_2d_water], 2.2, 1.0).astype(np.float32)
+
+        # 2) 用 NVDB 硬可行域（coverage_min=0.19）封死深海、池塘（Fishing）、无桥宽河与真实 3D 建筑/家具碰撞孔洞；
+        #    半透明蓝色 TERRAIN_WATER_DEEP 仅赋给真实连通水系/池塘，陆地内部 3D 障碍孔洞统一标为 TERRAIN_BUILDING，
+        #    彻底消除陆地与码头上的零散单个蓝色噪点格！
         counts = apply_hard_mask(
             grid, nav_h_raw, coverage=nav_cov_raw, sea_layer=fish_m,
-            cfg=HardMaskConfig(unmapped=True, sea=True, sea_height_m=-2.0, keep_codes=(TERRAIN_BRIDGE,)),
+            cfg=HardMaskConfig(unmapped=True, sea=True, sea_height_m=-2.0, coverage_min=0.19, keep_codes=(TERRAIN_BRIDGE,)),
         )
-        outer_sea = (~np.isfinite(grid.cost)) & (~dry_land) & ((~np.isfinite(nav_h_raw)) | sea_m)
-        grid.terrain_code[outer_sea] = TERRAIN_WATER_DEEP
-        wading = np.isfinite(grid.cost) & sea_m & (~dry_land) & (grid.terrain_code != TERRAIN_BRIDGE)
-        if np.any(wading):
-            grid.cost[wading] = np.maximum(grid.cost[wading], np.float32(6.0))
-            grid.terrain_code[wading] = TERRAIN_RIVER_NARROW
+        blocked_now = (~np.isfinite(grid.cost)) & (grid.terrain_code != TERRAIN_TREE_TRUNK)
+        true_water_blocked = blocked_now & water_body
+        inland_obs_blocked = blocked_now & (~water_body) & inland_mask
+        grid.terrain_code[true_water_blocked] = TERRAIN_WATER_DEEP
+        grid.terrain_code[inland_obs_blocked] = TERRAIN_BUILDING
+
+        dock_mask, ext_outside_dry = compute_coastal_dock_mask(layers, nav_cov_raw, nav_h_raw)
+        grid.meta["coastal_dock_runs"] = _encode_mask_runs(dock_mask)
+        grid.meta["coastal_dock_cells"] = int(np.count_nonzero(dock_mask))
+
+        # 3) NVDB 烘焙的赶海浅滩区（SeaCatchingArea 及紧邻浅水过渡带，h≈-0.56..-0.05m，flags=1）
+        #    直至浅滩最外沿在游戏内均真实可涉水通行；赋予温和涉水代价 1.25（内陆砍树仍微倾向干地 1.0，
+        #    巡海与浅滩定点寻路可直走浅滩最外沿，同时避免在诊断图上涂抹伪窄河色块）。
+        shoal_walk = (
+            np.isfinite(grid.cost)
+            & ((sea_m & (~dry_land)) | (ext_outside_dry & (nav_h_raw < -0.05)))
+            & (~dock_mask)
+            & (grid.terrain_code != TERRAIN_BRIDGE)
+        )
+        if np.any(shoal_walk):
+            grid.cost[shoal_walk] = np.float32(1.25)
+            grid.terrain_code[shoal_walk] = TERRAIN_FLAT
         runtime.log(
-            f"游戏缓存逐格融合完成：封禁深海/建筑/河道 {counts['blocked']} 格，浅滩涉水 {int(np.count_nonzero(wading))} 格，"
-            f"可通行 {counts['walkable_after']} 格。"
+            f"游戏缓存逐格融合完成：封禁水域/建筑障碍 {counts['blocked']} 格（内陆3D障碍 {int(np.count_nonzero(inland_obs_blocked))} 格），"
+            f"可走浅滩 {int(np.count_nonzero(shoal_walk))} 格，识别外伸码头 {int(np.count_nonzero(dock_mask))} 格，"
+            f"总可通行 {counts['walkable_after']} 格。"
         )
     elif HARD_MASK_ENABLED:
         # 必须在 build_grid_terrain 之前封格：跳边表按目标栅格的可走掩膜映射，先封才跳不进水里。
@@ -203,7 +355,7 @@ def attach_terrain_from_meta(runtime: Any, grid: Any, meta: dict[str, Any] | Non
         if chosen is None:
             raise FileNotFoundError("缓存集不存在或已被清理")
         wg_obj = WorldGrid.from_meta(wg)
-        world = chosen.to_world_grid(grid=wg_obj, samples=2)
+        world = chosen.to_world_grid(grid=wg_obj, samples=4)
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
         runtime.log(f"[警告] 游戏缓存高程不可用（{exc}），{DEGRADE_NOTE}")
         return False

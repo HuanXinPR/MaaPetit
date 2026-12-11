@@ -317,5 +317,15 @@
       "standby_sec": 25.0
     },
     "timeout": 900000
+  },
+  "MaaPetit_CoastalRouteTest": {
+    "recognition": "DirectHit",
+    "action": "Custom",
+    "custom_action": "maapetit.coastal_route_test",
+    "custom_action_param": {
+      "clockwise": true,
+      "laps": 1
+    },
+    "timeout": 1200000
   }
 }

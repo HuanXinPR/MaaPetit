@@ -583,7 +583,7 @@ def _probe_game_cache_world(
             target_wg = existing_wg
         else:
             target_wg = inferred_wg
-        world = chosen.to_world_grid(grid=target_wg, samples=2)
+        world = chosen.to_world_grid(grid=target_wg, samples=4)
         wg_dict = world_grid_meta(world.grid)
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
         runtime.log(f"[警告] 读取游戏缓存高程失败（{exc}），本次建图将没有高程数据。")

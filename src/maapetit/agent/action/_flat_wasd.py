@@ -25,8 +25,12 @@ _REGION_TOGGLE_ROI = (0.865, 0.032, 0.922, 0.080)
 _REGION_TOGGLE_CLICK = (0.892, 0.056)
 _REGION_YELLOW_THRESHOLD = 0.22
 _ZOOM_PLUS_CLICK = (0.036, 0.312)
-# 左侧 0..0.065 为缩放条故裁 0.08；右侧 y∈[0.12,0.68] 无 HUD，扩至 0.96 以完整保留东界物理尽头处的第 13 列区块。
-_SAFE_CROP = (0.08, 0.12, 0.96, 0.68)
+# 左侧 0..0.065 为缩放条故裁 0.08；右侧扩至 0.96 保留第 13 列东区块；
+# 顶部扩至 0.096（避开右上 0..0.095 关闭按钮区）、底部扩至 0.792（友邻头像顶沿上方），完整覆盖南相机物理止点处的南端第 12 排区块（机场码头南端与南浅滩），
+# 同时通过 `_MAP_TAB_BAR_ROI` 精确剔除左下角「友邻/设施/房屋」固定页签条，由同行右侧重叠瓦片无缝补齐地图纹理。
+_SAFE_CROP = (0.08, 0.096, 0.96, 0.792)
+_MAP_TAB_BAR_ROI = (0.042, 0.684, 0.384, 0.796)
+_STALL_SAFE_Y_MAX_NORM = 0.680
 
 # 与 BPP `MapScannerOptions` / `MapScannerService` 一致的默认参数
 _CORNER_SEEK_HOLD_SEC = 0.50
@@ -68,17 +72,37 @@ def _crop(frame: np.ndarray) -> np.ndarray:
     return frame[y1:y2, x1:x2].copy()
 
 
-def _unchanged(a: np.ndarray | None, b: np.ndarray | None, thresh: float = _STALL_MAD_THRESHOLD) -> bool:
-    """两帧是否停滞（严格对齐 BPP `MapUiInspector.IsStalled`）。
+def _build_crop_valid_mask(tile_w: int, tile_h: int) -> np.ndarray | None:
+    """生成单张裁剪瓦片内的 HUD 排除掩膜（255=纯净地图，0=左下角固定页签条）。"""
+    if tile_w <= 0 or tile_h <= 0:
+        return None
+    cx1, cy1, cx2, cy2 = _SAFE_CROP
+    cw_n = max(1e-6, cx2 - cx1)
+    ch_n = max(1e-6, cy2 - cy1)
+    tx1, ty1, tx2, ty2 = _MAP_TAB_BAR_ROI
+    ix1 = int(np.floor(max(0.0, (tx1 - cx1) / cw_n) * tile_w))
+    ix2 = int(np.ceil(min(1.0, (tx2 - cx1) / cw_n) * tile_w))
+    iy1 = int(np.floor(max(0.0, (ty1 - cy1) / ch_n) * tile_h))
+    iy2 = int(np.ceil(min(1.0, (ty2 - cy1) / ch_n) * tile_h))
+    if ix2 <= ix1 or iy2 <= iy1:
+        return None
+    mask = np.full((tile_h, tile_w), 255, dtype=np.uint8)
+    mask[max(0, iy1) : min(tile_h, iy2), max(0, ix1) : min(tile_w, ix2)] = 0
+    return mask
 
-    缩放到 1/8（INTER_AREA）压掉雪花/海浪粒子；全通道均值 `> thresh + 1.0` 直接判为未停滞，
-    否则按全部字节元素的 P75 是否 `<= thresh` 判定。
-    """
+
+def _unchanged(a: np.ndarray | None, b: np.ndarray | None, thresh: float = _STALL_MAD_THRESHOLD) -> bool:
+    """两帧是否停滞（严格对齐 BPP `MapUiInspector.IsStalled`，仅评估上方无固定页签的纯净地图带）。"""
     if a is None or b is None or a.shape != b.shape or a.size == 0:
         return False
-    sw, sh = max(1, a.shape[1] // 8), max(1, a.shape[0] // 8)
-    small_a = cv2.resize(a, (sw, sh), interpolation=cv2.INTER_AREA)
-    small_b = cv2.resize(b, (sw, sh), interpolation=cv2.INTER_AREA)
+    _, cy1, _, cy2 = _SAFE_CROP
+    clean_ratio = min(1.0, max(0.35, (_STALL_SAFE_Y_MAX_NORM - cy1) / max(1e-6, cy2 - cy1)))
+    clean_h = max(16, int(round(a.shape[0] * clean_ratio)))
+    a_sub = a[:clean_h, :]
+    b_sub = b[:clean_h, :]
+    sw, sh = max(1, a_sub.shape[1] // 8), max(1, a_sub.shape[0] // 8)
+    small_a = cv2.resize(a_sub, (sw, sh), interpolation=cv2.INTER_AREA)
+    small_b = cv2.resize(b_sub, (sw, sh), interpolation=cv2.INTER_AREA)
     delta = cv2.absdiff(small_a, small_b)
     if float(delta.mean()) > thresh + 1.0:
         return False
@@ -306,8 +330,13 @@ def stitch_wasd(rows: Sequence[Sequence[np.ndarray]], pano_cache: Any, runtime: 
             _log(runtime, f"原始瓦片已保存：{dumped}（{total} 张）")
 
     _log(runtime, f"平面拼接开始：{len(rows)} 行 / {total} 张，执行透视矫正 + 全局平差 + DP 接缝合成…")
+    th0, tw0 = rows[0][0].shape[:2]
+    # 兼容旧版 404px 高裁剪瓦片（y2=0.68 无页签遮挡）：仅对扩展南界的 >=450px 高瓦片启用左下角页签掩膜。
+    tile_vm = _build_crop_valid_mask(tw0, th0) if (th0 / max(1.0, float(tw0))) >= 0.40 else None
     try:
-        pano, valid_mask, summary = stitch_serpentine_rows(rows, phase_response_min=_PHASE_RESPONSE_MIN)
+        pano, valid_mask, summary = stitch_serpentine_rows(
+            rows, phase_response_min=_PHASE_RESPONSE_MIN, tile_valid_mask=tile_vm,
+        )
     except (ValueError, cv2.error) as exc:
         LAST_STITCH_ERROR[0] = f"{type(exc).__name__}: {exc}"
         _log(runtime, f"平面拼接失败：{LAST_STITCH_ERROR[0]}")

@@ -58,14 +58,20 @@ def _green_line_mask(image: np.ndarray, diff_thresh: float, gb: float, gr: float
     return (mask.astype(np.uint8)) * 255
 
 
-def estimate_grid_projection(tiles: Sequence[np.ndarray]) -> tuple[float, float]:
+def estimate_grid_projection(
+    tiles: Sequence[np.ndarray],
+    tile_valid_mask: np.ndarray | None = None,
+) -> tuple[float, float]:
     """用 HoughLinesP 检测纵向网格线，三轮 IRLS 拟合消失点斜率，返回 `(cx, k)`。"""
     h, w = tiles[0].shape[:2]
     cy = (h - 1) / 2.0
     lines: list[tuple[float, float]] = []
+    use_vm = tile_valid_mask if (tile_valid_mask is not None and tile_valid_mask.shape[:2] == (h, w)) else None
 
     for image in list(tiles)[: min(8, len(tiles))]:
         mask = _green_line_mask(image, 12.0, 10.0, 9.0)
+        if use_vm is not None:
+            mask = np.where(use_vm > 0, mask, np.uint8(0))
         # 必须显式传关键字参数：OpenCV-Python 第 5 位置参数是 lines，误传会把 maxLineGap 置 0。
         found = cv2.HoughLinesP(
             mask,
@@ -118,11 +124,17 @@ def estimate_grid_projection(tiles: Sequence[np.ndarray]) -> tuple[float, float]
     return (-intercept / slope, slope)
 
 
-def rectify_tiles(tiles: Sequence[np.ndarray]) -> tuple[list[np.ndarray], float]:
+def rectify_tiles(
+    tiles: Sequence[np.ndarray],
+    tile_valid_mask: np.ndarray | None = None,
+) -> tuple[list[np.ndarray], float] | tuple[list[np.ndarray], float, np.ndarray | None]:
     """对所有瓦片做统一消失点逆映射，消除上窄下宽的透视收缩。"""
     h, w = tiles[0].shape[:2]
-    cx, k = estimate_grid_projection(tiles)
+    use_vm = tile_valid_mask if (tile_valid_mask is not None and tile_valid_mask.shape[:2] == (h, w)) else None
+    cx, k = estimate_grid_projection(tiles, tile_valid_mask=use_vm)
     if k == 0.0:
+        if tile_valid_mask is not None:
+            return [t.copy() for t in tiles], 0.0, (None if use_vm is None else use_vm.copy())
         return [t.copy() for t in tiles], 0.0
 
     cy = (h - 1) / 2.0
@@ -131,6 +143,8 @@ def rectify_tiles(tiles: Sequence[np.ndarray]) -> tuple[list[np.ndarray], float]
     out_w = ((w - 2 * margin_x) // 2) * 2
     out_h = ((h - 2 * margin_y) // 2) * 2
     if out_w <= 8 or out_h <= 8:
+        if tile_valid_mask is not None:
+            return [t.copy() for t in tiles], 0.0, (None if use_vm is None else use_vm.copy())
         return [t.copy() for t in tiles], 0.0
 
     yy = (np.arange(out_h, dtype=np.float64) + margin_y)[:, None]
@@ -140,6 +154,12 @@ def rectify_tiles(tiles: Sequence[np.ndarray]) -> tuple[list[np.ndarray], float]
     map_y = np.ascontiguousarray(np.broadcast_to((cy + (yy - cy) * inv_scale).astype(np.float32), (out_h, out_w)))
 
     out = [cv2.remap(t, map_x, map_y, interpolation=cv2.INTER_CUBIC) for t in tiles]
+    if tile_valid_mask is not None:
+        out_vm = (
+            cv2.remap(use_vm, map_x, map_y, interpolation=cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+            if use_vm is not None else None
+        )
+        return out, k, out_vm
     return out, k
 
 
@@ -167,6 +187,7 @@ def match_overlap(
     bounds: tuple[int, int, int, int],
     scale: int = 1,
     prefer_consistent_patches: bool = False,
+    valid_mask: np.ndarray | None = None,
 ) -> tuple[float, float, float]:
     """9 补丁纹理加权投票模板匹配 + 抛物线亚像素精化，返回 `(dx, dy, score)`。"""
     min_x, max_x, min_y, max_y = bounds
@@ -174,6 +195,7 @@ def match_overlap(
     min_y, max_y = int(round(min_y / float(scale))), int(round(max_y / float(scale)))
 
     h, w = current.shape[:2]
+    use_vm = valid_mask if (valid_mask is not None and valid_mask.shape[:2] == (h, w)) else None
     pad = max(5, 24 // scale)
     x1 = pad - min(0, min_x)
     x2 = w - pad - max(0, max_x)
@@ -191,6 +213,8 @@ def match_overlap(
     strengths: list[float] = []
     for y in ys:
         for x in xs:
+            if use_vm is not None and float(np.mean(use_vm[y : y + patch_h, x : x + patch_w] > 0)) < 0.98:
+                continue
             patch = current[y : y + patch_h, x : x + patch_w]
             texture = float(patch.std())
             if texture < 0.85:
@@ -198,6 +222,8 @@ def match_overlap(
             roi_x, roi_y = x + min_x, y + min_y
             roi_w, roi_h = patch_w + (max_x - min_x), patch_h + (max_y - min_y)
             if roi_x < 0 or roi_y < 0 or roi_x + roi_w > previous.shape[1] or roi_y + roi_h > previous.shape[0]:
+                continue
+            if use_vm is not None and float(np.mean(use_vm[roi_y : roi_y + roi_h, roi_x : roi_x + roi_w] > 0)) < 0.95:
                 continue
             roi = previous[roi_y : roi_y + roi_h, roi_x : roi_x + roi_w]
             if roi.shape[0] < patch_h or roi.shape[1] < patch_w:
@@ -361,10 +387,12 @@ def stitch_serpentine_rows(
     rows: Sequence[Sequence[np.ndarray]],
     phase_response_min: float = 0.55,
     expected_step: tuple[float, float] | None = None,
+    tile_valid_mask: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, dict]:
     """严格对齐 BPP `MapBundleStitcher.StitchSerpentineRows` 的蛇形行式拼接。
 
     `expected_step` 保留仅为调用签名兼容，不再人为收窄搜索窗（原项目固定用 `0.42*w` / `0.57*h`）。
+    `tile_valid_mask` 允许屏蔽左下角固定「友邻/设施/房屋」页签条，从而安全向下扩展视口保留完整南界地图行。
     """
     _ = expected_step
     row_ids: list[list[int]] = []
@@ -382,9 +410,19 @@ def stitch_serpentine_rows(
     if any(t.shape != first_shape for t in originals):
         raise ValueError("Game viewport size changed while capturing the map.")
 
-    images, projection = rectify_tiles(originals)
+    rect_vm: np.ndarray | None = None
+    if tile_valid_mask is not None:
+        images, projection, rect_vm = rectify_tiles(originals, tile_valid_mask=tile_valid_mask)
+    else:
+        images, projection = rectify_tiles(originals)
     features = [extract_features(im) for im in images]
     half = [cv2.pyrDown(f.astype(np.float32)) for f in features]
+    vm_full: np.ndarray | None = None
+    vm_half: np.ndarray | None = None
+    if rect_vm is not None:
+        # 侵蚀 13px 避开 extract_features (σ=11) 在 HUD 边缘产生的高斯振铃。
+        vm_full = cv2.erode((rect_vm > 0).astype(np.uint8) * 255, np.ones((25, 25), np.uint8))
+        vm_half = cv2.resize(vm_full, (half[0].shape[1], half[0].shape[0]), interpolation=cv2.INTER_NEAREST)
 
     h, w = images[0].shape[:2]
     edges: list[tuple[int, int, float, float, float]] = []
@@ -392,7 +430,7 @@ def stitch_serpentine_rows(
     scores: list[float] = []
 
     def _measure(i: int, j: int, bounds: tuple[int, int, int, int]) -> tuple[float, float, float]:
-        coarse = match_overlap(half[i], half[j], bounds, scale=2)
+        coarse = match_overlap(half[i], half[j], bounds, scale=2, valid_mask=vm_half)
         if coarse[2] <= 0:
             return coarse
         rx, ry = int(round(coarse[0])), int(round(coarse[1]))
@@ -406,6 +444,7 @@ def stitch_serpentine_rows(
                 min(bounds[3], ry + 5),
             ),
             scale=1,
+            valid_mask=vm_full,
         )
 
     def _add_edge(i: int, j: int, dx: float, dy: float, score: float, weight: float, kind: str) -> None:
@@ -436,7 +475,8 @@ def stitch_serpentine_rows(
                 if nominal != 0 and drift < increment * 0.24 and (drift > 5.0 or score < min_score):
                     rx = int(round(nominal))
                     refined = match_overlap(
-                        features[i], features[j], (rx - 4, rx + 4, -3, 3), 1, prefer_consistent_patches=True,
+                        features[i], features[j], (rx - 4, rx + 4, -3, 3), 1,
+                        prefer_consistent_patches=True, valid_mask=vm_full,
                     )
                     if refined[2] >= min_score:
                         dx, _dy, score = refined
@@ -557,8 +597,23 @@ def stitch_serpentine_rows(
         (e[0], e[1]) for e, link, res in zip(edges, links, residuals)
         if link != "boundary" and res < RESIDUAL_REJECT
     ]
-    canvas, mask = composite_rows(images, origins, row_ids, pairs)
-    x1, y1, x2, y2 = largest_valid_rect(mask)
+    canvas, mask = composite_rows(images, origins, row_ids, pairs, tile_valid_mask=rect_vm)
+    rect_search_mask = mask
+    if rect_vm is not None and np.any(rect_vm == 0):
+        # 最南行最西端瓦片（纯外海左下角）的固定页签缺口无更左侧瓦片补齐：在求整图裁剪框时豁免该左下角缺口，
+        # 避免 largest_valid_rect 为避开左下角页签把整条南界地图（机场码头南端与南浅滩）整行裁掉；
+        # 真实 mask 仍保留 0，交给下游区块拉正做平滑海面填充，绝不残留页签画面。
+        rect_search_mask = mask.copy()
+        inv_ys, inv_xs = np.nonzero(rect_vm == 0)
+        if inv_ys.size > 0:
+            sw_id = min(row_ids[0], key=lambda idx: origins[idx][0])
+            ox_sw, oy_sw = origins[sw_id]
+            y_lo = max(0, oy_sw + int(inv_ys.min()) - 2)
+            y_hi = min(rect_search_mask.shape[0], oy_sw + int(inv_ys.max()) + 3)
+            x_lo = max(0, ox_sw + int(inv_xs.min()) - 2)
+            x_hi = min(rect_search_mask.shape[1], ox_sw + int(inv_xs.max()) + 3)
+            rect_search_mask[y_lo:y_hi, x_lo:x_hi] = 255
+    x1, y1, x2, y2 = largest_valid_rect(rect_search_mask)
     if x2 <= x1 or y2 <= y1:
         x1, y1, x2, y2 = 0, 0, canvas.shape[1], canvas.shape[0]
     cropped = np.ascontiguousarray(canvas[y1:y2, x1:x2])

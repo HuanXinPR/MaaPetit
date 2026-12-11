@@ -41,6 +41,7 @@ def fit_viewport_shading(
     images: Sequence[np.ndarray],
     origins: Sequence[tuple[int, int]],
     pairs: Sequence[tuple[int, int]],
+    tile_valid_mask: np.ndarray | None = None,
 ) -> np.ndarray | None:
     """用重叠区平坦且色度一致像素的对数亮度比拟合 8 项视口明暗场；样本不足 200 时返回 None。"""
     if not images:
@@ -48,6 +49,9 @@ def fit_viewport_shading(
     h, w = images[0].shape[:2]
     stride = max(8, min(h, w) // 30)
     smoothed = [cv2.blur(im, (9, 9)) for im in images]
+    valid_eroded: np.ndarray | None = None
+    if tile_valid_mask is not None and tile_valid_mask.shape[:2] == (h, w):
+        valid_eroded = cv2.erode((tile_valid_mask > 0).astype(np.uint8), np.ones((11, 11), np.uint8)) > 0
 
     design_blocks: list[np.ndarray] = []
     resp_blocks: list[np.ndarray] = []
@@ -89,6 +93,8 @@ def fit_viewport_shading(
         ok &= color_diff <= 0.017 * a_level * b_level
         ok &= np.max(np.abs(a - raw_a), axis=2) < 7.0
         ok &= np.max(np.abs(b - raw_b), axis=2) < 7.0
+        if valid_eroded is not None:
+            ok &= valid_eroded[np.ix_(ys, xs)] & valid_eroded[np.ix_(yjs, xjs)]
         if not np.any(ok):
             continue
 
@@ -206,16 +212,22 @@ def _join_strips(
     strips: Sequence[np.ndarray],
     starts: Sequence[int],
     spans: Sequence[tuple[int, int]],
+    strip_masks: Sequence[np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """按 `starts`/`spans` 拼接条带，重叠区执行 DP 接缝与兼容区 smoothstep 羽化。"""
+    """按 `starts`/`spans` 拼接条带，重叠区执行 DP 接缝与兼容区 smoothstep 羽化（自动跳过并修补 HUD 掩膜空洞）。"""
     h, tile_w = strips[0].shape[:2]
     w = int(max(starts)) + tile_w
     canvas = np.zeros((h, w, 3), dtype=np.uint8)
     coverage = np.zeros((h, w), dtype=np.uint8)
 
     y1, y2 = spans[0]
-    canvas[y1:y2, starts[0] : starts[0] + tile_w] = strips[0][y1:y2]
-    coverage[y1:y2, starts[0] : starts[0] + tile_w] = 255
+    if strip_masks is not None:
+        m0 = strip_masks[0][y1:y2] > 0
+        canvas[y1:y2, starts[0] : starts[0] + tile_w][m0] = strips[0][y1:y2][m0]
+        coverage[y1:y2, starts[0] : starts[0] + tile_w][m0] = 255
+    else:
+        canvas[y1:y2, starts[0] : starts[0] + tile_w] = strips[0][y1:y2]
+        coverage[y1:y2, starts[0] : starts[0] + tile_w] = 255
 
     kernel7 = cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7))
 
@@ -231,7 +243,7 @@ def _join_strips(
         seam = np.full(y2 - y1, (left + right) * 0.5, dtype=np.float32)
 
         if left < right and common_y1 < common_y2:
-            sub_a = a[common_y1:common_y2, left - start_a : right - start_a]
+            sub_a = canvas[common_y1:common_y2, left:right]
             sub_b = b[common_y1:common_y2, left - start_b : right - start_b]
             if sub_a.size and sub_b.size and sub_a.shape == sub_b.shape:
                 local = _find_seam(sub_a, sub_b)
@@ -239,10 +251,18 @@ def _join_strips(
 
         gx = start_b + np.arange(tile_w)
         cov_slice = coverage[y1:y2, start_b : start_b + tile_w]
+        prev_cov = cov_slice.copy()
+        prev_canvas = canvas[y1:y2, start_b : start_b + tile_w].copy() if strip_masks is not None else None
+        mb = (strip_masks[i][y1:y2] > 0) if strip_masks is not None else None
         take = (gx[None, :] >= seam[:, None]) | (cov_slice == 0)
+        if mb is not None:
+            take &= mb
         target = canvas[y1:y2, start_b : start_b + tile_w]
         target[take] = b[y1:y2][take]
-        coverage[y1:y2, start_b : start_b + tile_w] = 255
+        if mb is not None:
+            cov_slice[take] = 255
+        else:
+            coverage[y1:y2, start_b : start_b + tile_w] = 255
 
         radius = min(70, (start_b - start_a) // 3)
         if radius < 2 or common_y1 >= common_y2:
@@ -253,7 +273,11 @@ def _join_strips(
             continue
 
         fw, fh = hi_x - lo_x, common_y2 - common_y1
-        aa = a[common_y1:common_y2, lo_x - start_a : lo_x - start_a + fw]
+        aa = (
+            prev_canvas[common_y1 - y1 : common_y2 - y1, lo_x - start_b : lo_x - start_b + fw]
+            if prev_canvas is not None
+            else a[common_y1:common_y2, lo_x - start_a : lo_x - start_a + fw]
+        )
         bb = b[common_y1:common_y2, lo_x - start_b : lo_x - start_b + fw]
         if aa.shape[:2] != (fh, fw) or bb.shape[:2] != (fh, fw):
             continue
@@ -269,8 +293,18 @@ def _join_strips(
         t = np.clip((dist + radius) / (2.0 * radius), 0.0, 1.0)
         smooth = t * t * (3.0 - 2.0 * t)
         mix = ((dist >= 0).astype(np.float32)) * (1.0 - comp) + smooth.astype(np.float32) * comp
-        blended = np.rint(aa.astype(np.float32) + mix[:, :, None] * (bb.astype(np.float32) - aa.astype(np.float32)))
-        canvas[common_y1:common_y2, lo_x : lo_x + fw] = np.clip(blended, 0, 255).astype(np.uint8)
+        blended = np.clip(
+            np.rint(aa.astype(np.float32) + mix[:, :, None] * (bb.astype(np.float32) - aa.astype(np.float32))),
+            0, 255,
+        ).astype(np.uint8)
+        if mb is not None:
+            both_ok = (prev_cov[common_y1 - y1 : common_y2 - y1, lo_x - start_b : lo_x - start_b + fw] > 0) & (
+                mb[common_y1 - y1 : common_y2 - y1, lo_x - start_b : lo_x - start_b + fw]
+            )
+            dst_blend = canvas[common_y1:common_y2, lo_x : lo_x + fw]
+            dst_blend[both_ok] = blended[both_ok]
+        else:
+            canvas[common_y1:common_y2, lo_x : lo_x + fw] = blended
 
     return canvas, coverage
 
@@ -280,16 +314,19 @@ def composite_rows(
     origins: Sequence[tuple[int, int]],
     row_ids: Sequence[Sequence[int]],
     pairs: Sequence[tuple[int, int]],
+    tile_valid_mask: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """先逐行横向接缝合成条带，再转置复用同一套逻辑竖向合成整图。"""
     if not images:
         raise ValueError("empty tile list")
     h, w = images[0].shape[:2]
-    gain = fit_viewport_shading(images, origins, pairs)
+    use_mask = tile_valid_mask if (tile_valid_mask is not None and tile_valid_mask.shape[:2] == (h, w)) else None
+    gain = fit_viewport_shading(images, origins, pairs, tile_valid_mask=use_mask)
     width = int(max(o[0] for o in origins)) + w
 
     sorted_rows = sorted(row_ids, key=lambda ids: origins[ids[0]][1])
     strips: list[np.ndarray] = []
+    v_masks: list[np.ndarray] = []
     starts: list[int] = []
     spans: list[tuple[int, int]] = []
 
@@ -302,14 +339,19 @@ def composite_rows(
         ]
         row_starts = [origins[idx][0] - left for idx in ordered]
         row_spans = [(0, h)] * len(ordered)
-        strip, _ = _join_strips(row_tiles, row_starts, row_spans)
+        row_masks = [use_mask] * len(ordered) if use_mask is not None else None
+        strip, strip_cov = _join_strips(row_tiles, row_starts, row_spans, strip_masks=row_masks)
         padded = np.zeros((width, h, 3), dtype=np.uint8)
         padded[left:right] = np.transpose(strip, (1, 0, 2))
         strips.append(padded)
+        if use_mask is not None:
+            pm = np.zeros((width, h), dtype=np.uint8)
+            pm[left:right] = strip_cov.T
+            v_masks.append(pm)
         starts.append(origins[ids[0]][1])
         spans.append((left, right))
 
-    v_canvas, v_cov = _join_strips(strips, starts, spans)
+    v_canvas, v_cov = _join_strips(strips, starts, spans, strip_masks=v_masks if use_mask is not None else None)
     return np.ascontiguousarray(np.transpose(v_canvas, (1, 0, 2))), np.ascontiguousarray(v_cov.T)
 
 

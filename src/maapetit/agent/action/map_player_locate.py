@@ -51,6 +51,7 @@ class MapPlayerLocateAction(CustomAction):
             f"（target_name={target_name or '自动'}，max_steps={max_steps}，"
             f"close_on_finish={close_on_finish}）。"
         )
+        zoom_max = _as_bool(params.get("zoom_max_after_found", True), True)
         summary = locate_player_on_map_closed_loop(
             runtime,
             target_name=target_name or None,
@@ -58,6 +59,7 @@ class MapPlayerLocateAction(CustomAction):
             ensure_map_open=True,
             close_on_finish=close_on_finish,
             enable_ocr=enable_ocr or bool(target_name),
+            zoom_max_after_found=zoom_max,
         )
 
         if summary.succeeded and summary.detection is not None:

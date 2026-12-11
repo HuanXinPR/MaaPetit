@@ -749,16 +749,39 @@ def reprobe_player_on_map(
         if open_frame is None or runtime.stopped:
             return None
         center_frame = open_frame
-        # 先按 zoom_mode 定焦再找：放大到最大后一屏是局部平面，每个屏幕像素对应的地面
-        # 距离最稳定，球面拱曲造成的畸变最小，pano 匹配明显更准。
         mode = str(zoom_mode).strip().lower()
-        if mode in ("max", "min") and callable(click_fn := getattr(runtime, "click", None)):
+        can_wasd_pan = callable(getattr(runtime, "hold_key", None)) or hasattr(
+            getattr(runtime, "controller", None), "post_key_down"
+        )
+        # 优先启用 PR #303 的 WASD 闭环玩家定位器：先在开图宽视野下顺着离屏箭头（如「名字 ▶」）
+        # 快速找到并居中角色，随后在函数内自动放大至最大倍率（zoom_max_after_found）二次微调居中以消除球面曲率畸变！
+        wasd_zoomed_max = False
+        if can_wasd_pan and not runtime.stopped:
+            from .map_player_locator import locate_player_on_map_closed_loop
+            want_zoom_max = mode == "max" and callable(getattr(runtime, "click", None))
+            pre_sum = locate_player_on_map_closed_loop(
+                runtime,
+                target_name=self_name or None,
+                max_steps=18,
+                ensure_map_open=False,
+                close_on_finish=False,
+                settle_s=0.18,
+                zoom_max_after_found=want_zoom_max,
+            )
+            swipes_used += int(pre_sum.pan_steps)
+            if pre_sum.frame is not None and session.is_visible(pre_sum.frame, runtime=runtime):
+                center_frame = pre_sum.frame
+            if pre_sum.succeeded and want_zoom_max:
+                wasd_zoomed_max = True
+
+        # 若未走上述「先找到再放大到最大」闭环（例如仅支持 swipe 的离线/移动端桩或 zoom_mode=="min"），再按 mode 缩放。
+        if not wasd_zoomed_max and mode in ("max", "min") and callable(click_fn := getattr(runtime, "click", None)):
             pt = MAP_ZOOM_IN_PT if mode == "max" else MAP_ZOOM_OUT_PT
             times = 8 if mode == "max" else 2
             for _ in range(times):
                 if runtime.stopped:
                     return None
-                click_fn(pt[0], pt[1], post_delay=0.13)
+                click_fn(pt[0], pt[1], post_delay=0.09)
             zoomed = runtime.capture()
             if callable(getattr(runtime, "sleep", None)):
                 zoomed = _settle_center_roi(runtime, zoomed)

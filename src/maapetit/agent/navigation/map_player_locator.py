@@ -231,10 +231,11 @@ def _detect_nameplate_candidates(
     scale: float,
 ) -> tuple[list[tuple[int, int, int, int]], np.ndarray, list[_StrokeBlob]]:
     h, w = frame_bgr.shape[:2]
+    # 兼容 576p/720p 窗口模式及黄昏边角暗角抗锯齿衰减（实测边缘 2 字铭牌 BGR 低至 ~144,160,166）。
     cream_box = cv2.inRange(
         frame_bgr,
-        np.array((162, 180, 182), dtype=np.uint8),
-        np.array((238, 248, 250), dtype=np.uint8),
+        np.array((136, 154, 158), dtype=np.uint8),
+        np.array((245, 252, 255), dtype=np.uint8),
     )
     cream_box = cv2.bitwise_and(cream_box, valid_mask)
 
@@ -244,7 +245,7 @@ def _detect_nameplate_candidates(
     rb = r_ch - b_ch
     gb = g_ch - b_ch
     rg_abs = np.abs(r_ch - g_ch)
-    chroma_ok = (rb >= 1) & (rb <= 46) & (gb >= 1) & (gb <= 40) & (rg_abs <= 24)
+    chroma_ok = (rb >= 0) & (rb <= 48) & (gb >= 0) & (gb <= 42) & (rg_abs <= 26)
     cream_mask = np.where((cream_box > 0) & chroma_ok, 255, 0).astype(np.uint8)
 
     lum = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
@@ -297,12 +298,13 @@ def _detect_nameplate_candidates(
         fill_lum = float(sub_lum[sub_comp > 0].mean())
         max_allowed = min(172.0, fill_lum - 42.0)
         dark_ratio = float(np.mean(sub_lum[ring_bool] < max_allowed))
-        if dark_ratio >= 0.45:
+        if dark_ratio >= 0.42:
             glyph_mask[y1:y2, x1:x2] = cv2.bitwise_or(glyph_mask[y1:y2, x1:x2], sub_comp)
             stroke_blobs.append(_StrokeBlob(x, y, bw, bh, area, dark_ratio))
 
-    mw = max(4, int(round(8.0 * scale)))
-    mh = max(1, int(round(4.0 * scale)))
+    # 控制水平闭运算核宽 <= 5.5*scale，防止与铭牌仅隔 4~6px 的离屏小三角（◀/▶）被吞并进 plate 框。
+    mw = max(3, int(round(5.5 * scale)))
+    mh = max(1, int(round(3.5 * scale)))
     ker_merge = cv2.getStructuringElement(cv2.MORPH_RECT, (mw, mh))
     merged = cv2.morphologyEx(glyph_mask, cv2.MORPH_CLOSE, ker_merge)
 
@@ -311,7 +313,7 @@ def _detect_nameplate_candidates(
     max_pw = int(round(320.0 * scale))
     min_ph = max(6, int(round(10.0 * scale)))
     max_ph = int(round(38.0 * scale))
-    min_raw_px = max(18, int(round(65.0 * scale * scale)))
+    min_raw_px = max(12, int(round(36.0 * scale * scale)))
 
     plates: list[tuple[int, int, int, int]] = []
     for i in range(1, num2):
@@ -328,13 +330,13 @@ def _detect_nameplate_candidates(
             continue
 
         fill_density = raw_px / float(bw * bh)
-        if fill_density < 0.14 or fill_density > 0.74:
+        if fill_density < 0.14 or fill_density > 0.76:
             continue
 
         if sub_g.shape[1] <= 1:
             continue
         h_trans = float(np.count_nonzero(sub_g[:, 1:] != sub_g[:, :-1])) / float(sub_g.shape[0])
-        if h_trans < 2.6:
+        if h_trans < 2.2:
             continue
 
         plates.append((x, y, bw, bh))
@@ -522,7 +524,9 @@ def _extract_orange_arrow(
     sol_score = max(0.0, min(1.0, (solidity - 0.65) / 0.30))
     sat_score = max(0.0, min(1.0, (mean_s - 125.0) / 85.0))
     lab_score = max(0.0, min(1.0, (mean_lab_a - 135.0) / 25.0))
-    conf = 0.40 * sol_score + 0.35 * sat_score + 0.25 * lab_score
+    skew_score = max(0.0, min(1.0, (max(abs(s1), abs(s2)) - 0.08) / 0.30))
+    v_score = max(0.0, min(1.0, (mean_v - 135.0) / 85.0))
+    conf = 0.25 * sol_score + 0.25 * sat_score + 0.25 * lab_score + 0.15 * skew_score + 0.10 * v_score
     if relaxed_blur:
         conf *= 0.80
 
@@ -599,6 +603,9 @@ def _search_orange_in_mask(
             dist = math.hypot(info.centroid[0] - player_hint[0], info.centroid[1] - player_hint[1])
             dist_score = max(0.0, 1.0 - dist / max(1.0, 65.0 * scale))
             score = 0.65 * info.confidence + 0.35 * dist_score
+            # 角色头顶棕橙色方块帽恰好落在 player_hint 正中心（dist < 10*scale 且 Lab_a 明显低于高亮 UI 橙三角）。
+            if dist < 10.0 * scale and info.mean_lab_a < 150.0:
+                score *= 0.55
         if score > best_score:
             best_score = score
             best = info
@@ -739,36 +746,40 @@ def _find_local_white_arrow(
 
     roi_hsv = hsv[ry0:ry1, rx0:rx1]
     roi_valid = valid_mask[ry0:ry1, rx0:rx1]
+    roi_lum = cv2.cvtColor(frame_bgr[ry0:ry1, rx0:rx1], cv2.COLOR_BGR2GRAY)
 
-    # Cream-white UI arrow interior + dark brown stroke around it.
+    # Cream-white UI arrow interior + dark brown / black vignette stroke around it.
     white_mask = cv2.inRange(
         roi_hsv,
-        np.array([0, 0, 175], dtype=np.uint8),
-        np.array([179, 75, 255], dtype=np.uint8),
+        np.array([0, 0, 168], dtype=np.uint8),
+        np.array([179, 78, 255], dtype=np.uint8),
     )
     white_mask = cv2.bitwise_and(white_mask, roi_valid)
 
     # Exclude the nameplate rectangle itself (with slight margin) so text glyphs
     # are never confused with the indicator triangle.
-    ex0 = max(0, px - rx0 - max(2, int(round(3.0 * scale))))
-    ey0 = max(0, py - ry0 - max(2, int(round(3.0 * scale))))
-    ex1 = min(rx1 - rx0, px + pw - rx0 + max(2, int(round(3.0 * scale))))
-    ey1 = min(ry1 - ry0, py + ph - ry0 + max(2, int(round(3.0 * scale))))
+    ex0 = max(0, px - rx0 - max(1, int(round(2.0 * scale))))
+    ey0 = max(0, py - ry0 - max(1, int(round(2.0 * scale))))
+    ex1 = min(rx1 - rx0, px + pw - rx0 + max(1, int(round(2.0 * scale))))
+    ey1 = min(ry1 - ry0, py + ph - ry0 + max(1, int(round(2.0 * scale))))
     if ex1 > ex0 and ey1 > ey0:
         white_mask[ey0:ey1, ex0:ex1] = 0
 
-    stroke_mask = cv2.inRange(
+    # 边角强暗角下描边与背景亮度常跌破 V<18（接近纯黑），必须并入低亮度判据避免 stroke_ratio 归零。
+    brown_stroke = cv2.inRange(
         roi_hsv,
         np.array([4, 35, 18], dtype=np.uint8),
         np.array([32, 255, 145], dtype=np.uint8),
     )
+    dark_stroke = (roi_lum < 152).astype(np.uint8) * 255
+    stroke_mask = cv2.bitwise_or(brown_stroke, dark_stroke)
 
     k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
     white_mask = cv2.morphologyEx(white_mask, cv2.MORPH_CLOSE, k_close)
     num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(white_mask, connectivity=8)
 
     scale2 = scale * scale
-    min_a = max(14, int(round(55.0 * scale2)))
+    min_a = max(8, int(round(24.0 * scale2)))
     max_a = max(200, int(round(1400.0 * scale2)))
     k_ring = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
 
@@ -783,7 +794,7 @@ def _find_local_white_arrow(
         by = int(stats[i, cv2.CC_STAT_TOP])
         bw = int(stats[i, cv2.CC_STAT_WIDTH])
         bh = int(stats[i, cv2.CC_STAT_HEIGHT])
-        if bw < 5 or bh < 5:
+        if bw < 3 or bh < 3:
             continue
         aspect = max(bw, bh) / max(1.0, float(min(bw, bh)))
         if aspect > 2.6:
@@ -819,48 +830,59 @@ def _find_local_white_arrow(
         if stroke_ratio < 0.18:
             continue
 
-        # Estimate pointing vector via 2x2 PCA + 3rd-moment skewness, falling back
-        # to the radial vector from nameplate center to arrow centroid.
+        # Estimate pointing vector via 2x2 PCA + 3rd-moment skewness, anchored by
+        # the relative placement of the arrow outside the nameplate box (e.g. '幻歆 ▶').
         ys, xs = np.nonzero(comp)
-        if xs.size < 8:
+        if xs.size < 6:
             continue
         cx_local = float(xs.mean())
         cy_local = float(ys.mean())
         gx = rx0 + bx + cx_local
         gy = ry0 + by + cy_local
 
-        dx = xs.astype(np.float64) - cx_local
-        dy = ys.astype(np.float64) - cy_local
-        c_xx = float(np.mean(dx * dx))
-        c_yy = float(np.mean(dy * dy))
-        c_xy = float(np.mean(dx * dy))
-        trace = c_xx + c_yy
-        det_term = math.hypot(c_xx - c_yy, 2.0 * c_xy)
-        lam_max = 0.5 * (trace + det_term)
-        lam_min = max(1e-6, 0.5 * (trace - det_term))
+        rvx = gx - pcx
+        rvy = gy - pcy
+        rnorm = math.hypot(rvx, rvy)
 
-        # For an isosceles triangle, apex points along minor or major axis depending
-        # on height/base; choose the axis with stronger 3rd-moment asymmetry.
-        theta = 0.5 * math.atan2(2.0 * c_xy, c_xx - c_yy)
-        u1x, u1y = math.cos(theta), math.sin(theta)
-        u2x, u2y = -u1y, u1x
-
-        p1 = dx * u1x + dy * u1y
-        p2 = dx * u2x + dy * u2y
-        s1 = float(np.mean(p1 * p1 * p1)) / max(1e-6, math.pow(lam_max, 1.5))
-        s2 = float(np.mean(p2 * p2 * p2)) / max(1e-6, math.pow(lam_min, 1.5))
-
-        if abs(s1) >= abs(s2) and abs(s1) >= 0.10:
-            vx, vy = (u1x, u1y) if s1 > 0 else (-u1x, -u1y)
-        elif abs(s2) >= 0.10:
-            vx, vy = (u2x, u2y) if s2 > 0 else (-u2x, -u2y)
+        # 若小三角明确位于铭牌左/右侧（◀ 名字 / 名字 ▶）或上/下方，其相对方位天然无栅格离散噪声。
+        if gx >= px + pw and abs(gy - pcy) <= ph * 0.95:
+            vx, vy = 1.0, 0.0
+        elif gx <= px and abs(gy - pcy) <= ph * 0.95:
+            vx, vy = -1.0, 0.0
+        elif gy <= py and abs(gx - pcx) <= pw * 0.65:
+            vx, vy = 0.0, -1.0
+        elif gy >= py + ph and abs(gx - pcx) <= pw * 0.65:
+            vx, vy = 0.0, 1.0
         else:
-            rvx = gx - pcx
-            rvy = gy - pcy
-            rnorm = math.hypot(rvx, rvy)
-            if rnorm < 1e-3:
-                continue
-            vx, vy = rvx / rnorm, rvy / rnorm
+            dx = xs.astype(np.float64) - cx_local
+            dy = ys.astype(np.float64) - cy_local
+            c_xx = float(np.mean(dx * dx))
+            c_yy = float(np.mean(dy * dy))
+            c_xy = float(np.mean(dx * dy))
+            trace = c_xx + c_yy
+            det_term = math.hypot(c_xx - c_yy, 2.0 * c_xy)
+            lam_max = 0.5 * (trace + det_term)
+            lam_min = max(1e-6, 0.5 * (trace - det_term))
+
+            theta = 0.5 * math.atan2(2.0 * c_xy, c_xx - c_yy)
+            u1x, u1y = math.cos(theta), math.sin(theta)
+            u2x, u2y = -u1y, u1x
+
+            p1 = dx * u1x + dy * u1y
+            p2 = dx * u2x + dy * u2y
+            s1 = float(np.mean(p1 * p1 * p1)) / max(1e-6, math.pow(lam_max, 1.5))
+            s2 = float(np.mean(p2 * p2 * p2)) / max(1e-6, math.pow(lam_min, 1.5))
+
+            if xs.size >= 24 and abs(s1) >= abs(s2) and abs(s1) >= 0.12:
+                vx, vy = (u1x, u1y) if s1 > 0 else (-u1x, -u1y)
+            elif xs.size >= 24 and abs(s2) >= 0.12:
+                vx, vy = (u2x, u2y) if s2 > 0 else (-u2x, -u2y)
+            else:
+                if rnorm < 1e-3:
+                    continue
+                vx, vy = rvx / rnorm, rvy / rnorm
+            if rnorm > 2.0 and (vx * rvx + vy * rvy) < 0.0:
+                vx, vy = -vx, -vy
 
         # Align with outward direction from viewport center when near an edge.
         out_x = gx - w_img * 0.5
@@ -1319,6 +1341,21 @@ def _make_runtime_ocr_reader(
     return _reader
 
 
+def _zoom_map_to_max(runtime: Any, *, clicks: int = 8) -> np.ndarray | None:
+    """点击 M 图左侧 `+` 按钮放大至最大平面倍率，消除星球曲面拱曲与边缘透视畸变。"""
+    click_fn = getattr(runtime, "click", None)
+    if not callable(click_fn):
+        return None
+    # 与 _flat_wasd._ZOOM_PLUS_CLICK = (0.036, 0.312) 对齐的 1280x720 归一化坐标 (46, 225)。
+    for _ in range(max(1, int(clicks))):
+        if getattr(runtime, "stopped", False):
+            return None
+        click_fn(46, 225, post_delay=0.09)
+    if callable(getattr(runtime, "sleep", None)):
+        runtime.sleep(0.22)
+    return runtime.capture()
+
+
 def locate_player_on_map_closed_loop(
     runtime: Any,
     *,
@@ -1328,6 +1365,7 @@ def locate_player_on_map_closed_loop(
     close_on_finish: bool = False,
     enable_ocr: bool = False,
     settle_s: float = POST_PAN_SETTLE_S,
+    zoom_max_after_found: bool = False,
 ) -> MapPlayerLocateSummary:
     """Open (if needed) and closed-loop pan the M-map until the player is located.
 
@@ -1361,9 +1399,10 @@ def locate_player_on_map_closed_loop(
     reached_boundary = False
     last_frame: np.ndarray | None = None
     last_result: MapPlayerLocateFrameResult | None = None
+    zoomed_to_max = False
 
     try:
-        for step in range(max_steps + 1):
+        for step in range(max_steps + 7):
             if getattr(runtime, "stopped", False):
                 return MapPlayerLocateSummary(
                     succeeded=False,
@@ -1399,8 +1438,25 @@ def locate_player_on_map_closed_loop(
                 not_found_step=max(0, not_found_step - 1),
             )
 
-            if direction is None or step >= max_steps:
+            eff_limit = max_steps + (6 if zoomed_to_max else 0)
+            if direction is None or step >= eff_limit:
                 succeeded = result.state == MapPlayerLocateState.IN_VIEW and result.primary is not None
+                # 先在宽视野下找到并居中玩家，再放大至最大平面倍率做二次微调，彻底避开曲面畸变！
+                if (
+                    succeeded
+                    and zoom_max_after_found
+                    and not zoomed_to_max
+                    and callable(getattr(runtime, "click", None))
+                ):
+                    zoomed_to_max = True
+                    stalled.clear()
+                    stall_hits.clear()
+                    last_dir = None
+                    runtime.log("[map_player_locator] 已找到并居中角色，正在放大地图至最大倍率以消除球面曲面影响…")
+                    z_fr = _zoom_map_to_max(runtime, clicks=8)
+                    if z_fr is not None:
+                        last_frame = z_fr
+                    continue
                 if reason in ("boundary_stalled", "centered_blurred_boundary", "off_screen_boundary_stalled", "sweep_all_stalled"):
                     reached_boundary = True
                 if succeeded and result.primary is not None:

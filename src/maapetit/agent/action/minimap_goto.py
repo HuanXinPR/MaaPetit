@@ -567,6 +567,11 @@ class MinimapGotoAction(CustomAction):
         tx = float(raw_x) if raw_x not in (None, "") else None
         ty = float(raw_y) if raw_y not in (None, "") else None
         standby = float(params.get("standby_sec", 25.0) if params.get("standby_sec") not in (None, "") else 25.0)
+        # 点击悬浮小地图会使游戏短暂失焦，强制将 FocusLost 设为 return 自动切回游戏前台，绝不挂起干等。
+        try:
+            context.override_pipeline({"MaaPetit_FocusLost": {"custom_action_param": {"mode": "return"}}})
+        except Exception:
+            pass
         runtime = Runtime(context)
         return run_minimap_goto(
             runtime,

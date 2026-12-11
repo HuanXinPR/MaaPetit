@@ -208,7 +208,7 @@ def _is_floating_name_badge(hsv: np.ndarray, lab: np.ndarray, box: tuple[int, in
     if (x1 - x0) < 6 or (y1 - y0) < 6:
         return (False, 0.0)
     sh, sl = hsv[y0:y1, x0:x1], lab[y0:y1, x0:x1]
-    white = ((sh[:, :, 1] <= 55) & (sh[:, :, 2] >= 200)).astype(np.uint8)
+    white = ((sh[:, :, 1] <= 62) & (sh[:, :, 2] >= 172)).astype(np.uint8)
     w_cnt = int(np.count_nonzero(white))
     area = float((x1 - x0) * (y1 - y0))
     w_ratio = w_cnt / max(1.0, area)
@@ -314,10 +314,10 @@ def _scan_visual_offscreen_indicators(
     # 全画幅 1280x720 扩展至 (0,8,1280,562) 后，仍覆盖实机顶边停靠线 (y≈69..94) 与南侧友邻上方/底边带；裁切瓦片保持 14px 防误报。
     band_y_north = max(28, int(round(90 * scale))) if is_full else max(14, int(round(14 * scale)))
     band_y_south = max(48, int(round(112 * scale))) if is_full else max(14, int(round(14 * scale)))
-    area_lo = max(10, int(round(10 * scale * scale)))
+    area_lo = max(6, int(round(8 * scale * scale)))
     area_hi = max(60, int(round(62 * scale * scale)))
 
-    mw = ((hsv[:, :, 1] <= 50) & (hsv[:, :, 2] >= 210)).astype(np.uint8)
+    mw = ((hsv[:, :, 1] <= 58) & (hsv[:, :, 2] >= 176)).astype(np.uint8)
     n_cc, lbl, st, _ = cv2.connectedComponentsWithStats(mw, connectivity=8)
     out: list[OffscreenNameIndicator] = []
     text_w = max(46, int(round(56 * scale)))

@@ -87,6 +87,22 @@
         "petit_linux_portal"
       ],
       "option": []
+    },
+    {
+      "name": "coastal_route_test",
+      "label": "$task.coastal_route_test.label",
+      "description": "$task.coastal_route_test.description",
+      "group": [
+        "developer"
+      ],
+      "default_check": false,
+      "entry": "MaaPetit_CoastalRouteTest",
+      "controller": [
+        "petit_windows",
+        "petit_linux_gamescope",
+        "petit_linux_portal"
+      ],
+      "option": []
     }
   ]
 }
