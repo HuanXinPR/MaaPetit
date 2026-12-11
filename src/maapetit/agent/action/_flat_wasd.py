@@ -25,7 +25,8 @@ _REGION_TOGGLE_ROI = (0.865, 0.032, 0.922, 0.080)
 _REGION_TOGGLE_CLICK = (0.892, 0.056)
 _REGION_YELLOW_THRESHOLD = 0.22
 _ZOOM_PLUS_CLICK = (0.036, 0.312)
-_SAFE_CROP = (0.08, 0.12, 0.92, 0.68)
+# 左侧 0..0.065 为缩放条故裁 0.08；右侧 y∈[0.12,0.68] 无 HUD，扩至 0.96 以完整保留东界物理尽头处的第 13 列区块。
+_SAFE_CROP = (0.08, 0.12, 0.96, 0.68)
 
 # 与 BPP `MapScannerOptions` / `MapScannerService` 一致的默认参数
 _CORNER_SEEK_HOLD_SEC = 0.50

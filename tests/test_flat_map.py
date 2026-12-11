@@ -101,6 +101,71 @@ class TestDetectAndRectify(unittest.TestCase):
         self.assertEqual(tuple(out[16, 8]), tuple(colors[0]))
         self.assertEqual(tuple(out[16, 40]), tuple(colors[1]))
 
+    def test_detect_chunk_grid_preserves_13th_eastern_column_at_camera_limit(self):
+        # 还原实机 3317×2713 全岛拼接几何：13 条可见竖向绿线（k=0..12，间距 261 px），
+        # 西侧 k=0 前余 94 px（36.0% < 45%，对应 gx=320 外侧非 WorldGrid 海面），
+        # 东侧 k=12 后余 92 px（35.2% ∈ [30%, 45%)，对应相机东移物理止点截断的第 13 列区块）。
+        pitch = 260
+        x_measured = [94 + k * pitch for k in range(13)]  # last = 3214
+        w = x_measured[-1] + 92  # 3306 (right margin = 92/260 = 0.354)
+        y_measured = [120 + k * pitch for k in range(9)]
+        h = y_measured[-1] + 40
+        pano = np.full((h, w, 3), (75, 115, 45), dtype=np.uint8)
+        for x in x_measured:
+            pano[:, x : x + 2] = (20, 225, 40)
+        for y in y_measured:
+            pano[y : y + 2, :] = (20, 225, 40)
+
+        grid = detect_chunk_grid(pano)
+        self.assertIsNotNone(grid)
+        assert grid is not None
+        self.assertEqual(grid.chunks_x, 13)
+        self.assertEqual(grid.cells_x, 208)
+        self.assertAlmostEqual(grid.x_lines[0], 94.0, delta=2.0)
+        self.assertAlmostEqual(grid.x_lines[-1], 94.0 + 13 * pitch, delta=4.0)
+
+        rect, valid = rectify_to_square_chunks(pano, grid, cell_px=4)
+        chunk_px = 16 * 4
+        self.assertEqual(rect.shape[1], 13 * chunk_px)
+        # 第 13 列外推海面应无缝延拓边缘海色，不产生 BORDER_CONSTANT 三次插值黑边，且 valid 严格置 0。
+        self.assertGreater(int(rect[:, -1].max(axis=1).min()), 60)
+        self.assertEqual(int(valid[:, -1].max()), 0)
+        mid_y = rect.shape[0] // 2
+        self.assertEqual(int(valid[mid_y, 12 * chunk_px + 4]), 255)
+
+    def test_detect_chunk_grid_caps_dual_unmeasured_x_extrapolation_at_13_chunks(self):
+        # 2K 宽余量场景：13 条实测竖绿线左右两侧余量均 > 45% 时，不额外拼出第 14 列，锚定首条实测线 gx=320。
+        pitch = 240
+        x_measured = [130 + k * pitch for k in range(13)]  # left = 54.2%
+        w = x_measured[-1] + 135  # right = 56.3%
+        y_measured = [40 + k * pitch for k in range(10)]
+        h = y_measured[-1] + 40
+        pano = np.full((h, w, 3), (70, 110, 40), dtype=np.uint8)
+        for x in x_measured:
+            pano[:, x : x + 2] = (20, 225, 40)
+        for y in y_measured:
+            pano[y : y + 2, :] = (20, 225, 40)
+
+        grid = detect_chunk_grid(pano)
+        self.assertIsNotNone(grid)
+        assert grid is not None
+        self.assertEqual(grid.chunks_x, 13)
+        self.assertAlmostEqual(grid.x_lines[0], 130.0, delta=2.0)
+
+    def test_wasd_safe_crop_expands_right_margin_without_hud_overlap(self):
+        from maapetit.agent.action._flat_wasd import _SAFE_CROP
+        from maapetit.agent.navigation.map_player_locator import HUD_EXCLUDE_RECTS
+
+        cx0, cy0, cx1, cy1 = _SAFE_CROP
+        self.assertAlmostEqual(cx0, 0.08)
+        self.assertGreaterEqual(cx1, 0.95)
+        for hx0, hy0, hx1, hy1 in HUD_EXCLUDE_RECTS:
+            overlap_x = max(0.0, min(cx1, hx1) - max(cx0, hx0))
+            overlap_y = max(0.0, min(cy1, hy1) - max(cy0, hy0))
+            # 左下标签栏 (0.03..0.39, 0.675..0.79) 仅与 y=0.68 有 0.005 极薄擦边（<=3.6px@720p），右侧无任何 HUD 交叠。
+            if hx0 >= 0.5:
+                self.assertEqual(overlap_x * overlap_y, 0.0)
+
 
 class TestFlatMapBundle(unittest.TestCase):
     def _bundle(self) -> FlatMapBundle:

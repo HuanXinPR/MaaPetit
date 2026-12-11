@@ -208,13 +208,20 @@ def _prominent_peaks(profile: np.ndarray, min_dist: int, min_strength: float = 0
 
 
 def _detect_axis_lines(
-    profile: np.ndarray, period_min: float, period_max: float, margin_extend: float = 0.45,
+    profile: np.ndarray,
+    period_min: float,
+    period_max: float,
+    margin_extend: float | tuple[float, float] = 0.45,
 ) -> tuple[list[float], float]:
     """先由中位间距定周期，再等距拟合补全测量不到的那几条线（BPP `DetectAxisLines`）。
 
     为什么要拟合：拼接图边缘可能太小看不到网格线，直接丢会截掉整块区域；
     反过来硬连相邻峰也建不出等距网格。用线性回归取斜率当周期，缺的按 `k*period` 补。
     """
+    if isinstance(margin_extend, tuple):
+        margin_lo, margin_hi = float(margin_extend[0]), float(margin_extend[1])
+    else:
+        margin_lo = margin_hi = float(margin_extend)
     n = int(profile.size)
     peaks = _prominent_peaks(profile, max(2, int(round(period_min * 0.75))))
     if len(peaks) < 3:
@@ -243,12 +250,25 @@ def _detect_axis_lines(
     k_min = int(math.floor((0.0 - intercept) / slope))
     k_max = int(math.ceil(((n - 1) - intercept) / slope))
     lines: list[float] = []
+    chosen_ks: list[int] = []
     for k in range(k_min, k_max + 1):
         pred = slope * k + intercept
-        if pred < -slope * (1.0 - margin_extend) or pred > (n - 1) + slope * (1.0 - margin_extend):
+        if pred < -slope * (1.0 - margin_lo) or pred > (n - 1) + slope * (1.0 - margin_hi):
             continue
         hit = indexed.get(k)
         lines.append(hit[0] if (hit is not None and abs(hit[0] - pred) <= slope * 0.08) else pred)
+        chosen_ks.append(k)
+    # 整岛水平 WorldGrid 为 13 chunk（gx=320..528），M 图相机只画 gx=320..512 共 13 条竖绿线（12 个内区间），
+    # 第 14 条边界（gx=528）落在相机东移物理止点外侧。若左右两端同时发生无实测峰外推导致变成 14 chunk，
+    # 仅保留东侧第 13 列（与 WorldGrid gx_min=320 零偏移对齐）。
+    if (
+        margin_hi < margin_lo
+        and len(lines) == 15
+        and len(indexed) == 13
+        and chosen_ks[0] not in indexed
+        and chosen_ks[-1] not in indexed
+    ):
+        lines = lines[1:]
     return lines, slope
 
 
@@ -285,8 +305,9 @@ def detect_chunk_grid(
     mask = ((green - blurred) > 10.0) & (g > b + 8.0) & (g > r + 6.0)
     prof_x = mask.mean(axis=0)
     prof_y = mask.mean(axis=1)
-    x_lines, dx = _detect_axis_lines(prof_x, period_min, period_max)
-    y_lines, dy = _detect_axis_lines(prof_y, period_min, period_max)
+    # 东侧（右侧）第 13 列区块常因相机东界止点与视口裁剪仅露出约 30%~44% 宽度，放宽右外推阈值至 0.30 以免整列被裁。
+    x_lines, dx = _detect_axis_lines(prof_x, period_min, period_max, margin_extend=(0.45, 0.30))
+    y_lines, dy = _detect_axis_lines(prof_y, period_min, period_max, margin_extend=0.45)
     if len(x_lines) < min_chunks + 1 or len(y_lines) < min_chunks + 1 or dx <= 0 or dy <= 0:
         return None
     ratio = dy / max(dx, 1e-6)
@@ -324,9 +345,10 @@ def rectify_to_square_chunks(
     out_w, out_h = int(src_x.size), int(src_y.size)
     map_x = np.ascontiguousarray(np.broadcast_to(src_x[None, :], (out_h, out_w)))
     map_y = np.ascontiguousarray(np.broadcast_to(src_y[:, None], (out_h, out_w)))
+    # 图像层使用 BORDER_REPLICATE 避免三次插值在画布边缘与 (0,0,0) 混色产生暗黑过渡带；几何有效域仍由下方 valid 严格限定。
     out = cv2.remap(
         bgr, map_x, map_y, interpolation=cv2.INTER_CUBIC,
-        borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0),
+        borderMode=cv2.BORDER_REPLICATE,
     )
     h, w = bgr.shape[:2]
     base_valid = (
