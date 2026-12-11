@@ -27,6 +27,7 @@ export function MinimapToolbarButtons({ desktopHeaderMode = false }: { desktopHe
   const [busy, setBusy] = useState(false);
   const [lastError, setLastError] = useState<string | null>(null);
   const busyRef = useRef(false);
+  const lastOpenedAtRef = useRef(0);
 
   const reportError = (action: string, err: unknown) => {
     const detail = formatInvokeError(err);
@@ -47,14 +48,22 @@ export function MinimapToolbarButtons({ desktopHeaderMode = false }: { desktopHe
 
     void (async () => {
       try {
-        const em = await invoke<boolean>('get_minimap_edit_mode');
-        if (alive) setEditing(Boolean(em));
+        const [em, vis] = await Promise.all([
+          invoke<boolean>('get_minimap_edit_mode'),
+          invoke<boolean>('get_minimap_visible').catch(() => false),
+        ]);
+        if (alive) {
+          setEditing(Boolean(em));
+          setVisible(Boolean(vis));
+          if (vis) lastOpenedAtRef.current = Date.now();
+        }
       } catch (err) {
-        console.warn('[minimap] failed to query initial edit mode:', err);
+        console.warn('[minimap] failed to query initial minimap state:', err);
       }
       const u1 = await listen<boolean>('minimap:visibility', (ev) => {
         if (!alive) return;
         const next = Boolean(ev.payload);
+        if (next) lastOpenedAtRef.current = Date.now();
         setVisible(next);
         updateMinimapSettings({ enabled: next });
       });
@@ -99,6 +108,9 @@ export function MinimapToolbarButtons({ desktopHeaderMode = false }: { desktopHe
 
   const handleToggleWindow = async () => {
     if (busyRef.current) return;
+    if (visible && Date.now() - lastOpenedAtRef.current < 350) {
+      return;
+    }
     busyRef.current = true;
     setBusy(true);
     try {
@@ -117,6 +129,7 @@ export function MinimapToolbarButtons({ desktopHeaderMode = false }: { desktopHe
           height: minimap.height,
           editMode: false,
         });
+        lastOpenedAtRef.current = Date.now();
         setVisible(true);
         setLastError(null);
         updateMinimapSettings({ enabled: true });

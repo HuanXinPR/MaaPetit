@@ -394,6 +394,7 @@ pub fn run() {
             commands::minimap::set_minimap_allow_capture,
             commands::minimap::save_minimap_screenshot,
             commands::minimap::get_minimap_edit_mode,
+            commands::minimap::get_minimap_visible,
             commands::minimap::sync_minimap_settings,
             commands::minimap::get_minimap_settings,
             commands::minimap::set_minimap_auto_show,

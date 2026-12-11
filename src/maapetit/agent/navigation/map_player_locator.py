@@ -161,6 +161,7 @@ class MapPlayerLocateSummary:
     elapsed_seconds: float
     reached_boundary: bool
     frame: np.ndarray | None = None
+    zoomed_to_max: bool = False
 
 
 @dataclass(frozen=True)
@@ -1148,6 +1149,7 @@ def plan_pan_direction(
     stalled: Mapping[str, bool] | None = None,
     last_dir: str | None = None,
     not_found_step: int = 0,
+    zoomed_max: bool = False,
 ) -> tuple[str | None, int, str]:
     """Plan the next map pan command: ``(direction, hold_ms, reason)``.
 
@@ -1158,6 +1160,14 @@ def plan_pan_direction(
     fw = max(1, result.frame_width)
     fh = max(1, result.frame_height)
     res_mul = 1.0 if (fw >= 2200 or fh >= 1300) else 1.45
+    tol_mul = 1.18 if zoomed_max else 1.0
+    min_h = (38.0 if zoomed_max else 65.0) * res_mul
+    max_h = (105.0 if zoomed_max else 240.0) * res_mul
+    gain_h = (145.0 if zoomed_max else 340.0) * res_mul
+
+    def _damp_reversal(direction: str, raw_hold: float, floor_ms: float = 35.0) -> int:
+        damp = 0.52 if (last_dir is not None and direction == _OPPOSITE_DIR.get(last_dir)) else 1.0
+        return int(round(max(floor_ms, raw_hold * damp)))
 
     if result.state == MapPlayerLocateState.IN_VIEW and result.primary is not None:
         det = result.primary
@@ -1166,8 +1176,8 @@ def plan_pan_direction(
         ex = nx - TARGET_CENTER_X
         ey = ny - TARGET_CENTER_Y
         is_blurred = bool(det.orange_arrow is not None and det.orange_arrow.is_blurred)
-        tol_x = BLUR_TOL_X if is_blurred else CLEAR_TOL_X
-        tol_y = BLUR_TOL_Y if is_blurred else CLEAR_TOL_Y
+        tol_x = (BLUR_TOL_X if is_blurred else CLEAR_TOL_X) * tol_mul
+        tol_y = (BLUR_TOL_Y if is_blurred else CLEAR_TOL_Y) * tol_mul
 
         if abs(ex) <= tol_x and abs(ey) <= tol_y and not is_blurred:
             return (None, 0, "centered_clear")
@@ -1185,7 +1195,7 @@ def plan_pan_direction(
             )
             if direction is None:
                 return (None, 0, "centered_blurred_boundary")
-            hold_ms = int(round(max(65.0 * res_mul, min(240.0 * res_mul, err * 340.0 * res_mul))))
+            hold_ms = _damp_reversal(direction, max(min_h, min(max_h, err * gain_h)))
             return (direction, hold_ms, "deblur_center")
 
         direction, err = choose_pan_axis(
@@ -1199,7 +1209,7 @@ def plan_pan_direction(
         )
         if direction is None:
             return (None, 0, "boundary_stalled")
-        hold_ms = int(round(max(65.0 * res_mul, min(240.0 * res_mul, err * 340.0 * res_mul))))
+        hold_ms = _damp_reversal(direction, max(min_h, min(max_h, err * gain_h)))
         return (direction, hold_ms, "center_player")
 
     if result.state == MapPlayerLocateState.OFF_SCREEN and result.primary is not None:
@@ -1234,7 +1244,8 @@ def plan_pan_direction(
             )
         if direction is None:
             return (None, 0, "off_screen_boundary_stalled")
-        return (direction, int(round(240.0 * res_mul)), "pull_off_screen")
+        pull_base = (135.0 if zoomed_max else 240.0) * res_mul
+        return (direction, _damp_reversal(direction, pull_base, floor_ms=55.0), "pull_off_screen")
 
     # NOT_FOUND fallback: step 0 unhide behind bottom bar (south), step 1 north,
     # then serpentine east/west alternating with north/south.
@@ -1252,10 +1263,11 @@ def plan_pan_direction(
         "east",
     )
     start_idx = max(0, int(not_found_step)) % len(sweep_plan)
+    sweep_base = int(round((145.0 if zoomed_max else 260.0) * res_mul))
     for offset in range(len(sweep_plan)):
         cand = sweep_plan[(start_idx + offset) % len(sweep_plan)]
         if not stalled_map.get(cand, False):
-            return (cand, int(round(260.0 * res_mul)), "not_found_sweep")
+            return (cand, sweep_base, "not_found_sweep")
     return (None, 0, "sweep_all_stalled")
 
 
@@ -1278,7 +1290,7 @@ def _safe_map_mad(frame_a: np.ndarray, frame_b: np.ndarray) -> float:
 
 def _pan_map(runtime: Any, direction: str, hold_ms: int) -> None:
     """Pan the M-map via semantic GameKeys hold_key, Win32 VK fallback, or swipe."""
-    hold_s = max(0.05, float(hold_ms) / 1000.0)
+    hold_s = max(0.032, float(hold_ms) / 1000.0)
     action = _DIR_TO_ACTION.get(direction)
     hold_fn = getattr(runtime, "hold_key", None)
     if action is not None and callable(hold_fn):
@@ -1400,9 +1412,12 @@ def locate_player_on_map_closed_loop(
     last_frame: np.ndarray | None = None
     last_result: MapPlayerLocateFrameResult | None = None
     zoomed_to_max = False
+    zoom_step_start: int | None = None
+    axis_reversals = 0
+    best_zoomed_hit: tuple[float, np.ndarray, MapPlayerLocateFrameResult] | None = None
 
     try:
-        for step in range(max_steps + 7):
+        for step in range(max_steps + 6):
             if getattr(runtime, "stopped", False):
                 return MapPlayerLocateSummary(
                     succeeded=False,
@@ -1415,6 +1430,7 @@ def locate_player_on_map_closed_loop(
                     elapsed_seconds=round(time.monotonic() - t0, 2),
                     reached_boundary=reached_boundary,
                     frame=last_frame,
+                    zoomed_to_max=zoomed_to_max,
                 )
 
             frame = runtime.capture()
@@ -1425,6 +1441,14 @@ def locate_player_on_map_closed_loop(
                 ocr_reader=ocr_reader,
             )
             last_result = result
+            if zoomed_to_max and result.state == MapPlayerLocateState.IN_VIEW and result.primary is not None:
+                fw_r, fh_r = float(max(1, result.frame_width)), float(max(1, result.frame_height))
+                err_r = math.hypot(
+                    result.primary.player_pos[0] / fw_r - TARGET_CENTER_X,
+                    result.primary.player_pos[1] / fh_r - TARGET_CENTER_Y,
+                )
+                if best_zoomed_hit is None or err_r < best_zoomed_hit[0]:
+                    best_zoomed_hit = (err_r, frame, result)
 
             if result.state == MapPlayerLocateState.NOT_FOUND:
                 not_found_step += 1
@@ -1436,9 +1460,14 @@ def locate_player_on_map_closed_loop(
                 stalled=stalled,
                 last_dir=last_dir,
                 not_found_step=max(0, not_found_step - 1),
+                zoomed_max=zoomed_to_max,
             )
+            if zoomed_to_max and direction is not None and last_dir is not None and direction == _OPPOSITE_DIR.get(last_dir):
+                axis_reversals += 1
+                if axis_reversals >= 2 and result.state == MapPlayerLocateState.IN_VIEW and result.primary is not None:
+                    direction, hold_ms, reason = None, 0, "centered_damped"
 
-            eff_limit = max_steps + (6 if zoomed_to_max else 0)
+            eff_limit = (zoom_step_start + 4) if zoom_step_start is not None else max_steps
             if direction is None or step >= eff_limit:
                 succeeded = result.state == MapPlayerLocateState.IN_VIEW and result.primary is not None
                 # 先在宽视野下找到并居中玩家，再放大至最大平面倍率做二次微调，彻底避开曲面畸变！
@@ -1449,6 +1478,8 @@ def locate_player_on_map_closed_loop(
                     and callable(getattr(runtime, "click", None))
                 ):
                     zoomed_to_max = True
+                    zoom_step_start = step + 1
+                    axis_reversals = 0
                     stalled.clear()
                     stall_hits.clear()
                     last_dir = None
@@ -1457,6 +1488,10 @@ def locate_player_on_map_closed_loop(
                     if z_fr is not None:
                         last_frame = z_fr
                     continue
+                if not succeeded and zoomed_to_max and best_zoomed_hit is not None:
+                    _, frame, result = best_zoomed_hit
+                    succeeded = True
+                    reason = "recovered_zoomed_in_view"
                 if reason in ("boundary_stalled", "centered_blurred_boundary", "off_screen_boundary_stalled", "sweep_all_stalled"):
                     reached_boundary = True
                 if succeeded and result.primary is not None:
@@ -1486,6 +1521,7 @@ def locate_player_on_map_closed_loop(
                     elapsed_seconds=round(time.monotonic() - t0, 2),
                     reached_boundary=reached_boundary,
                     frame=frame,
+                    zoomed_to_max=zoomed_to_max,
                 )
 
             key_label = _DIR_TO_KEY_NAME.get(direction, direction)

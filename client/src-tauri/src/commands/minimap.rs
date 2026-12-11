@@ -305,6 +305,7 @@ pub fn ensure_watcher_started(app: &AppHandle, state: &Arc<MinimapState>) {
                         } else {
                             apply_window_appearance(&win, &window_mode, edit_mode, allow_capture);
                             let _ = app_h.emit_to("main", "minimap:visibility", true);
+                            log::info!("检测到小地图任务激活，autoShow 自动弹出悬浮小地图");
                         }
                     }
                     Err(err) => {
@@ -314,6 +315,7 @@ pub fn ensure_watcher_started(app: &AppHandle, state: &Arc<MinimapState>) {
                 }
             } else if !active && visible && !pinned && !edit_mode {
                 if let Some(win) = app_h.get_webview_window(MINIMAP_WINDOW_LABEL) {
+                    log::info!("小地图任务已结束且窗口未固定，autoShow 自动隐藏悬浮小地图");
                     let _ = win.hide();
                     let _ = app_h.emit_to("main", "minimap:visibility", false);
                 }
@@ -435,9 +437,16 @@ pub async fn set_minimap_window_mode(
     window_mode: String,
 ) -> Result<String, String> {
     let mode = normalize_window_mode(&window_mode)?;
+    let is_vis = app
+        .get_webview_window(MINIMAP_WINDOW_LABEL)
+        .and_then(|w| w.is_visible().ok())
+        .unwrap_or(false);
     let (edit_mode, allow_capture, cfg) = {
         let mut g = lock_inner(state.inner());
         g.window_mode = mode.clone();
+        if is_vis {
+            g.pinned_open = true;
+        }
         let cfg = json!({
             "opacity": g.opacity, "viewMode": g.view_mode, "zoom": g.zoom,
             "language": g.language, "windowMode": g.window_mode, "allowCapture": g.allow_capture,
@@ -502,6 +511,13 @@ pub fn save_minimap_screenshot(data_url: String) -> Result<String, String> {
 #[tauri::command]
 pub fn get_minimap_edit_mode(state: State<'_, Arc<MinimapState>>) -> bool {
     lock_inner(state.inner()).edit_mode
+}
+
+#[tauri::command]
+pub fn get_minimap_visible(app: AppHandle) -> bool {
+    app.get_webview_window(MINIMAP_WINDOW_LABEL)
+        .and_then(|w| w.is_visible().ok())
+        .unwrap_or(false)
 }
 
 /// 同步主窗/子窗偏好与窗口几何到 Rust 权威状态，跨独立 WebView2 data_directory 共享并防事件乒乓。
@@ -758,6 +774,7 @@ pub fn request_minimap_navigate(
     text.push('\n');
     let out_path = dir.join("minimap_nav_target.json");
     write_atomic(&out_path, text.as_bytes()).map_err(|e| format!("原子写入定点目标失败: {e}"))?;
+    lock_inner(state.inner()).pinned_open = true;
     state.inner().watcher_rescan.store(true, Ordering::SeqCst);
     ensure_watcher_started(&app, state.inner());
     let _ = app.emit_to("main", "minimap:navigate-requested", &payload);

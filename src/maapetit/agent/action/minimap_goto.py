@@ -169,13 +169,15 @@ def _build_pose_config(cal: dict[str, Any], res_px: int, cell_m: float) -> PoseC
     use_cal_speed = cal_flagged and (0.55 * walk_default <= raw_walk <= 1.65 * walk_default)
     v_walk = raw_walk if use_cal_speed else walk_default
     v_sprint = raw_sprint if (use_cal_speed and raw_sprint > raw_walk) else sprint_default
-    dpp = float(cal.get("deg_per_mouse_px") or 0.12)
+    dpp = float(cal.get("deg_per_mouse_px") or 0.046)
+    dpp_src = str(cal.get("dpp_source") or "")
     return PoseConfig(
         v_walk_px_s=v_walk,
         v_sprint_px_s=v_sprint,
         v_sprint_burst_px_s=v_sprint * 1.18,
         v_slow_walk_px_s=slow_default,
         deg_per_mouse_px=dpp,
+        dpp_source=dpp_src,
         tile_px=float(res_px),
         sigma_xy_init=max(2.0, res_px * 0.20),
         sigma_xy_floor=max(1.5, res_px * 0.12),
@@ -195,8 +197,12 @@ def _locate_player_anchor(
     planet_name: str,
     predicted_xy: tuple[float, float] | None = None,
 ) -> Any | None:
-    eff_r, eff_c = clamp_reprobe_grid(pano_cache.meta, 4, 4)
-    for zmode in ("max", "min"):
+    meta = pano_cache.meta or {}
+    eff_r, eff_c = clamp_reprobe_grid(meta, 4, 4)
+    # WASD 平面拉正底图（flat_wasd_rows / flat_rectified）严格按最大倍率尺度构建，回退 min 缩放只会尺度失配空滑 28 步。
+    is_flat_max = bool(meta.get("flat_rectified")) or meta.get("stitch_mode") == "flat_wasd_rows"
+    zoom_modes = ("max",) if is_flat_max else ("max", "min")
+    for zmode in zoom_modes:
         if runtime.stopped:
             return None
         anc = reprobe_player_on_map(
@@ -538,6 +544,12 @@ def run_minimap_goto(
                 )
                 if anc is not None:
                     pose.apply_map_anchor(anc.x, anc.y, anc.yaw_deg, allow_online_cal=True, now_sec=time.monotonic(), yaw_known=bool(anc.yaw_known))
+                    if pose.last_online_cal_updated:
+                        cal.update(pose.calibration_dict())
+                        try:
+                            store.save_calibration(cid, cal)
+                        except OSError:
+                            pass
                     runtime.log(
                         f"[闭环纠偏] 原因={reprobe_dec.reason}，M图重定位至 ({anc.x:.0f},{anc.y:.0f}) "
                         f"[{_cell_desc(grid, wg, anc.x, anc.y)}]，航向={pose.yaw_deg:.1f}°"

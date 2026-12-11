@@ -82,12 +82,14 @@ class PoseConfig:
     online_cal_max_ratio_err: float = 0.55
     dpp_source: str = ""
     dpp_turn_reprobe_deg: float = 20.0
+    _base_sigma_yaw_per_deg: float = 0.08
 
     def __post_init__(self) -> None:
         """未实测 dpp 时按「累计绝对转角」反推航向不确定度传播率（B3：不再按每度误差，而是转满 `dpp_turn_reprobe_deg` 度就重定位）。
 
         σ_yaw² = σ_anchor² + (ε·θ)² ⇒ 门限对应的绝对转角 θ = √(σ_thresh²−σ_anchor²)/ε；反过来 ε =
         √(σ_thresh²−σ_anchor²)/θ_reprobe（默认 18°/5°/20° → 0.87），用配置值推导，改阈值不会让重定位失效。"""
+        self._base_sigma_yaw_per_deg = float(self.sigma_yaw_per_deg)
         self.dpp_source = self.dpp_source or dpp_source_of(self.deg_per_mouse_px, calibrated=True)
         if self.dpp_source != "measured":
             gap = max(0.0, float(self.sigma_yaw_thresh) ** 2 - float(self.sigma_yaw_init) ** 2) ** 0.5
@@ -446,6 +448,7 @@ class PoseEstimator2D:
         if 0.02 <= est <= 2.0:
             cfg.deg_per_mouse_px = (1.0 - w) * k + w * max(0.4 * k, min(2.5 * k, est))
             cfg.dpp_source = self.dpp_source = "measured"
+            cfg.sigma_yaw_per_deg = float(getattr(cfg, "_base_sigma_yaw_per_deg", 0.08))
             self.last_online_cal_updated = True
 
     def _update_axis_speeds(
@@ -683,15 +686,23 @@ def reprobe_player_on_map(
             discovered_name=det.discovered_name, ambiguous=det.ambiguous, candidates_pano=det.candidates_pano,
         )
 
-    def _inspect(fr: np.ndarray | None, *, use_hint: bool = False) -> tuple[DetailedPanoLocate | None, tuple[float, float] | None]:
+    def _inspect(
+        fr: np.ndarray | None,
+        *,
+        use_hint: bool = False,
+        known_frame_xy: tuple[float, float] | None = None,
+        relaxed_conf: float | None = None,
+    ) -> tuple[DetailedPanoLocate | None, tuple[float, float] | None]:
         nonlocal last_state
         if fr is None or runtime.stopped:
             last_state = "stopped_or_empty"
             return (None, None)
         det = locate_player_on_pano_detailed(
             pano_cache, fr, h_rect, ocr_fn=ocr_fn, self_name=self_name,
-            planet_name=planet_name, hint_pano_xy=(predicted_xy if use_hint else None),
-            min_conf=min_conf, fallback_yaw_deg=fallback_yaw_deg,
+            planet_name=planet_name, predicted_frame_xy=known_frame_xy,
+            hint_pano_xy=(predicted_xy if use_hint else None),
+            min_conf=(min_conf if relaxed_conf is None else float(relaxed_conf)),
+            fallback_yaw_deg=fallback_yaw_deg,
         )
         if det is not None and det.pano_xy is not None:
             last_state = f"hit:{det.source}"
@@ -756,8 +767,9 @@ def reprobe_player_on_map(
         # 优先启用 PR #303 的 WASD 闭环玩家定位器：先在开图宽视野下顺着离屏箭头（如「名字 ▶」）
         # 快速找到并居中角色，随后在函数内自动放大至最大倍率（zoom_max_after_found）二次微调居中以消除球面曲率畸变！
         wasd_zoomed_max = False
+        pre_frame_xy: tuple[float, float] | None = None
         if can_wasd_pan and not runtime.stopped:
-            from .map_player_locator import locate_player_on_map_closed_loop
+            from .map_player_locator import MapPlayerLocateState, locate_player_on_map_closed_loop, to_normalized_1280x720
             want_zoom_max = mode == "max" and callable(getattr(runtime, "click", None))
             pre_sum = locate_player_on_map_closed_loop(
                 runtime,
@@ -771,7 +783,10 @@ def reprobe_player_on_map(
             swipes_used += int(pre_sum.pan_steps)
             if pre_sum.frame is not None and session.is_visible(pre_sum.frame, runtime=runtime):
                 center_frame = pre_sum.frame
-            if pre_sum.succeeded and want_zoom_max:
+                if pre_sum.final_state == MapPlayerLocateState.IN_VIEW and pre_sum.detection is not None:
+                    fh_p, fw_p = center_frame.shape[:2]
+                    pre_frame_xy = to_normalized_1280x720(pre_sum.detection.player_pos, fw_p, fh_p)
+            if want_zoom_max and (pre_sum.succeeded or getattr(pre_sum, "zoomed_to_max", False)):
                 wasd_zoomed_max = True
 
         # 若未走上述「先找到再放大到最大」闭环（例如仅支持 swipe 的离线/移动端桩或 zoom_mode=="min"），再按 mode 缩放。
@@ -787,7 +802,12 @@ def reprobe_player_on_map(
                 zoomed = _settle_center_roi(runtime, zoomed)
             if zoomed is not None and session.is_visible(zoomed, runtime=runtime):
                 center_frame = zoomed
-        det0, off0 = _inspect(center_frame, use_hint=True)
+                pre_frame_xy = None
+        det0, off0 = _inspect(center_frame, use_hint=True, known_frame_xy=pre_frame_xy)
+        if det0 is None and pre_frame_xy is not None:
+            det0, off0 = _inspect(
+                center_frame, use_hint=True, known_frame_xy=pre_frame_xy, relaxed_conf=min(float(min_conf), 0.22),
+            )
         if det0 is not None:
             return _to_anchor(det0, center_frame, used_spiral=False)
         if off0 is not None:

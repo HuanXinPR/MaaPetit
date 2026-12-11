@@ -424,3 +424,72 @@ def test_southern_crop_tab_bar_mask_and_seam_healing() -> None:
     diff = np.abs(canvas[115:155, 155:235].astype(np.int16) - world_img[115:155, 155:235].astype(np.int16))
     assert float(diff.mean()) < 1.5
     assert int(valid_cov[158, 300]) == 255
+
+
+def test_zoom_max_pan_damping_and_dpp_sigma_yaw_recovery() -> None:
+    from maapetit.agent.action.minimap_goto import _locate_player_anchor
+    from maapetit.agent.navigation.map_panorama import ISLAND_2D_CONFIG, IslandPanoramaCache
+    from maapetit.agent.navigation.map_player_locator import (
+        MapPlayerDetection,
+        MapPlayerLocateFrameResult,
+        MapPlayerLocateState,
+        plan_pan_direction,
+    )
+    from maapetit.agent.navigation.map_session import MapViewSession
+    from maapetit.agent.navigation.pose_fusion import PoseConfig, PoseEstimator2D
+
+    # 1. 放大到最大倍率后按键时长必须显著衰减，且同轴反向时再次减半防乒乓发散。
+    det = MapPlayerDetection(
+        state=MapPlayerLocateState.IN_VIEW,
+        player_pos=(640.0, 120.0),
+        confidence=0.9,
+        name_text="幻歆",
+    )
+    fr_res = MapPlayerLocateFrameResult(
+        state=MapPlayerLocateState.IN_VIEW,
+        primary=det,
+        all_detections=(det,),
+        candidate_plate_count=1,
+        frame_width=1280,
+        frame_height=720,
+    )
+    d_wide, h_wide, _ = plan_pan_direction(fr_res, zoomed_max=False)
+    d_zmax, h_zmax, _ = plan_pan_direction(fr_res, zoomed_max=True)
+    d_rev, h_rev, _ = plan_pan_direction(fr_res, last_dir="south", zoomed_max=True)
+    assert d_wide == d_zmax == d_rev == "north"
+    assert h_zmax <= int(h_wide * 0.65)
+    assert h_rev <= int(h_zmax * 0.65)
+
+    # 2. 在线学出实测 dpp 后，sigma_yaw_per_deg 必须恢复回 0.08，绝不能继续残留 >1.0 导致每 4.5s 弹 M 图。
+    cfg = PoseConfig(deg_per_mouse_px=0.046, sigma_yaw_thresh=24.0)
+    assert cfg.dpp_source != "measured"
+    assert cfg.sigma_yaw_per_deg > 1.0
+    pose = PoseEstimator2D(x=100.0, y=100.0, yaw_deg=0.0, config=cfg, yaw_known=True)
+    pose.apply_map_anchor(100.0, 100.0, 0.0, allow_online_cal=False, now_sec=1.0, yaw_known=True)
+    pose.predict_motion(1.0, move_forward=1.0, dx_mouse=1000.0)
+    pose.apply_map_anchor(100.0, 20.0, 102.0, allow_online_cal=True, now_sec=6.0, yaw_known=True)
+    pose.predict_motion(1.0, move_forward=1.0, dx_mouse=1000.0)
+    pose.apply_map_anchor(100.0, -60.0, 204.0, allow_online_cal=True, now_sec=12.0, yaw_known=True)
+    assert pose.dpp_source == "measured"
+    assert abs(pose.config.sigma_yaw_per_deg - 0.08) < 1e-6
+    # 恢复后即便一次转镜 120°，sigma_yaw 也远低于 24° 重探门限！
+    pose.predict_motion(0.2, move_forward=1.0, dx_mouse=1180.0)
+    assert pose.sigma_yaw < 16.0
+
+    # 3. flat_wasd_rows 高清底图不得回退到尺度失配的 min 缩放重探。
+    pc = IslandPanoramaCache(config=ISLAND_2D_CONFIG, scale=1.0)
+    pc.meta = {"stitch_mode": "flat_wasd_rows", "flat_rectified": True}
+    seen_modes: list[str] = []
+
+    import maapetit.agent.action.minimap_goto as mg_mod
+    orig_reprobe = mg_mod.reprobe_player_on_map
+    try:
+        mg_mod.reprobe_player_on_map = lambda *a, **kw: (seen_modes.append(kw.get("zoom_mode", "")), None)[1]
+        class _DummyRt:
+            stopped = False
+        _locate_player_anchor(
+            _DummyRt(), pc, np.eye(3), session=MapViewSession(), self_name="幻歆", planet_name="星海星",
+        )
+    finally:
+        mg_mod.reprobe_player_on_map = orig_reprobe
+    assert seen_modes == ["max"]
