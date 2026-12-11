@@ -10,6 +10,8 @@ import pytest
 from maapetit.agent.navigation import beacon_nav as _bn
 from maapetit.agent.navigation.map_player_locator import (
     MapPlayerLocateState,
+    _make_runtime_ocr_reader,
+    _pan_map,
     locate_map_player,
     locate_player_on_map_closed_loop,
     plan_pan_direction,
@@ -376,3 +378,174 @@ def test_closed_loop_not_found_unhides_south_first(monkeypatch: pytest.MonkeyPat
     assert summary.pan_steps == 1
     # First pan from NOT_FOUND must be south (VK_S = 0x53) to unhide behind bottom bar.
     assert rt.controller.events[0] == ("down", 0x53)
+
+
+@pytest.mark.parametrize(
+    ("tip_len", "base_half"),
+    [
+        (20.0, 12.4),  # Slender b/h ≈ 0.80 (< 2/sqrt(3) critical boundary)
+        (18.0, 14.0),  # Near-square b/h ≈ 1.00 (2.5D East/West foreshortening)
+        (16.0, 14.3),  # Near-equilateral b/h ≈ 1.155 (covariance degeneracy)
+        (13.0, 20.0),  # Wide chevron b/h ≈ 1.98
+    ],
+)
+@pytest.mark.parametrize(
+    ("screen_deg", "expected_compass"),
+    [
+        (-90.0, 0.0),
+        (-35.0, 55.0),
+        (0.0, 90.0),
+        (90.0, 180.0),
+        (180.0, 270.0),
+    ],
+)
+def test_dual_axis_skewness_eliminates_90deg_flip_across_aspect_ratios(
+    tip_len: float,
+    base_half: float,
+    screen_deg: float,
+    expected_compass: float,
+) -> None:
+    frame = _blank_map(1920, 1080)
+    px, py = 960, 460
+    _draw_nameplate(frame, px, py - 47, scale=1.0)
+    rad = math.radians(screen_deg)
+    ax, ay = px + math.cos(rad) * 16.0, py + math.sin(rad) * 16.0
+    _draw_triangle(
+        frame,
+        (ax, ay),
+        screen_deg,
+        tip_len=tip_len,
+        base_half=base_half,
+        fill_bgr=_ORANGE_BGR,
+    )
+
+    res = locate_map_player(frame)
+    assert res.state == MapPlayerLocateState.IN_VIEW
+    assert res.primary is not None
+    assert res.primary.orange_arrow is not None
+    diff = abs((res.primary.orange_arrow.compass_heading_deg - expected_compass + 180.0) % 360.0 - 180.0)
+    assert diff <= 18.0
+
+
+def test_runtime_ocr_reader_supports_ocrhit_objects_and_dicts() -> None:
+    class _FakeOCRHit:
+        def __init__(self, text: str) -> None:
+            self.text = text
+
+    class _HitRuntime:
+        def __init__(self) -> None:
+            self.seen_rois: list[tuple[int, int, int, int]] = []
+
+        def ocr(self, *, roi: tuple[int, int, int, int], frame: np.ndarray):
+            del frame
+            self.seen_rois.append(roi)
+            return [_FakeOCRHit("Son"), _FakeOCRHit("der")]
+
+    rt = _HitRuntime()
+    reader = _make_runtime_ocr_reader(rt)
+    assert reader is not None
+    frame = _blank_map(1920, 1080)
+    assert reader(frame, (960, 360, 192, 54)) == "Sonder"
+    assert rt.seen_rois == [(640, 240, 128, 36)]
+
+
+def test_pan_map_prefers_semantic_hold_key_and_passes_duration_ms_to_swipe() -> None:
+    class _SemanticKeyRuntime:
+        def __init__(self) -> None:
+            self.holds: list[tuple[str, float]] = []
+
+        def hold_key(self, action: str, duration_s: float) -> None:
+            self.holds.append((action, duration_s))
+
+    sem_rt = _SemanticKeyRuntime()
+    _pan_map(sem_rt, "east", 220)
+    assert len(sem_rt.holds) == 1
+    assert sem_rt.holds[0][0] == "right"
+    assert abs(sem_rt.holds[0][1] - 0.22) < 1e-6
+
+    class _SwipeOnlyRuntime:
+        def __init__(self) -> None:
+            self.swipes: list[tuple[int, int, int, int, int, float]] = []
+
+        def swipe(
+            self,
+            x1: int,
+            y1: int,
+            x2: int,
+            y2: int,
+            *,
+            duration_ms: int = 300,
+            post_delay: float = 0.0,
+        ) -> bool:
+            self.swipes.append((x1, y1, x2, y2, duration_ms, post_delay))
+            return True
+
+    sw_rt = _SwipeOnlyRuntime()
+    _pan_map(sw_rt, "west", 240)
+    assert sw_rt.swipes == [(280, 320, 960, 320, 240, 0.05)]
+
+
+def test_reprobe_player_on_map_uses_pure_cv_white_arrow_fallback_without_ocr() -> None:
+    from contextlib import contextmanager
+    from maapetit.agent.navigation.map_panorama import ISLAND_2D_CONFIG, IslandPanoramaCache
+    from maapetit.agent.navigation.map_rectify import build_trapezoid_homography
+    from maapetit.agent.navigation.pose_fusion import reprobe_player_on_map
+
+    rng = np.random.default_rng(77)
+    world = cv2.GaussianBlur(rng.integers(60, 175, size=(720, 1800, 3), dtype=np.uint8), (7, 7), 1.4)
+    cache = IslandPanoramaCache(config=ISLAND_2D_CONFIG, scale=1.0)
+    cache._set_pano_images(world)
+    cache.meta = {
+        "west_x": 10.0,
+        "east_x": 1790.0,
+        "tile_w": 1120,
+        "tile_h": 398,
+        "canvas_w": 1800,
+        "canvas_h": 720,
+        "scale": 1.0,
+    }
+    h_eye = build_trapezoid_homography(1120, 398, top_width_ratio=1.0)
+
+    def _make_view(ox: int, oy: int) -> np.ndarray:
+        fr = np.full((720, 1280, 3), (45, 58, 48), dtype=np.uint8)
+        vx, vy, vw, vh = cache.viewport_roi
+        fr[vy : vy + vh, vx : vx + vw] = world[oy : oy + vh, ox : ox + vw]
+        return fr
+
+    scale720 = 720.0 / 1080.0
+    f_off = _make_view(120, 140)
+    _draw_off_screen_marker(f_off, 1080, 310, arrow_offset=(48, 0), arrow_angle_deg=0.0, scale=scale720)
+
+    f_hit = _make_view(460, 140)
+    _draw_in_view_player(f_hit, 640, 290, facing_screen_deg=0.0, scale=scale720)
+
+    class _Session:
+        @contextmanager
+        def open(self, _rt):
+            yield f_off
+
+        @staticmethod
+        def is_visible(fr, *, runtime=None) -> bool:
+            del runtime
+            return fr is not None
+
+    class _SwipeSeqRuntime:
+        stopped = False
+
+        def __init__(self) -> None:
+            self.swipes: list[tuple[int, int, int, int]] = []
+
+        def swipe(self, x1: int, y1: int, x2: int, y2: int, **kwargs) -> bool:
+            del kwargs
+            self.swipes.append((x1, y1, x2, y2))
+            return True
+
+        def capture(self) -> np.ndarray:
+            return f_hit
+
+    rt = _SwipeSeqRuntime()
+    anchor = reprobe_player_on_map(rt, cache, h_eye, zoom_mode="keep", map_session=_Session())
+    assert anchor is not None
+    assert anchor.swipes_used == 1
+    assert anchor.yaw_known
+    assert abs((anchor.yaw_deg - 90.0 + 180.0) % 360.0 - 180.0) <= 18.0

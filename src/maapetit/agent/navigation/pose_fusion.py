@@ -666,7 +666,16 @@ def reprobe_player_on_map(
                       duration_ms=280, post_delay=0.22)
 
     def _to_anchor(det: DetailedPanoLocate, frame: np.ndarray | None, *, used_spiral: bool) -> PlayerMapAnchor:
+        nonlocal swipes_used
         assert det.pano_xy is not None and det.frame_xy is not None
+        if det.is_blurred and frame is not None and not runtime.stopped:
+            _center_on(frame, det.frame_xy)
+            swipes_used += 1
+            refreshed = runtime.capture()
+            if refreshed is not None and session.is_visible(refreshed, runtime=runtime):
+                det_clear, _ = _inspect(refreshed, use_hint=True)
+                if det_clear is not None and det_clear.pano_xy is not None and det_clear.frame_xy is not None:
+                    det, frame = det_clear, refreshed
         _center_on(frame, det.frame_xy)
         return PlayerMapAnchor(
             round(det.pano_xy[0], 2), round(det.pano_xy[1], 2), round(det.yaw_deg, 2), round(det.confidence, 3),

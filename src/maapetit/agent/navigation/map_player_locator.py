@@ -11,14 +11,14 @@ Standalone low-level navigation module that combines:
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
+from enum import StrEnum
 import math
 import time
 from typing import Any
 
 import cv2
 import numpy as np
-from strenum import StrEnum
 
 from maapetit.agent.navigation import beacon_nav as _bn
 
@@ -61,6 +61,12 @@ _DIR_TO_VK: dict[str, int] = {
     "south": 0x53,  # S
     "west": 0x41,   # A
     "east": 0x44,   # D
+}
+_DIR_TO_ACTION: dict[str, str] = {
+    "north": "forward",
+    "south": "backward",
+    "west": "left",
+    "east": "right",
 }
 _DIR_TO_KEY_NAME: dict[str, str] = {
     "north": "W",
@@ -431,74 +437,73 @@ def _extract_orange_arrow(
     sxy = float(np.mean(dx_a * dy_a))
 
     trace = sxx + syy
-    disc = math.sqrt(max(0.0, (sxx - syy) * (sxx - syy) + 4.0 * sxy * sxy))
-    lambda_min = 0.5 * (trace - disc)
-    if abs(sxy) > 1e-9:
-        min_vx = lambda_min - syy
-        min_vy = sxy
-    elif sxx <= syy:
-        min_vx, min_vy = 1.0, 0.0
+    det_term = math.hypot(sxx - syy, 2.0 * sxy)
+    lam_max = max(1e-6, 0.5 * (trace + det_term))
+    lam_min = max(1e-6, 0.5 * (trace - det_term))
+
+    theta = 0.5 * math.atan2(2.0 * sxy, sxx - syy)
+    u1x, u1y = math.cos(theta), math.sin(theta)
+    u2x, u2y = -u1y, u1x
+
+    p1 = dx_a * u1x + dy_a * u1y
+    p2 = dx_a * u2x + dy_a * u2y
+    span1 = float(p1.max() - p1.min())
+    span2 = float(p2.max() - p2.min())
+    min_span, max_span = min(span1, span2), max(span1, span2)
+    if min_span < 3.0 or max_span < 4.0 or (max_span / max(1e-6, min_span)) > 3.20:
+        return None
+
+    # Evaluate standardized 3rd-moment skewness on BOTH principal axes so wide
+    # chevrons (b/h > 2/sqrt(3)), 2.5D-foreshortened East/West arrows (b/h ≈ 1),
+    # and slender triangles (b/h < 2/sqrt(3)) select the true symmetry axis.
+    s1 = float(np.mean(p1 * p1 * p1)) / max(1e-6, math.pow(lam_max, 1.5))
+    s2 = float(np.mean(p2 * p2 * p2)) / max(1e-6, math.pow(lam_min, 1.5))
+    if strict and max(abs(s1), abs(s2)) < 0.20:
+        return None
+
+    if abs(s1) >= abs(s2):
+        fx, fy = (u1x, u1y) if s1 >= 0.0 else (-u1x, -u1y)
     else:
-        min_vx, min_vy = 0.0, 1.0
-
-    norm = math.hypot(min_vx, min_vy)
-    if norm < 1e-9:
-        return None
-    min_vx /= norm
-    min_vy /= norm
-    maj_vx = -min_vy
-    maj_vy = min_vx
-
-    proj_minor = dx_a * min_vx + dy_a * min_vy
-    proj_major = dx_a * maj_vx + dy_a * maj_vy
-    base_len = float(proj_major.max() - proj_major.min())
-    height_len = float(proj_minor.max() - proj_minor.min())
-    if height_len < 3.0 or base_len < 4.0:
-        return None
-
-    aspect_sep = base_len / height_len
-    min_asp = 1.00 if relaxed_blur else 1.12
-    if aspect_sep < min_asp or aspect_sep > 3.20:
-        return None
-
-    m2 = float(np.mean(proj_minor * proj_minor))
-    skew = float(np.mean(proj_minor * proj_minor * proj_minor))
-    std_minor = math.sqrt(max(1e-9, m2))
-    norm_skew = abs(skew) / max(1e-6, std_minor * std_minor * std_minor)
-    if strict and norm_skew < 0.22:
-        return None
-
-    if skew < 0.0:
-        min_vx = -min_vx
-        min_vy = -min_vy
-        proj_minor = -proj_minor
+        fx, fy = (u2x, u2y) if s2 >= 0.0 else (-u2x, -u2y)
 
     bx, by, bw, bh = comp_rect
     cx = mean_x + bx + ox
     cy = mean_y + by + oy
 
+    anisotropy = (lam_max - lam_min) / max(1e-6, lam_max + lam_min)
     if player_hint is not None:
         vx = cx - player_hint[0]
         vy = cy - player_hint[1]
         vnorm = math.hypot(vx, vy)
         if vnorm > 4.0 * scale:
-            dot = (vx * min_vx + vy * min_vy) / vnorm
+            ox_u, oy_u = vx / vnorm, vy / vnorm
+            dot = fx * ox_u + fy * oy_u
             if dot < -0.25:
-                min_vx = -min_vx
-                min_vy = -min_vy
-                proj_minor = -proj_minor
+                fx, fy = -fx, -fy
+                dot = -dot
+            # Near-equilateral degeneracy (lam_max ≈ lam_min at b/h = 2/sqrt(3))
+            # or DOF-blur skew noise: orbital ray from player center resolves heading.
+            if anisotropy < 0.12 or dot < 0.65:
+                fx, fy = ox_u, oy_u
 
-    sorted_pm = np.sort(proj_minor)
-    tip_idx = max(0, min(sorted_pm.size - 1, int(sorted_pm.size * 0.95)))
-    tip_mask = proj_minor >= sorted_pm[tip_idx]
+    proj_facing = dx_a * fx + dy_a * fy
+    proj_ortho = dx_a * (-fy) + dy_a * fx
+    height_len = float(proj_facing.max() - proj_facing.min())
+    base_len = float(proj_ortho.max() - proj_ortho.min())
+    if height_len < 3.0 or base_len < 3.0:
+        return None
+
+    sorted_pf = np.sort(proj_facing)
+    tip_idx = max(0, min(sorted_pf.size - 1, int(sorted_pf.size * 0.95)))
+    tip_mask = proj_facing >= sorted_pf[tip_idx]
     if np.any(tip_mask):
         tx = float(xs[tip_mask].mean()) + bx + ox
         ty = float(ys[tip_mask].mean()) + by + oy
     else:
         tx, ty = cx, cy
 
-    facing_angle = math.degrees(math.atan2(min_vy, min_vx))
-    compass_heading = compass_heading_from_vec(min_vx, min_vy)
+    facing_angle = math.degrees(math.atan2(fy, fx))
+    compass_heading = compass_heading_from_vec(fx, fy)
 
     sub_hsv = hsv[by : by + bh, bx : bx + bw]
     sub_lab = lab[by : by + bh, bx : bx + bw]
@@ -525,7 +530,7 @@ def _extract_orange_arrow(
         bbox=(bx + ox, by + oy, bw, bh),
         centroid=(cx, cy),
         tip=(tx, ty),
-        facing_vec=(min_vx, min_vy),
+        facing_vec=(fx, fy),
         facing_angle_deg=facing_angle,
         compass_heading_deg=compass_heading,
         area=area,
@@ -695,7 +700,7 @@ def _estimate_player_center(
     orange: MapOrangeArrowInfo,
     scale: float,
 ) -> tuple[float, float]:
-    r_orbit = 0.56 * orange.base_len
+    r_orbit = 0.56 * max(orange.base_len, orange.height_len)
     pa_x = orange.centroid[0] - r_orbit * orange.facing_vec[0]
     pa_y = orange.centroid[1] - r_orbit * orange.facing_vec[1]
 
@@ -1046,7 +1051,7 @@ def locate_map_player(
 
     if not detections and enable_global_fallback:
         for orange in _find_global_orange_arrows(frame_bgr, valid_mask, scale):
-            r_orbit = 0.56 * orange.base_len
+            r_orbit = 0.56 * max(orange.base_len, orange.height_len)
             px = orange.centroid[0] - r_orbit * orange.facing_vec[0]
             py = orange.centroid[1] - r_orbit * orange.facing_vec[1]
             pos = (round(px, 1), round(py, 1))
@@ -1250,10 +1255,16 @@ def _safe_map_mad(frame_a: np.ndarray, frame_b: np.ndarray) -> float:
 
 
 def _pan_map(runtime: Any, direction: str, hold_ms: int) -> None:
-    """Pan the M-map using W/A/S/D key hold, falling back to mouse swipe."""
+    """Pan the M-map via semantic GameKeys hold_key, Win32 VK fallback, or swipe."""
+    hold_s = max(0.05, float(hold_ms) / 1000.0)
+    action = _DIR_TO_ACTION.get(direction)
+    hold_fn = getattr(runtime, "hold_key", None)
+    if action is not None and callable(hold_fn):
+        hold_fn(action, hold_s)
+        return
+
     vk = _DIR_TO_VK.get(direction)
     controller = getattr(runtime, "controller", None)
-    hold_s = max(0.05, float(hold_ms) / 1000.0)
     if (
         vk is not None
         and controller is not None
@@ -1268,15 +1279,16 @@ def _pan_map(runtime: Any, direction: str, hold_ms: int) -> None:
         return
 
     swipe_coords = _SWIPE_BY_DIR.get(direction)
-    if swipe_coords is not None and hasattr(runtime, "swipe"):
+    swipe_fn = getattr(runtime, "swipe", None)
+    if swipe_coords is not None and callable(swipe_fn):
         x1, y1, x2, y2 = swipe_coords
-        runtime.swipe(x1, y1, x2, y2, duration=max(180, hold_ms), post_delay=0.05)
+        swipe_fn(x1, y1, x2, y2, duration_ms=max(180, int(hold_ms)), post_delay=0.05)
 
 
 def _make_runtime_ocr_reader(
     runtime: Any,
 ) -> Callable[[np.ndarray, tuple[int, int, int, int]], str | None] | None:
-    if not hasattr(runtime, "ocr"):
+    if not callable(getattr(runtime, "ocr", None)):
         return None
 
     def _reader(frame: np.ndarray, roi_xywh: tuple[int, int, int, int]) -> str | None:
@@ -1290,8 +1302,18 @@ def _make_runtime_ocr_reader(
         results = runtime.ocr(roi=(nx, ny, nw, nh), frame=frame)
         if not results:
             return None
-        texts = [str(item.get("text", "")).strip() for item in results if isinstance(item, dict)]
-        joined = "".join(t for t in texts if t)
+        texts: list[str] = []
+        for item in results:
+            if isinstance(item, Mapping):
+                raw = item.get("text", "")
+            elif isinstance(item, str):
+                raw = item
+            else:
+                raw = getattr(item, "text", "")
+            cleaned = str(raw or "").strip()
+            if cleaned:
+                texts.append(cleaned)
+        joined = "".join(texts)
         return joined or None
 
     return _reader
@@ -1457,7 +1479,8 @@ def locate_player_on_map_closed_loop(
             try:
                 cur = runtime.capture()
                 if _bn._is_map_open(runtime, cur):
-                    runtime.press_key(_bn.VK_M, post_delay=0.3)
+                    close_key: Any = "map" if hasattr(runtime, "game_keys") else _bn.VK_M
+                    runtime.press_key(close_key, post_delay=0.3)
             except Exception:
                 pass
 

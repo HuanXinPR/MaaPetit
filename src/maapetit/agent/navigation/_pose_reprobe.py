@@ -7,12 +7,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+from types import SimpleNamespace
 from typing import Any
 
 import cv2
 import numpy as np
 
 from .map_panorama import IslandPanoramaCache
+from .map_player_locator import MapPlayerLocateState, locate_map_player
 from .map_rectify import build_player_overlay_mask, rectify_map_tile, transform_points
 from .player_locator import detect_map_player_pose
 
@@ -45,6 +47,7 @@ class DetailedPanoLocate:
     offscreen: bool = False
     offscreen_dir_xy: tuple[float, float] | None = None
     candidates_pano: tuple[tuple[str, float, float], ...] = ()
+    is_blurred: bool = False
 
 
 def _strip_player_mask(strip_bgr: np.ndarray) -> np.ndarray | None:
@@ -124,6 +127,44 @@ def _edge_name_offscreen_fallback(res: Any, fallback_yaw_deg: float) -> Detailed
     )
 
 
+def _fallback_via_map_player_locator(
+    full_720: np.ndarray, *, ocr_fn: Any = None, self_name: str | None = None,
+) -> tuple[Any | None, tuple[tuple[float, float], str] | None]:
+    """铭牌锚定色度与纯视觉离屏白箭头兜底（应对边缘景深暗角模糊或无 OCR 离屏箭头）。"""
+    reader = None
+    if self_name and callable(ocr_fn):
+        def _crop_ocr(img: np.ndarray, roi_xywh: tuple[int, int, int, int]) -> str | None:
+            hits = ocr_fn(roi=roi_xywh, frame=img) or ()
+            parts = [
+                str(item.get("text", "") if isinstance(item, dict) else getattr(item, "text", item) or "").strip()
+                for item in hits
+            ]
+            joined = "".join(p for p in parts if p)
+            return joined or None
+        reader = _crop_ocr
+
+    mpl = locate_map_player(full_720, target_name=self_name, ocr_reader=reader, enable_global_fallback=False)
+    det = mpl.primary
+    if det is None:
+        return (None, None)
+    if mpl.state == MapPlayerLocateState.OFF_SCREEN and det.white_arrow is not None:
+        return (None, (det.white_arrow.direction_vec, str(det.name_text or "")))
+    if mpl.state == MapPlayerLocateState.IN_VIEW:
+        oa = det.orange_arrow
+        syn = SimpleNamespace(
+            found=True,
+            foot_xy=det.player_pos,
+            yaw_deg=(oa.compass_heading_deg if oa is not None else None),
+            source=det.source,
+            discovered_name=str(det.name_text or ""),
+            ambiguous=False,
+            candidates=(),
+            is_blurred=bool(oa is not None and oa.is_blurred),
+        )
+        return (syn, None)
+    return (None, None)
+
+
 def locate_player_on_pano_detailed(
     pano_cache: IslandPanoramaCache, frame: np.ndarray, h_rect: np.ndarray | None,
     *, ocr_fn: Any = None, self_name: str | None = None, planet_name: str | None = None,
@@ -135,7 +176,7 @@ def locate_player_on_pano_detailed(
         return None
     fh, fw = frame.shape[:2]
     full_720 = frame if (fw == 1280 and fh == 720) else cv2.resize(frame, (1280, 720), interpolation=cv2.INTER_AREA)
-    res = _locate_player_adaptive(
+    res: Any = _locate_player_adaptive(
         full_720, ocr_fn=ocr_fn, self_name=self_name, planet_name=planet_name, predicted_xy=predicted_frame_xy,
     )
     if not res.found or res.foot_xy is None:
@@ -145,7 +186,16 @@ def locate_player_on_pano_detailed(
                 frame_xy=None, source="offscreen", discovered_name=res.discovered_name,
                 offscreen=True, offscreen_dir_xy=res.offscreen_dir_xy,
             )
-        return None
+        syn_res, white_off = _fallback_via_map_player_locator(full_720, ocr_fn=ocr_fn, self_name=self_name)
+        if white_off is not None:
+            return DetailedPanoLocate(
+                pano_xy=None, yaw_deg=_wrap_deg(fallback_yaw_deg), yaw_known=False, confidence=0.0,
+                frame_xy=None, source="offscreen_white_arrow", discovered_name=white_off[1],
+                offscreen=True, offscreen_dir_xy=white_off[0],
+            )
+        if syn_res is None:
+            return None
+        res = syn_res
 
     vp_roi = tuple(int(v) for v in pano_cache.viewport_roi)
     rx, ry = float(vp_roi[0]), float(vp_roi[1])
@@ -204,6 +254,7 @@ def locate_player_on_pano_detailed(
         pano_xy=(px, py), yaw_deg=float(pano_yaw), yaw_known=yaw_known, confidence=float(conf),
         frame_xy=res.foot_xy, source=res.source, discovered_name=res.discovered_name,
         ambiguous=res.ambiguous, offscreen=False, offscreen_dir_xy=None, candidates_pano=cands_p,
+        is_blurred=bool(getattr(res, "is_blurred", False)),
     )
 
 
