@@ -457,9 +457,89 @@ class ClassicalVoxelObjectDetector:
         md = meta or {}
         vm = md.get("valid_mask")
         valid_bool = (
-            (np.asarray(vm) > 0) if (vm is not None and getattr(vm, "shape", None) == (h_img, w_img))
+            (np.asarray(vm) > 0).copy() if (vm is not None and getattr(vm, "shape", None) == (h_img, w_img))
             else np.ones((h_img, w_img), dtype=bool)
         )
+        raw_tile_px = float(md.get("tile_px") or 0.0)
+        # 平面区块拉正图（含「区域负荷显示」荧光绿 16×16 网格线）：在区块交界邻域剔除纯荧光绿网格线，
+        # 避免绿线被误检为树冠或长条形 green_roof 建筑（曾导致全岛被 16×16 假建筑墙切碎）。
+        if bool(md.get("flat_rectified")) or isinstance(md.get("chunk_grid"), dict):
+            eff_cell_px = int(round(raw_tile_px)) if raw_tile_px >= 6.0 else 32
+            chunk_px = 16 * eff_cell_px
+            band = max(4, int(round(eff_cell_px * 0.45)))
+            img_f = pano_rect_bgr.astype(np.float32)
+            b_ch, g_ch, r_ch = img_f[:, :, 0], img_f[:, :, 1], img_f[:, :, 2]
+            g_enh = g_ch + 0.45 * r_ch - 1.45 * b_ch
+            g_blur = cv2.GaussianBlur(g_enh, (0, 0), 9.0)
+            g_line = ((g_enh - g_blur) > 8.0) & (g_ch > b_ch + 6.0) & (g_ch > r_ch + 4.0)
+            near_grid = np.zeros((h_img, w_img), dtype=bool)
+            for xk in range(0, w_img + 1, max(16, chunk_px)):
+                near_grid[:, max(0, xk - band) : min(w_img, xk + band + 1)] = True
+            for yk in range(0, h_img + 1, max(16, chunk_px)):
+                near_grid[max(0, yk - band) : min(h_img, yk + band + 1), :] = True
+            grid_hits = g_line & near_grid
+            if np.any(grid_hits):
+                valid_bool &= ~(cv2.dilate(grid_hits.astype(np.uint8), np.ones((5, 5), dtype=np.uint8)) > 0)
+
+        # 高清区块拉正图（32 px/cell，6656×6144）下形态学核与树冠尺度基准是按 ~10 px/cell 标定的；
+        # 统一先降采样至 10 px/cell 检测再无损映射回原图分辨率（既消除小雪影假建筑，也将耗时从 8.5s 降至 0.6s）。
+        if raw_tile_px > 14.0 and md.get("canopy_px") is None and min(h_img, w_img) >= 256:
+            ds_ratio = 10.0 / raw_tile_px
+            sw = max(64, int(round(w_img * ds_ratio)))
+            sh = max(64, int(round(h_img * ds_ratio)))
+            small_bgr = cv2.resize(pano_rect_bgr, (sw, sh), interpolation=cv2.INTER_AREA)
+            small_vm = cv2.resize(valid_bool.astype(np.uint8) * 255, (sw, sh), interpolation=cv2.INTER_NEAREST)
+            sub_meta = dict(md)
+            sub_meta["tile_px"] = 10.0
+            sub_meta["scale"] = 1.0
+            sub_meta["flat_rectified"] = False
+            sub_meta.pop("chunk_grid", None)
+            sub_meta["valid_mask"] = small_vm
+            sub_res = self.detect(small_bgr, meta=sub_meta)
+            inv_x = float(w_img) / float(sw)
+            inv_y = float(h_img) / float(sh)
+            inv_a = inv_x * inv_y
+            scaled_trees = [
+                replace(
+                    t,
+                    x=round(t.x * inv_x, 2),
+                    y=round(t.y * inv_y, 2),
+                    approach_x=round(min(float(w_img - 1), t.approach_x * inv_x), 2),
+                    approach_y=round(min(float(h_img - 1), t.approach_y * inv_y), 2),
+                    bbox=(
+                        int(round(t.bbox[0] * inv_x)),
+                        int(round(t.bbox[1] * inv_y)),
+                        max(1, int(round(t.bbox[2] * inv_x))),
+                        max(1, int(round(t.bbox[3] * inv_y))),
+                    ),
+                )
+                for t in sub_res.trees
+            ]
+            scaled_bldgs = [
+                replace(
+                    bd,
+                    x=round(bd.x * inv_x, 2),
+                    y=round(bd.y * inv_y, 2),
+                    area=round(bd.area * inv_a, 1),
+                    bbox=(
+                        int(round(bd.bbox[0] * inv_x)),
+                        int(round(bd.bbox[1] * inv_y)),
+                        max(1, int(round(bd.bbox[2] * inv_x))),
+                        max(1, int(round(bd.bbox[3] * inv_y))),
+                    ),
+                    polygon=(
+                        tuple((round(px * inv_x, 1), round(py * inv_y, 1)) for px, py in bd.polygon)
+                        if bd.polygon else None
+                    ),
+                )
+                for bd in sub_res.buildings
+            ]
+            out_meta = dict(sub_res.meta)
+            out_meta["canopy_px"] = round(float(out_meta.get("canopy_px", 24.5)) * 0.5 * (inv_x + inv_y), 2)
+            out_meta["a_ref"] = round(float(out_meta.get("a_ref", 600.0)) * inv_a, 1)
+            out_meta["downsampled_from_tile_px"] = round(raw_tile_px, 2)
+            return MapObjectResult(trees=scaled_trees, buildings=scaled_bldgs, detector=self.name, meta=out_meta)
+
         wb_img, wb_meta = _normalize_map_white_balance(pano_rect_bgr, valid_bool)
         ys_comp = _unwarp_y_stretch(meta)
 

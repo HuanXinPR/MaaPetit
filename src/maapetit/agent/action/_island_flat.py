@@ -5,6 +5,7 @@ import `island_map`，以免初始化期循环依赖。
 """
 from __future__ import annotations
 
+from dataclasses import replace
 import datetime as _dt
 from pathlib import Path
 from typing import Any, Callable
@@ -19,8 +20,11 @@ from maapetit.agent.navigation.island_cache import (
 from maapetit.agent.navigation.jump_edges import DEGRADE_NOTE, build_grid_terrain, resample_height
 from maapetit.agent.navigation.map_objects import MapObjectDetector, MapObjectResult
 from maapetit.agent.navigation.map_rectify import build_island_id, compute_center_dhash, match_existing_island_id
-from maapetit.agent.navigation.terrain_cost import apply_hard_mask, HardMaskConfig
-from maapetit.agent.navigation.weighted_grid import build_weighted_grid_from_panorama
+from maapetit.agent.navigation.terrain_cost import (
+    HardMaskConfig, TERRAIN_BRIDGE, TERRAIN_CLIFF_1, TERRAIN_FLAT,
+    TERRAIN_RIVER_NARROW, TERRAIN_TREE_TRUNK, TERRAIN_WATER_DEEP, apply_hard_mask,
+)
+from maapetit.agent.navigation.weighted_grid import build_weighted_grid_from_panorama, decode_building_mask
 
 # 海面 / navmesh 之外虚空的硬掩膜开关。
 # 实测：生产栅格 29.8% 的"可走格"落在 navmesh 之外（高度 NaN，台阶过滤对它们无从判断），
@@ -36,21 +40,103 @@ def resolve_flat_map_dir(store: IslandCacheStore, raw: str | Path | None) -> Pat
     return store.root / "flat_map"
 
 
+def filter_buildings_by_nav_world(
+    obj_result: MapObjectResult, world: Any, resolution_px: int,
+) -> MapObjectResult:
+    """在 1:1 区块对齐的世界栅格上，用 Unity 3D 烘焙的 NVDB 碰撞孔洞过滤 2D 误检假建筑（雪地露草、木码头、彩色广场）。"""
+    nav = getattr(world, "nav", None)
+    wgrid = getattr(world, "grid", None)
+    if nav is None or wgrid is None or not obj_result.buildings or resolution_px <= 0:
+        return obj_result
+    nav_cov = np.asarray(nav.coverage, dtype=np.float32)
+    gh, gw = nav_cov.shape
+    layers = getattr(world, "layers", {}) or {}
+    sea_m = layers["SeaCatchingArea"].mask if "SeaCatchingArea" in layers else np.zeros((gh, gw), dtype=bool)
+    fish_m = layers["Fishing"].mask if "Fishing" in layers else np.zeros((gh, gw), dtype=bool)
+    water_m = sea_m | fish_m
+
+    kept = []
+    for bd in obj_result.buildings:
+        bx, by, bw, bh = bd.bbox
+        c0, r0 = max(0, int(bx // resolution_px)), max(0, int(by // resolution_px))
+        c1, r1 = min(gw, int((bx + bw) // resolution_px) + 1), min(gh, int((by + bh) // resolution_px) + 1)
+        if c1 <= c0 or r1 <= r0:
+            continue
+        fg = decode_building_mask(bd.mask)
+        if fg is not None and fg.size > 0:
+            fg_cells = cv2.resize((fg > 0).astype(np.uint8), (c1 - c0, r1 - r0), interpolation=cv2.INTER_AREA) > 0.25
+        else:
+            fg_cells = np.ones((r1 - r0, c1 - c0), dtype=bool)
+        land_fg = fg_cells & (~water_m[r0:r1, c0:c1])
+        if not np.any(land_fg):
+            continue
+        hole_ratio = float((nav_cov[r0:r1, c0:c1][land_fg] < 0.45).mean())
+        if hole_ratio >= 0.30:
+            kept.append(bd)
+    if len(kept) == len(obj_result.buildings):
+        return obj_result
+    for idx, bd in enumerate(kept, start=1):
+        bd.id = f"bldg_{idx:04d}"
+    new_meta = dict(obj_result.meta)
+    new_meta["nvdb_filtered_buildings"] = len(obj_result.buildings) - len(kept)
+    new_meta["building_count"] = len(kept)
+    return replace(obj_result, buildings=kept, meta=new_meta)
+
+
 def attach_terrain(
     runtime: Any, grid: Any, world: Any, cell_meters: float, cache_dir: Path | None = None,
-    nav_path: Path | str | None = None,
+    nav_path: Path | str | None = None, *, fuse_exact_cells: bool = False,
 ) -> bool:
     """把 world grid 高程 + 跳边挂到加权栅格；不可用时只告警、绝不阻断建图（纯 2D 退化）。"""
     nav = getattr(world, "nav", None)
     if nav is None or getattr(nav, "height", None) is None:
         runtime.log(f"[警告] {DEGRADE_NOTE}")
         return False
-    if HARD_MASK_ENABLED:
-        # 必须在 build_grid_terrain 之前封格：跳边表按目标栅格的可走掩膜映射，先封才跳不进水里。
-        sea = (world.layers or {}).get("SeaCatchingArea")
+    layers = getattr(world, "layers", {}) or {}
+    nav_h_raw = np.asarray(nav.height, dtype=np.float32)
+    nav_cov_raw = np.asarray(nav.coverage, dtype=np.float32)
+    exact_1to1 = bool(fuse_exact_cells) and nav_h_raw.shape == grid.shape
+    if exact_1to1:
+        sea_m = layers["SeaCatchingArea"].mask if "SeaCatchingArea" in layers else np.zeros(grid.shape, dtype=bool)
+        fish_m = layers["Fishing"].mask if "Fishing" in layers else np.zeros(grid.shape, dtype=bool)
+        cliff_m = layers["Cliff"].mask if "Cliff" in layers else np.zeros(grid.shape, dtype=bool)
+        dry_land = np.zeros(grid.shape, dtype=bool)
+        for lname in ("OpenArea", "Beach", "RiverBank", "Farmland", "Cliff"):
+            if lname in layers:
+                dry_land |= layers[lname].mask
+        # 1) 被 2D 雪影/木栈道误封但 NVDB 实测完全可走（且非池塘/树干）的格子按真实地形恢复通行。
+        rescue = (
+            (~np.isfinite(grid.cost))
+            & (grid.terrain_code != TERRAIN_TREE_TRUNK)
+            & (nav_cov_raw >= 0.60)
+            & np.isfinite(nav_h_raw)
+            & (~fish_m)
+        )
+        if np.any(rescue):
+            grid.cost[rescue] = np.where(cliff_m[rescue], 2.2, 1.0).astype(np.float32)
+            grid.terrain_code[rescue] = np.where(cliff_m[rescue], TERRAIN_CLIFF_1, TERRAIN_FLAT).astype(np.uint8)
+        # 2) 用 NVDB 硬可行域封死深海、内陆池塘（Fishing）、无桥河道与 3D 建筑碰撞孔洞；
+        #    保留有 NVDB 覆盖的北部延伸木码头（OpenArea, y≈-0.49m）及潮间带浅滩（高涉水代价 6.0，陆路寻路自动避开）。
         counts = apply_hard_mask(
-            grid, resample_height(np.asarray(nav.height, dtype=np.float32), grid.shape),
-            coverage=resample_height(np.asarray(nav.coverage, dtype=np.float32), grid.shape),
+            grid, nav_h_raw, coverage=nav_cov_raw, sea_layer=fish_m,
+            cfg=HardMaskConfig(unmapped=True, sea=True, sea_height_m=-2.0, keep_codes=(TERRAIN_BRIDGE,)),
+        )
+        outer_sea = (~np.isfinite(grid.cost)) & (~dry_land) & ((~np.isfinite(nav_h_raw)) | sea_m)
+        grid.terrain_code[outer_sea] = TERRAIN_WATER_DEEP
+        wading = np.isfinite(grid.cost) & sea_m & (~dry_land) & (grid.terrain_code != TERRAIN_BRIDGE)
+        if np.any(wading):
+            grid.cost[wading] = np.maximum(grid.cost[wading], np.float32(6.0))
+            grid.terrain_code[wading] = TERRAIN_RIVER_NARROW
+        runtime.log(
+            f"游戏缓存逐格融合完成：封禁深海/建筑/河道 {counts['blocked']} 格，浅滩涉水 {int(np.count_nonzero(wading))} 格，"
+            f"可通行 {counts['walkable_after']} 格。"
+        )
+    elif HARD_MASK_ENABLED:
+        # 必须在 build_grid_terrain 之前封格：跳边表按目标栅格的可走掩膜映射，先封才跳不进水里。
+        sea = layers.get("SeaCatchingArea")
+        counts = apply_hard_mask(
+            grid, resample_height(nav_h_raw, grid.shape),
+            coverage=resample_height(nav_cov_raw, grid.shape),
             sea_layer=None if sea is None else sea.mask,
             cfg=HardMaskConfig(),
         )
@@ -97,9 +183,9 @@ def attach_terrain_from_meta(runtime: Any, grid: Any, meta: dict[str, Any] | Non
         runtime.log(f"[警告] {DEGRADE_NOTE}（meta 无 game_cache/world_grid）")
         return False
     try:
+        from maapetit.agent.navigation.game_cache import WorldGrid
         from maapetit.agent.navigation.game_cache_map import select_cache_set
-        # 米制格宽必须行列一致：不校验就会把全岛 144 行硬拉成残图的行数，高程错位 2 倍以上。
-        # 区域加载网格开着时 M 图只渲染单个分块，建出的全景只剩全岛的一小半。
+        # 米制格宽必须行列一致：不校验就会把全岛高度硬拉成残图的行数，高程错位。
         m_per_w = float(wg["meters_per_cell"]) * float(wg["width"])
         m_per_h = float(wg["meters_per_cell"]) * float(wg["height"])
         cell_m = m_per_w / max(1.0, float(grid.shape[1]))
@@ -114,11 +200,13 @@ def attach_terrain_from_meta(runtime: Any, grid: Any, meta: dict[str, Any] | Non
                                   scene=info.get("scene"), map_id=info.get("map_id"))
         if chosen is None:
             raise FileNotFoundError("缓存集不存在或已被清理")
-        world = chosen.to_world_grid(samples=1)
+        wg_obj = WorldGrid.from_meta(wg)
+        world = chosen.to_world_grid(grid=wg_obj, samples=2)
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
         runtime.log(f"[警告] 游戏缓存高程不可用（{exc}），{DEGRADE_NOTE}")
         return False
-    return attach_terrain(runtime, grid, world, cell_m, nav_path=chosen.nav_path)
+    exact = bool((meta or {}).get("flat_rectified")) and world.grid.height == grid.shape[0] and world.grid.width == grid.shape[1]
+    return attach_terrain(runtime, grid, world, cell_m, nav_path=chosen.nav_path, fuse_exact_cells=exact)
 
 
 def run_flat_map_import(
@@ -353,4 +441,7 @@ def rectify_flat_pano(pano_cache: Any, log: Callable[[str], None] | None = None)
     return True
 
 
-__all__ = ["rectify_flat_pano", "resolve_flat_map_dir", "run_flat_map_import", "try_flat_map_source"]
+__all__ = [
+    "attach_terrain", "attach_terrain_from_meta", "filter_buildings_by_nav_world",
+    "rectify_flat_pano", "resolve_flat_map_dir", "run_flat_map_import", "try_flat_map_source",
+]

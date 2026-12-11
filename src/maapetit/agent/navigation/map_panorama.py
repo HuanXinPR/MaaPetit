@@ -380,10 +380,14 @@ class IslandPanoramaCache:
             cy = int(cg.get("chunks_y") or 0)
             if cw > 10.0 and ch > 10.0 and cx > 0 and cy > 0:
                 ph, pw = self.pano_gray.shape[:2]
+                # WASD 平面拼接的 chunk_width_px / chunk_height_px 已在 scale=1.0 原画幅上测量，
+                # 不受 ISLAND_2D_CONFIG 默认 0.5 的历史 scale 影响。
+                wasd_1x = self.meta.get("stitch_mode") == "flat_wasd_rows" or self.meta.get("scale") is None
+                eff_base = 1.0 if wasd_1x else base
                 sx = (float(pw) / float(cx)) / cw
                 sy = (float(ph) / float(cy)) / ch
                 if 0.25 <= sx <= 4.0 and 0.25 <= sy <= 4.0:
-                    return (base * sx, base * sy)
+                    return (eff_base * sx, eff_base * sy)
         return (base, base)
 
     def _prep_strip_scaled(

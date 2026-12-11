@@ -207,6 +207,55 @@ def _prominent_peaks(profile: np.ndarray, min_dist: int, min_strength: float = 0
     return peaks
 
 
+def _fit_axis_lattice(
+    profile: np.ndarray,
+    period_min: float,
+    period_max: float,
+) -> tuple[dict[int, tuple[float, float]], float, float] | None:
+    """拟合单轴等距区块晶格 `pos = slope * k + intercept`，返回 `(indexed_peaks, slope, intercept)`。"""
+    peaks = _prominent_peaks(profile, max(2, int(round(period_min * 0.75))))
+    if len(peaks) < 3:
+        return None
+    diffs = [peaks[i][0] - peaks[i - 1][0] for i in range(1, len(peaks))]
+    valid = [d for d in diffs if period_min <= d <= period_max]
+    if not valid:
+        return None
+    period = float(np.median(valid))
+    anchor = max(peaks, key=lambda p: p[1])[0]
+    indexed: dict[int, tuple[float, float]] = {}
+    for pos, val in peaks:
+        k = int(round((pos - anchor) / period))
+        if abs((pos - anchor) - k * period) <= period * 0.12:
+            if k not in indexed or val > indexed[k][1]:
+                indexed[k] = (pos, val)
+    if len(indexed) < 3:
+        return None
+    ks = np.array(sorted(indexed), dtype=np.float64)
+    ps = np.array([indexed[int(k)][0] for k in ks], dtype=np.float64)
+    if ks.size < 2 or float(np.ptp(ks)) <= 0:
+        return None
+    slope, intercept = (float(v) for v in np.polyfit(ks, ps, 1))
+    if slope < period_min * 0.8 or slope > period_max * 1.2:
+        return None
+    return indexed, slope, intercept
+
+
+def materialize_lattice_lines(
+    indexed: dict[int, tuple[float, float]],
+    slope: float,
+    intercept: float,
+    k_start: int,
+    k_end: int,
+) -> list[float]:
+    """按晶格索引区间 `[k_start..k_end]` 生成网格线：实测峰在 `0.08*slope` 内优先取实测亚像素位置。"""
+    lines: list[float] = []
+    for k in range(int(k_start), int(k_end) + 1):
+        pred = slope * k + intercept
+        hit = indexed.get(k)
+        lines.append(hit[0] if (hit is not None and abs(hit[0] - pred) <= slope * 0.08) else pred)
+    return lines
+
+
 def _detect_axis_lines(
     profile: np.ndarray,
     period_min: float,
@@ -223,30 +272,10 @@ def _detect_axis_lines(
     else:
         margin_lo = margin_hi = float(margin_extend)
     n = int(profile.size)
-    peaks = _prominent_peaks(profile, max(2, int(round(period_min * 0.75))))
-    if len(peaks) < 3:
+    fit = _fit_axis_lattice(profile, period_min, period_max)
+    if fit is None:
         return [], 0.0
-    diffs = [peaks[i][0] - peaks[i - 1][0] for i in range(1, len(peaks))]
-    valid = [d for d in diffs if period_min <= d <= period_max]
-    if not valid:
-        return [], 0.0
-    period = float(np.median(valid))
-    anchor = max(peaks, key=lambda p: p[1])[0]
-    indexed: dict[int, tuple[float, float]] = {}
-    for pos, val in peaks:
-        k = int(round((pos - anchor) / period))
-        if abs((pos - anchor) - k * period) <= period * 0.12:
-            if k not in indexed or val > indexed[k][1]:
-                indexed[k] = (pos, val)
-    if len(indexed) < 3:
-        return [], 0.0
-    ks = np.array(sorted(indexed), dtype=np.float64)
-    ps = np.array([indexed[int(k)][0] for k in ks], dtype=np.float64)
-    if ks.size < 2 or float(np.ptp(ks)) <= 0:
-        return [], 0.0
-    slope, intercept = (float(v) for v in np.polyfit(ks, ps, 1))
-    if slope < period_min * 0.8 or slope > period_max * 1.2:
-        return [], 0.0
+    indexed, slope, intercept = fit
     k_min = int(math.floor((0.0 - intercept) / slope))
     k_max = int(math.ceil(((n - 1) - intercept) / slope))
     lines: list[float] = []
@@ -365,6 +394,31 @@ def rectify_to_square_chunks(
         & (map_y >= 0.0) & (map_y <= h - 1)
         & (remapped_valid > 0)
     )
+    out_of_bounds = ~in_bounds
+    if np.any(out_of_bounds) and np.any(in_bounds):
+        # 消除相机物理止点外侧（如东海/北海边缘几十像素）由 BORDER_REPLICATE 产生的一维条形码拉伸纹，
+        # 同时保持有效边界内侧零黑晕：用有效边缘海面中位色与大核二维高斯模糊随越界距离平滑过渡。
+        border_band = cv2.dilate(out_of_bounds.astype(np.uint8), np.ones((9, 9), dtype=np.uint8)) > 0
+        edge_samples = out[border_band & in_bounds]
+        if edge_samples.size >= 3:
+            hsv_e = cv2.cvtColor(edge_samples.reshape(-1, 1, 3), cv2.COLOR_BGR2HSV).reshape(-1, 3)
+            sea_e = edge_samples[(hsv_e[:, 0] >= 72) & (hsv_e[:, 0] <= 132) & (hsv_e[:, 1] >= 40)]
+            ref_bgr = np.median(sea_e if sea_e.shape[0] >= 16 else edge_samples, axis=0).astype(np.float32)
+        else:
+            ref_bgr = np.array([120.0, 130.0, 88.0], dtype=np.float32)
+        sigma = max(4.0, float(px) * 0.85)
+        ds = 4 if min(out_h, out_w) >= 256 else 1
+        if ds > 1:
+            sm = cv2.resize(out, (max(8, out_w // ds), max(8, out_h // ds)), interpolation=cv2.INTER_AREA)
+            sm = cv2.GaussianBlur(sm, (0, 0), sigma / ds)
+            blurred = cv2.resize(sm, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
+        else:
+            blurred = cv2.GaussianBlur(out, (0, 0), sigma)
+        dx_oob = np.maximum(0.0, np.maximum(-map_x, map_x - float(w - 1)))
+        dy_oob = np.maximum(0.0, np.maximum(-map_y, map_y - float(h - 1)))
+        alpha = np.clip(np.hypot(dx_oob, dy_oob) / max(8.0, float(px) * 1.5), 0.15, 0.88)[out_of_bounds, None]
+        blended = blurred[out_of_bounds].astype(np.float32) * (1.0 - alpha) + ref_bgr[None, :] * alpha
+        out[out_of_bounds] = np.clip(blended, 0.0, 255.0).astype(np.uint8)
     valid = (in_bounds.astype(np.uint8)) * 255
     return out, valid
 

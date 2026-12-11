@@ -314,6 +314,8 @@ def stitch_wasd(rows: Sequence[Sequence[np.ndarray]], pano_cache: Any, runtime: 
         return False
 
     meta = {
+        "version": 1,
+        "scale": 1.0,
         "stitch_mode": "flat_wasd_rows",
         "already_cropped_valid": True,
         "tile_count": int(summary["tile_count"]),

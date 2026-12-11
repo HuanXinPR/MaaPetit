@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+import math
 import os
 from pathlib import Path
 import re
@@ -111,6 +112,24 @@ class WorldGrid:
 
     def in_bounds(self, col: int, row: int) -> bool:
         return 0 <= col < self.width and 0 <= row < self.height
+
+    @classmethod
+    def from_meta(cls, raw: Mapping[str, Any] | None) -> "WorldGrid | None":
+        """从 `pano_meta.json` 的 `world_grid` 字典恢复完整世界栅格定义。"""
+        if not isinstance(raw, Mapping):
+            return None
+        try:
+            return cls(
+                gx_min=int(raw.get("gx_min", 320)),
+                gz_min=int(raw.get("gz_min", 128)),
+                width=int(raw.get("width", 208)),
+                height=int(raw.get("height", 144)),
+                meters_per_cell=float(raw.get("meters_per_cell", 0.6)),
+                origin_gx=float(raw.get("origin_gx", 416.0)),
+                origin_gz=float(raw.get("origin_gz", 208.0)),
+            )
+        except (TypeError, ValueError):
+            return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -274,6 +293,78 @@ class GameCacheSet:
             "missing_layers": [n for n in KNOWN_LAYERS if n not in self.btid_paths],
         }
 
+    def infer_world_grid(
+        self,
+        *,
+        chunk_size: int = 16,
+        surface: int = 0,
+        meters_per_cell: float = 0.6,
+        origin_gx: float = 416.0,
+        origin_gz: float = 208.0,
+    ) -> WorldGrid:
+        """完整扫描 BTID 全部图层与 NVDB 多边形范围，按 16 格区块边界向上取整推导 WorldGrid。
+
+        扩建后的家园岛（如 `2_10000040`，北部扩建至 `gz=310`）不再被硬编码的 144 行（`gz<272`）截断北部 3 排区块。
+        """
+        cs = max(1, int(chunk_size))
+        mpc = float(meters_per_cell)
+        min_gx, max_gx = float("inf"), float("-inf")
+        min_gz, max_gz = float("inf"), float("-inf")
+
+        for path in self.btid_paths.values():
+            try:
+                cells = parse_btid(path.read_bytes(), key=self.key)
+            except (OSError, GameCacheFormatError, ValueError):
+                continue
+            if cells:
+                arr = np.asarray(cells, dtype=np.int64)
+                # 家园岛（scene==2）使用全局区块坐标（>=128）；局部子场景坐标不混入全局边界。
+                if self.scene == 2 and int(arr[:, 0].max()) < 128:
+                    continue
+                min_gx = min(min_gx, float(arr[:, 0].min()))
+                max_gx = max(max_gx, float(arr[:, 0].max()))
+                min_gz = min(min_gz, float(arr[:, 1].min()))
+                max_gz = max(max_gz, float(arr[:, 1].max()))
+
+        if self.nav_path is not None and self.nav_path.is_file():
+            try:
+                polys = parse_nvdb(self.nav_path.read_bytes(), surface=surface, key=self.key)
+            except (OSError, GameCacheFormatError, ValueError):
+                polys = []
+            if polys:
+                verts = np.asarray([v for p in polys for v in p.vertices], dtype=np.float64)
+                finite = np.isfinite(verts).all(axis=1)
+                if np.any(finite):
+                    vf = verts[finite]
+                    gx_v = vf[:, 0] / mpc + float(origin_gx)
+                    gz_v = vf[:, 2] / mpc + float(origin_gz)
+                    min_gx = min(min_gx, float(gx_v.min()))
+                    max_gx = max(max_gx, float(gx_v.max()))
+                    min_gz = min(min_gz, float(gz_v.min()))
+                    max_gz = max(max_gz, float(gz_v.max()))
+
+        if not (math.isfinite(min_gx) and math.isfinite(max_gx) and math.isfinite(min_gz) and math.isfinite(max_gz)):
+            return WorldGrid(meters_per_cell=mpc, origin_gx=origin_gx, origin_gz=origin_gz)
+
+        gx0 = int(math.floor(min_gx / cs)) * cs
+        gx1 = (int(math.floor(max_gx / cs)) + 1) * cs
+        gz0 = int(math.floor(min_gz / cs)) * cs
+        gz1 = (int(math.floor(max_gz / cs)) + 1) * cs
+        if self.scene == 2 or gx0 >= 128:
+            gx0 = min(320, gx0)
+            gx1 = max(528, gx1)
+            gz0 = min(128, gz0)
+            gz1 = max(272, gz1)
+        return WorldGrid(
+            gx_min=gx0,
+            gz_min=gz0,
+            width=max(cs, gx1 - gx0),
+            height=max(cs, gz1 - gz0),
+            meters_per_cell=mpc,
+            origin_gx=origin_gx,
+            origin_gz=origin_gz,
+        )
+
     def to_world_grid(
         self,
         grid: WorldGrid | None = None,
@@ -283,10 +374,11 @@ class GameCacheSet:
     ) -> "GameCacheWorld":
         if self.nav_path is None:
             raise GameCacheFormatError(f"缓存集 {self.prefix} 缺少 navmesh 文件")
+        resolved_grid = self.infer_world_grid(surface=surface) if grid is None else grid
         return load_game_cache_set(
             self.nav_path,
             self.btid_paths,
-            grid=grid,
+            grid=resolved_grid,
             key=self.key,
             surface=surface,
             samples=samples,

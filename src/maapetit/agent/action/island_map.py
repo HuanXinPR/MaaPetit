@@ -47,7 +47,9 @@ from maapetit.agent.navigation.map_rectify import (
     match_existing_island_id, rectify_map_tile, same_planet_name, slugify_planet_name,
 )
 from maapetit.agent.navigation.map_session import MapViewSession
-from ._island_flat import attach_terrain_from_meta, try_flat_map_source
+from ._island_flat import (
+    attach_terrain, attach_terrain_from_meta, filter_buildings_by_nav_world, try_flat_map_source,
+)
 from maapetit.agent.navigation.motion_calibration import (
     DEFAULT_DEG_PER_MOUSE_PX, DEG_PER_MOUSE_PX_MAX, DEG_PER_MOUSE_PX_MIN, find_open_calibration_corridor,
 )
@@ -482,14 +484,9 @@ PANO_MAX_DIM = 4096
 def _rectify_pano_by_chunk_grid(
     runtime: Any, pano: np.ndarray, resolution_px: int, *,
     already_cropped_valid: bool = False, valid_mask: np.ndarray | None = None,
+    cache_world: Any = None,
 ) -> tuple[np.ndarray, np.ndarray | None, dict[str, Any] | None]:
-    """裁黑边 → 检测 16×16 区块网格 → 分段线性拉正 → 填黑块。
-
-    为什么必须做：M 图是球面投影，直接按像素距离建栅格会让每格米数随位置漂移，
-    高程和 world grid 也就对不上。原项目 BPP 同样是先检测 chunk 晶格再分段线性拉正，
-    米制尺度由实测网格线给出（16 格 × 0.6 m）。拉正后每格 = resolution_px 像素，
-    栅格格数天然等于 cells_x × cells_y，与 game cache 的 208×144 对齐。
-    """
+    """裁黑边 → 检测 16×16 区块网格（有游戏缓存时逐区块/逐格锁定全岛范围，含北部扩建区块）→ 分段线性拉正 → 填黑块。"""
     from maapetit.agent.navigation.flat_map import detect_chunk_grid, rectify_to_square_chunks
     from ._island_flat import _largest_valid_rect, _repair_black_holes
 
@@ -523,55 +520,95 @@ def _rectify_pano_by_chunk_grid(
         return pano, None, None
     if grid.chunks_x > MAX_PANO_CHUNKS_X or grid.chunks_y > MAX_PANO_CHUNKS_Y:
         runtime.log(
-            f"[警告] 区块网格异常（{grid.chunks_x}×{grid.chunks_y} chunk，整岛应为 13×9），"
+            f"[警告] 区块网格异常（{grid.chunks_x}×{grid.chunks_y} chunk），"
             f"跳过拉正并保留原始拼接图。"
         )
         return pano, None, None
+
+    aligned_with_cache = False
+    if cache_world is not None:
+        try:
+            from maapetit.agent.navigation.game_cache_map import align_chunk_grid_to_world
+            aligned_grid, (res_dc, res_dr), align_score = align_chunk_grid_to_world(
+                pano, grid, cache_world, valid_mask=valid_mask,
+            )
+            if align_score > 0.25:
+                grid = aligned_grid
+                aligned_with_cache = True
+                wg_c = cache_world.grid
+                runtime.log(
+                    f"区块与游戏缓存逐格对齐：{grid.chunks_x}×{grid.chunks_y} 区块 = {grid.cells_x}×{grid.cells_y} 格"
+                    f"（gx={wg_c.gx_min}..{wg_c.gx_min + wg_c.width}, gz={wg_c.gz_min}..{wg_c.gz_min + wg_c.height}，"
+                    f"逐格核验偏差=({res_dc:+d},{res_dr:+d}) 格，匹配分={align_score:.3f}）"
+                )
+        except Exception as exc:
+            runtime.log(f"[警告] 区块与游戏缓存对齐回退纯视觉网格（{exc}）。")
 
     rect, valid = rectify_to_square_chunks(pano, grid, cell_px=int(resolution_px), valid_mask=valid_mask)
     rect, holes = _repair_black_holes(rect)
     if holes:
         runtime.log(f"已填补 {holes} 个未覆盖像素。")
-    if valid is not None:
-        # 有效区与网格线掩膜取交集：黑边和绿线都不参与建栅格。
-        valid = cv2.bitwise_and(valid, _grid_line_exclusion(rect.shape[1], rect.shape[0], grid, int(resolution_px)))
+    # 已与游戏缓存逐格 1:1 锁定时，可行走域由 NVDB 精确接管，不因相机边缘视口止点误封北端/南端海角。
+    out_valid = None if aligned_with_cache else valid
     runtime.log(
         f"区块网格已拉正：{grid.chunks_x}×{grid.chunks_y} 区块 = {grid.cells_x}×{grid.cells_y} 格，"
         f"{pano.shape[1]}×{pano.shape[0]} px → {rect.shape[1]}×{rect.shape[0]} px"
         f"（区块 {grid.chunk_width_px:.1f}×{grid.chunk_height_px:.1f} px）"
     )
-    return rect, valid, grid.to_dict()
+    return rect, out_valid, grid.to_dict()
 
 
-def _inject_game_cache_meta(runtime: Any, meta: dict[str, Any], root: Path | str | None) -> bool:
-    """把 M 图建图缺失的游戏缓存信息补进 meta，供 `attach_terrain_from_meta` 回挂高程。
-
-    为什么要主动探测：pano 截图建图本身拿不到 navmesh/BTID，只有游戏缓存里有。
-    不补这一步，重建出来的岛屿缓存永远缺高程，寻路会一直退回纯 2D。
-    """
-    if isinstance(meta.get("game_cache"), dict) and isinstance(meta.get("world_grid"), dict):
-        return True
+def _probe_game_cache_world(
+    runtime: Any, meta: dict[str, Any], root: Path | str | None,
+) -> tuple[Any, Any]:
+    """探测并加载完整范围（含北部扩建区块）的本地 BTID/NVDB 游戏缓存，同时把元数据写入 `meta`。"""
     try:
+        from maapetit.agent.navigation.game_cache import WorldGrid
         from maapetit.agent.navigation.game_cache_map import select_cache_set, world_grid_meta
-        chosen = select_cache_set(root)
+        info = meta.get("game_cache") if isinstance(meta.get("game_cache"), dict) else {}
+        eff_root = root if root is not None else info.get("root")
+        chosen = select_cache_set(
+            eff_root,
+            uid=str(info.get("uid") or ""),
+            scene=info.get("scene") if info.get("scene") is not None else 2,
+            map_id=info.get("map_id"),
+        )
         if chosen is None or chosen.nav_path is None:
             runtime.log("[警告] 未找到可用的游戏缓存（navmesh 缺失），本次建图将没有高程数据。")
-            return False
-        world = chosen.to_world_grid(samples=1)
-        wg = world_grid_meta(world.grid)
+            return None, None
+        # 始终重扫 BTID+NVDB 全量边界（修复旧缓存硬编码 height=144 丢失北部扩建区块的问题）。
+        inferred_wg = chosen.infer_world_grid()
+        existing_wg = WorldGrid.from_meta(meta.get("world_grid")) if isinstance(meta.get("world_grid"), dict) else None
+        if existing_wg is not None and existing_wg.width >= inferred_wg.width and existing_wg.height >= inferred_wg.height:
+            target_wg = existing_wg
+        else:
+            target_wg = inferred_wg
+        world = chosen.to_world_grid(grid=target_wg, samples=2)
+        wg_dict = world_grid_meta(world.grid)
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
         runtime.log(f"[警告] 读取游戏缓存高程失败（{exc}），本次建图将没有高程数据。")
-        return False
+        return None, None
     meta["game_cache"] = {
         "root": str(chosen.root), "uid": chosen.uid,
         "scene": chosen.scene, "map_id": chosen.map_id,
+        "layers": sorted(world.layers),
     }
-    meta["world_grid"] = wg
+    meta["world_grid"] = wg_dict
     runtime.log(
-        f"已补挂游戏缓存高程：{chosen.prefix}（navmesh={chosen.nav_path.name}，"
-        f"{wg['width']}×{wg['height']} 格 @ {wg['meters_per_cell']} m）"
+        f"已加载完整游戏缓存：{chosen.prefix}（navmesh={chosen.nav_path.name}，"
+        f"gx={wg_dict['gx_min']}..{wg_dict['gx_min'] + wg_dict['width']}, "
+        f"gz={wg_dict['gz_min']}..{wg_dict['gz_min'] + wg_dict['height']}，"
+        f"{wg_dict['width']}×{wg_dict['height']} 格 @ {wg_dict['meters_per_cell']} m）"
     )
-    return True
+    return chosen, world
+
+
+def _inject_game_cache_meta(runtime: Any, meta: dict[str, Any], root: Path | str | None) -> bool:
+    """兼容旧入口：把 M 图建图缺失的游戏缓存信息补进 meta。"""
+    if isinstance(meta.get("game_cache"), dict) and isinstance(meta.get("world_grid"), dict):
+        return True
+    chosen, _ = _probe_game_cache_world(runtime, meta, root)
+    return chosen is not None
 
 
 def _save_island_artifacts(
@@ -640,8 +677,12 @@ def run_island_map_init(
     session = map_session if map_session is not None else MapViewSession()
     tmp_dir = store.root / "_tmp_stitch"
     pano_cache = IslandPanoramaCache(cache_dir=tmp_dir, config=ISLAND_2D_CONFIG, scale=scale)
-    use_rigid = bool(rigid_mode) and not bool(auto_estimate_rectify) and str(map_source or "pano").strip().lower() not in ("flat", "flat_scan", "flat_map", "flat_cache")
-    rect_cfg = RectifyConfig(top_width_ratio=1.0, source="rigid_3dof") if use_rigid else RectifyConfig()
+    is_flat_src = str(map_source or "pano").strip().lower() in ("flat", "flat_scan", "flat_map", "flat_cache")
+    use_rigid = bool(rigid_mode) and not bool(auto_estimate_rectify) and not is_flat_src
+    rect_cfg = (
+        RectifyConfig(top_width_ratio=1.0, source="flat_chunk_grid") if is_flat_src
+        else (RectifyConfig(top_width_ratio=1.0, source="rigid_3dof") if use_rigid else RectifyConfig())
+    )
     planet_name = "home"
     self_name = load_player_name(store.root)
     center_rect: np.ndarray | None = None
@@ -662,8 +703,8 @@ def run_island_map_init(
                 return IslandMapTaskResult(succeeded=False, reason="interrupted")
             # 严格取开图缩小后、推西北角之前的初始居中帧作为 center_thumb 与 center_dhash 指纹。
             strip = pano_cache.crop_map_strip(center_frame).copy()
-            if use_rigid:
-                # 球面 2D 全岛禁止拼接前强套 H_rect（实测会将竖向重叠 NCC 拉跌 -0.16）。
+            if use_rigid or is_flat_src:
+                # 球面 2D 全岛与平面 WASD 区块拉正均禁止额外强套梯形 H_rect（避免二次透视畸变）。
                 h_rect = np.eye(3, dtype=np.float64)
                 center_rect = strip
             else:
@@ -671,7 +712,7 @@ def run_island_map_init(
                     rect_cfg = estimate_trapezoid_from_image(strip)
                 h_rect = _build_homography(strip.shape[1], strip.shape[0], rect_cfg)
                 center_rect = rectify_map_tile(strip, h_rect)
-            if str(map_source or "").strip().lower() in ("flat", "flat_scan", "flat_map", "flat_cache"):
+            if is_flat_src:
                 from ._flat_wasd import capture_wasd, stitch_wasd
                 rows = capture_wasd(runtime)
                 ok_scan = bool(rows) and stitch_wasd(rows, pano_cache, runtime)
@@ -706,18 +747,35 @@ def run_island_map_init(
     _m0 = pano_cache.meta or {}
     runtime.log(f"全景拼接完成（{int(_m0.get('tile_count', 0) or 0)}/{int(_m0.get('raw_tile_count', 0) or 0)} 块，{pano_cache.pano_bgr.shape[1]}×{pano_cache.pano_bgr.shape[0]}），正在识别树木/建筑与构建导航栅格…")
     clean_pano = _clean_residual_player(pano_cache.pano_bgr)
+    chosen_cache, cache_world = _probe_game_cache_world(runtime, pano_cache.meta, game_cache_root)
     _wasd_cropped = bool((pano_cache.meta or {}).get('already_cropped_valid') or (pano_cache.meta or {}).get('stitch_mode') == 'flat_wasd_rows')
     clean_pano, chunk_valid, chunk_info = _rectify_pano_by_chunk_grid(
-        runtime, clean_pano, RECT_CELL_PX, already_cropped_valid=_wasd_cropped, valid_mask=getattr(pano_cache, 'valid_mask', None),
+        runtime, clean_pano, RECT_CELL_PX, already_cropped_valid=_wasd_cropped,
+        valid_mask=getattr(pano_cache, 'valid_mask', None), cache_world=cache_world,
     )
     if chunk_info is not None:
         pano_cache.meta["chunk_grid"] = chunk_info
         pano_cache.meta["flat_rectified"] = True
+        h_rect = np.eye(3, dtype=np.float64)
+        rect_cfg = RectifyConfig(top_width_ratio=1.0, source="flat_chunk_grid")
         # 拉正后每格固定 RECT_CELL_PX 像素，栅格分辨率必须跟它一致，
         # 否则 cells_x×cells_y 与栅格格数对不上，高程会缩放错位。
         resolution_px = RECT_CELL_PX
-    valid_mask = chunk_valid if chunk_valid is not None else _build_rigid_valid_mask(clean_pano, pano_cache.meta)
-    det_meta: dict[str, Any] = {"scale": pano_cache.scale, "unwarp": (pano_cache.meta or {}).get("unwarp"), **({"valid_mask": valid_mask} if valid_mask is not None else {})}
+    exact_cache_cells = (
+        cache_world is not None
+        and chunk_info is not None
+        and clean_pano.shape[1] == cache_world.grid.width * int(resolution_px)
+        and clean_pano.shape[0] == cache_world.grid.height * int(resolution_px)
+    )
+    valid_mask = None if exact_cache_cells else (chunk_valid if chunk_valid is not None else _build_rigid_valid_mask(clean_pano, pano_cache.meta))
+    det_meta: dict[str, Any] = {
+        "scale": pano_cache.scale,
+        "tile_px": float(resolution_px),
+        "flat_rectified": bool(chunk_info is not None),
+        "chunk_grid": chunk_info,
+        "unwarp": (pano_cache.meta or {}).get("unwarp"),
+        **({"valid_mask": valid_mask} if valid_mask is not None else {}),
+    }
     existing_id = match_existing_island_id(store.root, planet_name, center_rect)
     # 双保险：匹配层已按星球名硬过滤，这里再校验目录前缀，防止历史脏目录被继续覆盖。
     if existing_id is not None and not _same_planet_dir(existing_id, planet_name):
@@ -725,6 +783,8 @@ def run_island_map_init(
         existing_id = None
     island_id = existing_id or build_island_id(planet_name, center_rect)
     obj_result = det.detect(clean_pano, meta=det_meta)
+    if exact_cache_cells:
+        obj_result = filter_buildings_by_nav_world(obj_result, cache_world, int(resolution_px))
     overrides = default_overrides()
     prev_cal = store.load_calibration(island_id) if existing_id else default_calibration()
     calibration = dict(prev_cal)
@@ -745,15 +805,22 @@ def run_island_map_init(
             obj_result = merge_objects_incremental(old_obj, obj_result, shift_xy=shift_xy)
         overrides = shift_overrides_rects(old_ov, shift_xy)
 
+    px_mult = max(1.0, float(resolution_px) / 10.0)
     grid = build_weighted_grid_from_panorama(
         clean_pano, buildings=obj_result.buildings, trees=obj_result.trees,
         resolution_px=resolution_px, valid_mask=valid_mask,
+        single_tier_px=9.0 * px_mult, max_jump_river_px=26.0 * px_mult,
     )
-    obj_result = _refresh_approach_points(obj_result, grid)
     if grid.terrain is None:
-        # pano 截图建图拿不到高程：先补探测 game_cache，再从 meta 回挂，否则必须显式告警。
-        _inject_game_cache_meta(runtime, pano_cache.meta, game_cache_root)
-        attach_terrain_from_meta(runtime, grid, pano_cache.meta)
+        if cache_world is not None and chosen_cache is not None and exact_cache_cells:
+            attach_terrain(
+                runtime, grid, cache_world, float(cache_world.grid.meters_per_cell),
+                store.island_dir(island_id), nav_path=chosen_cache.nav_path, fuse_exact_cells=True,
+            )
+        else:
+            _inject_game_cache_meta(runtime, pano_cache.meta, game_cache_root)
+            attach_terrain_from_meta(runtime, grid, pano_cache.meta)
+    obj_result = _refresh_approach_points(obj_result, grid)
     if run_calibration and not runtime.stopped:
         eff_r, eff_c = clamp_reprobe_grid(pano_cache.meta, grid_rows, grid_cols)
         active_driver = _try_build_motion_driver(runtime) if motion_driver is None else motion_driver
@@ -777,11 +844,15 @@ def run_island_map_init(
         calibration["self_player_name"] = self_name
         save_player_name(self_name, store.root)
 
+    ph, pw = clean_pano.shape[:2]
     meta = dict(pano_cache.meta)
     meta.update({
         "island_id": island_id, "planet_name": planet_name, "center_dhash": compute_center_dhash(center_rect),
         "rectify": rect_cfg.to_dict(), "H_rect": [[round(float(v), 8) for v in row] for row in h_rect.tolist()],
-        "grid_resolution_px": int(resolution_px), "built_at": _dt.datetime.now().isoformat(timespec="seconds"),
+        "pano_w": int(pw), "pano_h": int(ph), "canvas_w": int(pw), "canvas_h": int(ph),
+        "tile_px": float(resolution_px), "grid_resolution_px": int(resolution_px),
+        "west_x": 0.0, "east_x": float(pw), "north_y": 0.0, "south_y": float(ph),
+        "built_at": _dt.datetime.now().isoformat(timespec="seconds"),
     })
     diag_path = _save_island_artifacts(
         store, island_id, clean_pano, center_rect, meta, grid, obj_result, overrides,
@@ -875,14 +946,28 @@ def run_island_map_update(
 
     assert island_id is not None and center_rect is not None and h_rect is not None and pano_cache.pano_bgr is not None
     clean_pano = _clean_residual_player(pano_cache.pano_bgr)
+    existing = store.load_meta(island_id) or {}
+    for key in ("game_cache", "world_grid"):
+        if key in existing and key not in pano_cache.meta:
+            pano_cache.meta[key] = existing[key]
+    chosen_cache, cache_world = _probe_game_cache_world(runtime, pano_cache.meta, game_cache_root)
     _wasd_cropped = bool((pano_cache.meta or {}).get('already_cropped_valid') or (pano_cache.meta or {}).get('stitch_mode') == 'flat_wasd_rows')
     clean_pano, chunk_valid, chunk_info = _rectify_pano_by_chunk_grid(
-        runtime, clean_pano, RECT_CELL_PX, already_cropped_valid=_wasd_cropped, valid_mask=getattr(pano_cache, 'valid_mask', None),
+        runtime, clean_pano, RECT_CELL_PX, already_cropped_valid=_wasd_cropped,
+        valid_mask=getattr(pano_cache, 'valid_mask', None), cache_world=cache_world,
     )
     if chunk_info is not None:
         pano_cache.meta["chunk_grid"] = chunk_info
         pano_cache.meta["flat_rectified"] = True
+        h_rect = np.eye(3, dtype=np.float64)
+        rect_cfg = RectifyConfig(top_width_ratio=1.0, source="flat_chunk_grid")
         resolution_px = RECT_CELL_PX
+    exact_cache_cells = (
+        cache_world is not None
+        and chunk_info is not None
+        and clean_pano.shape[1] == cache_world.grid.width * int(resolution_px)
+        and clean_pano.shape[0] == cache_world.grid.height * int(resolution_px)
+    )
     old_pano = store.load_pano(island_id)
     old_obj = store.load_objects(island_id) or MapObjectResult()
     old_ov, old_cal = store.load_overrides(island_id), store.load_calibration(island_id)
@@ -895,30 +980,46 @@ def run_island_map_update(
         else:
             runtime.log("新旧底图特征配准置信度不足，按零偏移执行增量合并（请核对诊断图）。")
 
-    valid_mask = chunk_valid if chunk_valid is not None else _build_rigid_valid_mask(clean_pano, pano_cache.meta)
-    det_meta: dict[str, Any] = {"scale": pano_cache.scale, "unwarp": (pano_cache.meta or {}).get("unwarp"), **({"valid_mask": valid_mask} if valid_mask is not None else {})}
-    merged = merge_objects_incremental(old_obj, det.detect(clean_pano, meta=det_meta), shift_xy=shift_xy, match_radius_px=match_radius_px)
+    valid_mask = None if exact_cache_cells else (chunk_valid if chunk_valid is not None else _build_rigid_valid_mask(clean_pano, pano_cache.meta))
+    det_meta: dict[str, Any] = {
+        "scale": pano_cache.scale,
+        "tile_px": float(resolution_px),
+        "flat_rectified": bool(chunk_info is not None),
+        "chunk_grid": chunk_info,
+        "unwarp": (pano_cache.meta or {}).get("unwarp"),
+        **({"valid_mask": valid_mask} if valid_mask is not None else {}),
+    }
+    detected_now = det.detect(clean_pano, meta=det_meta)
+    if exact_cache_cells:
+        detected_now = filter_buildings_by_nav_world(detected_now, cache_world, int(resolution_px))
+    merged = merge_objects_incremental(old_obj, detected_now, shift_xy=shift_xy, match_radius_px=match_radius_px)
     updated_ov = shift_overrides_rects(old_ov, shift_xy)
+    px_mult = max(1.0, float(resolution_px) / 10.0)
     grid = build_weighted_grid_from_panorama(
         clean_pano, buildings=merged.buildings, trees=merged.trees,
         resolution_px=resolution_px, valid_mask=valid_mask,
+        single_tier_px=9.0 * px_mult, max_jump_river_px=26.0 * px_mult,
     )
-    merged = _refresh_approach_points(merged, grid)
     if grid.terrain is None:
-        # 增量更新默认走 pano 扫图，必须把既有高程回挂，否则一次更新就把跳边弄丢。
-        # 旧缓存若本身就没写 game_cache（历史建图缺陷），这里补探测一次并随新 meta 落盘。
-        existing = store.load_meta(island_id) or {}
-        for key in ("game_cache", "world_grid"):
-            if key in existing and key not in pano_cache.meta:
-                pano_cache.meta[key] = existing[key]
-        _inject_game_cache_meta(runtime, pano_cache.meta, game_cache_root)
-        attach_terrain_from_meta(runtime, grid, pano_cache.meta)
+        if cache_world is not None and chosen_cache is not None and exact_cache_cells:
+            attach_terrain(
+                runtime, grid, cache_world, float(cache_world.grid.meters_per_cell),
+                store.island_dir(island_id), nav_path=chosen_cache.nav_path, fuse_exact_cells=True,
+            )
+        else:
+            _inject_game_cache_meta(runtime, pano_cache.meta, game_cache_root)
+            attach_terrain_from_meta(runtime, grid, pano_cache.meta)
+    merged = _refresh_approach_points(merged, grid)
 
+    ph, pw = clean_pano.shape[:2]
     meta = dict(pano_cache.meta)
     meta.update({
         "island_id": island_id, "planet_name": planet_name, "center_dhash": compute_center_dhash(center_rect),
         "rectify": rect_cfg.to_dict(), "H_rect": [[round(float(v), 8) for v in row] for row in h_rect.tolist()],
-        "grid_resolution_px": int(resolution_px), "align_shift_xy": [round(shift_xy[0], 2), round(shift_xy[1], 2)],
+        "pano_w": int(pw), "pano_h": int(ph), "canvas_w": int(pw), "canvas_h": int(ph),
+        "tile_px": float(resolution_px), "grid_resolution_px": int(resolution_px),
+        "west_x": 0.0, "east_x": float(pw), "north_y": 0.0, "south_y": float(ph),
+        "align_shift_xy": [round(shift_xy[0], 2), round(shift_xy[1], 2)],
         "align_conf": round(float(align_conf), 3), "updated_at": _dt.datetime.now().isoformat(timespec="seconds"),
     })
     # calibration=None 保持既有 calibration.json 不被覆盖。

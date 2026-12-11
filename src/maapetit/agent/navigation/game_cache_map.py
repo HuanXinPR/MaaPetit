@@ -12,7 +12,10 @@ from typing import Any
 import cv2
 import numpy as np
 
-from .flat_map import ChunkGrid, FlatMapBundle
+from .flat_map import (
+    ChunkGrid, FlatMapBundle, _MAX_CHUNK_PERIOD_PX, _fit_axis_lattice,
+    materialize_lattice_lines, rectify_to_square_chunks,
+)
 from .game_cache import (
     GameCacheSet, GameCacheWorld, WorldGrid, default_game_cache_root,
     discover_game_cache,
@@ -22,6 +25,15 @@ _WORLD_CHUNK_SIZE = 16
 _DEFAULT_SCENE = 2
 
 
+def _nav_mtime_ns(cache_set: GameCacheSet) -> int:
+    if cache_set.nav_path is None:
+        return 0
+    try:
+        return int(cache_set.nav_path.stat().st_mtime_ns)
+    except OSError:
+        return 0
+
+
 def select_cache_set(
     root: Path | str | None = None,
     *,
@@ -29,7 +41,7 @@ def select_cache_set(
     scene: int | None = _DEFAULT_SCENE,
     map_id: int | None = None,
 ) -> GameCacheSet | None:
-    """按显式 uid/scene/map 或“图层最多、文件最大”选一个缓存集。"""
+    """按显式 uid/scene/map 或“图层完整度 + 最新 navmesh 修改时间 + 文件体积”选一个缓存集。"""
     sets = discover_game_cache(default_game_cache_root() if root is None else root)
     candidates = [s for s in sets if s.nav_path is not None and s.btid_paths]
     if uid:
@@ -40,7 +52,146 @@ def select_cache_set(
         candidates = [s for s in candidates if s.map_id == int(map_id)]
     if not candidates:
         return None
-    return max(candidates, key=lambda s: (len(s.btid_paths), s.summarize()["btid_bytes"], s.map_id))
+    return max(
+        candidates,
+        key=lambda s: (len(s.btid_paths), _nav_mtime_ns(s), s.summarize()["btid_bytes"], s.map_id),
+    )
+
+
+def align_chunk_grid_to_world(
+    bgr: np.ndarray,
+    base_grid: ChunkGrid,
+    world: GameCacheWorld,
+    *,
+    valid_mask: np.ndarray | None = None,
+) -> tuple[ChunkGrid, tuple[int, int], float]:
+    """把 M 图实测 16×16 区块晶格与完整 `GameCacheWorld`（含北部扩建区块）做逐区块锁定 + 逐格（0.6 m）核验。
+
+    返回 `(aligned_grid, (residual_col_cells, residual_row_cells), best_score)`：
+    - 锁定后的 `aligned_grid` 区块数恒等于 `(world.grid.width // 16, world.grid.height // 16)`，绝不遗漏北部/东部/南部边缘区块；
+    - 画布内已实测到的绿线保留亚像素峰值，相机止点外侧用晶格线性回归严丝合缝补齐。
+    """
+    cs = int(base_grid.chunk_size)
+    target_cx = int(world.grid.width // cs)
+    target_cy = int(world.grid.height // cs)
+    if target_cx < 2 or target_cy < 2 or bgr is None or bgr.size == 0:
+        return base_grid, (0, 0), 0.0
+
+    h, w = bgr.shape[:2]
+    period_min = min(220.0, max(110.0, min(h, w) / 14.0))
+    img_f = bgr.astype(np.float32)
+    b, g, r = img_f[:, :, 0], img_f[:, :, 1], img_f[:, :, 2]
+    green = g + 0.45 * r - 1.45 * b
+    blurred = cv2.GaussianBlur(green, (0, 0), 9.0)
+    gmask = ((green - blurred) > 10.0) & (g > b + 8.0) & (g > r + 6.0)
+    fit_x = _fit_axis_lattice(gmask.mean(axis=0), period_min, _MAX_CHUNK_PERIOD_PX)
+    fit_y = _fit_axis_lattice(gmask.mean(axis=1), period_min, _MAX_CHUNK_PERIOD_PX)
+    if fit_x is None or fit_y is None:
+        return base_grid, (0, 0), 0.0
+
+    idx_x, dx, ix0 = fit_x
+    idx_y, dy, iy0 = fit_y
+    k_ref = int(round((base_grid.x_lines[0] - ix0) / dx))
+    m_ref = int(round((base_grid.y_lines[0] - iy0) / dy))
+
+    pad_c = 2
+    wide_xs = materialize_lattice_lines(idx_x, dx, ix0, k_ref - pad_c, k_ref + target_cx + pad_c)
+    wide_ys = materialize_lattice_lines(idx_y, dy, iy0, m_ref - pad_c, m_ref + target_cy + pad_c)
+    wide_cg = ChunkGrid(tuple(wide_xs), tuple(wide_ys), dx, dy, cs)
+    rect4, val4 = rectify_to_square_chunks(bgr, wide_cg, cell_px=4, valid_mask=valid_mask)
+    cell_bgr = cv2.resize(rect4, (wide_cg.cells_x, wide_cg.cells_y), interpolation=cv2.INTER_AREA)
+    cell_val = cv2.resize(val4, (wide_cg.cells_x, wide_cg.cells_y), interpolation=cv2.INTER_NEAREST) > 0
+
+    gray4 = cv2.cvtColor(rect4, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    grad4 = np.hypot(cv2.Sobel(gray4, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(gray4, cv2.CV_32F, 0, 1, ksize=3))
+    grad_cell = cv2.resize(grad4, (wide_cg.cells_x, wide_cg.cells_y), interpolation=cv2.INTER_AREA)
+    p95 = float(np.percentile(grad_cell[cell_val], 95)) if np.any(cell_val) else 1.0
+    grad_norm = np.where(cell_val, grad_cell / max(1e-6, p95), 0.0)
+
+    hsv = cv2.cvtColor(cell_bgr, cv2.COLOR_BGR2HSV)
+    bf, gf, rf = cell_bgr[:, :, 0].astype(np.float32), cell_bgr[:, :, 1].astype(np.float32), cell_bgr[:, :, 2].astype(np.float32)
+    vis_water = (hsv[:, :, 0] >= 75) & (hsv[:, :, 0] <= 128) & (hsv[:, :, 1] >= 45) & ((bf + gf) > 2.15 * rf) & (hsv[:, :, 2] <= 210)
+    vis_land = cell_val & (~vis_water)
+
+    # 构建缓存世界栅格的陆地轮廓与悬崖/河岸/海岸结构边。
+    layers = world.layers
+    raw_beach = layers["Beach"].mask if "Beach" in layers else np.zeros((world.grid.height, world.grid.width), dtype=bool)
+    catching = layers["SeaCatchingArea"].mask if "SeaCatchingArea" in layers else np.zeros_like(raw_beach)
+    nav_h = np.asarray(world.nav.height, dtype=np.float32)
+    nav_cov = np.asarray(world.nav.coverage, dtype=np.float32)
+    beach = raw_beach & (~(catching & np.isfinite(nav_h) & (nav_h < -0.22)))
+    coast = beach | catching
+    ev = np.zeros_like(raw_beach)
+    for lname in ("OpenArea", "RiverBank", "Cliff", "Farmland", "Fishing"):
+        if lname in layers:
+            ev |= layers[lname].mask
+    gt_land = beach | ((((nav_cov >= 0.35) & np.isfinite(nav_h) & (nav_h >= -0.05)) | ev) & (~coast))
+    pad_gt = np.ones((world.grid.height + 2, world.grid.width + 2), dtype=np.uint8)
+    pad_gt[1:-1, 1:-1] = (~gt_land).astype(np.uint8)
+    cv2.floodFill(pad_gt, np.zeros((world.grid.height + 4, world.grid.width + 4), dtype=np.uint8), (0, 0), 2)
+    gt_island = pad_gt[1:-1, 1:-1] != 2
+    coast_edge = cv2.morphologyEx(gt_island.astype(np.uint8), cv2.MORPH_GRADIENT, np.ones((3, 3), dtype=np.uint8)) > 0
+    gt_struct = coast_edge.copy()
+    for lname in ("Cliff", "RiverBank", "Fishing", "Farmland"):
+        if lname in layers:
+            gt_struct |= layers[lname].mask
+
+    gh, gw = world.grid.height, world.grid.width
+    best_score = -1.0
+    best_dk, best_dm = 0, 0
+    for dk in range(-pad_c, pad_c + 1):
+        c0 = (pad_c + dk) * cs
+        if c0 < 0 or c0 + gw > wide_cg.cells_x:
+            continue
+        for dm in range(-pad_c, pad_c + 1):
+            r0 = (pad_c + dm) * cs
+            if r0 < 0 or r0 + gh > wide_cg.cells_y:
+                continue
+            v_sub = cell_val[r0 : r0 + gh, c0 : c0 + gw]
+            if float(np.mean(v_sub)) < 0.45:
+                continue
+            l_sub = vis_land[r0 : r0 + gh, c0 : c0 + gw]
+            g_isl = gt_island & v_sub
+            inter = int(np.logical_and(l_sub, g_isl).sum())
+            union = int(np.logical_or(l_sub, g_isl).sum())
+            iou = inter / max(1, union)
+            st_mask = gt_struct & v_sub
+            edge_e = float(grad_norm[r0 : r0 + gh, c0 : c0 + gw][st_mask].mean()) if np.any(st_mask) else 0.0
+            score = iou + 0.25 * edge_e
+            if score > best_score:
+                best_score = score
+                best_dk, best_dm = dk, dm
+
+    if best_score < 0.0:
+        return base_grid, (0, 0), 0.0
+
+    # 在最优区块位置周围 ±4 格做逐格（0.6 m）微移核验，确认 0 格残差。
+    win_c0 = (pad_c + best_dk) * cs
+    win_r0 = (pad_c + best_dm) * cs
+    best_sub_score = -1.0
+    res_dc, res_dr = 0, 0
+    for dc in range(-4, 5):
+        c0 = win_c0 + dc
+        if c0 < 0 or c0 + gw > wide_cg.cells_x:
+            continue
+        for dr in range(-4, 5):
+            r0 = win_r0 + dr
+            if r0 < 0 or r0 + gh > wide_cg.cells_y:
+                continue
+            v_sub = cell_val[r0 : r0 + gh, c0 : c0 + gw]
+            l_sub = vis_land[r0 : r0 + gh, c0 : c0 + gw]
+            g_isl = gt_island & v_sub
+            iou = int(np.logical_and(l_sub, g_isl).sum()) / max(1, int(np.logical_or(l_sub, g_isl).sum()))
+            st_mask = gt_struct & v_sub
+            edge_e = float(grad_norm[r0 : r0 + gh, c0 : c0 + gw][st_mask].mean()) if np.any(st_mask) else 0.0
+            sc = iou + 0.25 * edge_e
+            if sc > best_sub_score:
+                best_sub_score = sc
+                res_dc, res_dr = dc, dr
+
+    aligned_xs = materialize_lattice_lines(idx_x, dx, ix0, k_ref + best_dk, k_ref + best_dk + target_cx)
+    aligned_ys = materialize_lattice_lines(idx_y, dy, iy0, m_ref + best_dm, m_ref + best_dm + target_cy)
+    return ChunkGrid(tuple(aligned_xs), tuple(aligned_ys), dx, dy, cs), (res_dc, res_dr), round(best_score, 5)
 
 
 def world_grid_meta(grid: WorldGrid) -> dict[str, Any]:
@@ -202,6 +353,6 @@ def _draw_grid(image: np.ndarray, xs: tuple[float, ...], ys: tuple[float, ...]) 
 
 
 __all__ = [
-    "attach_game_cache", "build_cache_bundle", "flat_cell_to_world",
-    "select_cache_set", "world_grid_meta",
+    "align_chunk_grid_to_world", "attach_game_cache", "build_cache_bundle",
+    "flat_cell_to_world", "select_cache_set", "world_grid_meta",
 ]
