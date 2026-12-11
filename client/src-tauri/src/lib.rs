@@ -1,5 +1,6 @@
 pub mod commands;
 pub mod hdr;
+mod mcp_bridge;
 pub mod mouse_guard;
 mod mxu_actions;
 pub mod screenshot_service;
@@ -132,7 +133,7 @@ pub fn run() {
                 let web_server_enabled = settings_obj
                     .and_then(|s| s.get("webServerEnabled"))
                     .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
+                    .unwrap_or(true);
 
                 let allow_lan_access = settings_obj
                     .and_then(|s| s.get("allowLanAccess"))

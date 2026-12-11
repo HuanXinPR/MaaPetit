@@ -1,9 +1,10 @@
-"""MaaPetit MCP server: lets a user's own AI tool help with first-time setup.
+"""MaaPetit MCP & live game Agent server.
 
-Speaks MCP over stdio with the standard library only, so the bundled Python runs it.
-Reading is always available. Writing needs --allow-write and the app to be closed,
-because the app keeps its config in memory and would overwrite the change on save.
-Nothing here starts tasks, controls the game or contacts the network.
+Speaks MCP over stdio (and bridges cleanly to the built-in Tauri `/mcp` HTTP endpoint)
+using the Python standard library at startup so the bundled runtime launches immediately.
+Both configuration write (with live client `/api/config` sync + automatic backups) and
+in-game character / M-map control are enabled by default; pass `--read-only` or
+`--no-control` to restrict permissions.
 """
 from datetime import datetime
 import argparse
@@ -15,17 +16,22 @@ import re
 import subprocess
 import sys
 import tempfile
+import urllib.error
+import urllib.request
 from uuid import uuid4
 
 from maapetit.paths import app_root
 
 ROOT = app_root()
+_DEFAULT_CONFIG = (ROOT / "config" / "mxu-MaaPetit.json").resolve()
 CONFIG = ROOT / "config" / "mxu-MaaPetit.json"
 BACKUPS = ROOT / "config" / "ai-backups"
 MANUAL = ROOT / "docs" / "manual.md"
 _DEFAULT_MANUAL = MANUAL
 PROTOCOL_VERSION = "2025-06-18"
 MAX_BACKUPS = 20
+DEFAULT_WEB_PORT = 12701
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 START_TASK = "__MXU_PRETASK__start_game"
 # Not safe to turn on for users: they exist for development and need manual setup.
 HIDDEN_GROUPS = {"developer", "developer_zhaoxi", "developer_xinghai"}
@@ -257,13 +263,74 @@ def checked_value(key, definition, value):
     raise ToolError(f"选项 {key} 的类型 {kind} 暂不支持修改。")
 
 
+def _norm_dir_str(raw: object) -> str:
+    s = str(raw or "").strip().replace("\\", "/").rstrip("/")
+    return s.lower() if sys.platform.startswith("win") else s
+
+
+def _expected_data_dir_str() -> str | None:
+    cfg_s = str(CONFIG).replace("\\", "/")
+    root_s = str(ROOT).replace("\\", "/").rstrip("/")
+    if not cfg_s.endswith("/config/mxu-MaaPetit.json"):
+        return None
+    prefix = cfg_s[: -len("/config/mxu-MaaPetit.json")].rstrip("/")
+    if _norm_dir_str(prefix) != _norm_dir_str(root_s):
+        return None
+    return _norm_dir_str(root_s)
+
+
+def _http_json(method: str, url: str, payload=None, timeout: float = 0.45):
+    data = None
+    headers = {"Accept": "application/json"}
+    if payload is not None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json; charset=utf-8"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    with _NO_PROXY_OPENER.open(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8")
+        return json.loads(raw) if raw.strip() else {}
+
+
+def _find_live_api_port(config=None) -> int | None:
+    expected_dir = _expected_data_dir_str()
+    if not expected_dir:
+        return None
+    pref = DEFAULT_WEB_PORT
+    if isinstance(config, dict):
+        raw_p = (config.get("settings") or {}).get("webServerPort")
+        if isinstance(raw_p, int) and 1 <= raw_p <= 65535:
+            pref = raw_p
+    ports = [pref] + [p for p in range(DEFAULT_WEB_PORT, DEFAULT_WEB_PORT + 5) if p != pref]
+    for port in ports:
+        try:
+            info = _http_json("GET", f"http://127.0.0.1:{port}/api/interface", timeout=0.35)
+            if not isinstance(info, dict):
+                continue
+            remote_data = _norm_dir_str(info.get("dataPath") or info.get("basePath"))
+            if remote_data and remote_data == expected_dir:
+                return port
+        except (OSError, ValueError, urllib.error.URLError, NotImplementedError):
+            continue
+    return None
+
+
 def save_config(config):
-    """Back up, then replace in one step, so a failure leaves the old file intact."""
+    """Back up, then replace on disk (and sync live to running MaaPetit API when connected)."""
     BACKUPS.mkdir(parents=True, exist_ok=True)
     backup = BACKUPS / f"mxu-MaaPetit-{datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex[:6]}.json"
-    backup.write_bytes(CONFIG.read_bytes())
+    if CONFIG.is_file():
+        backup.write_bytes(CONFIG.read_bytes())
+    else:
+        backup.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
     for old in sorted(BACKUPS.glob("mxu-MaaPetit-*.json"))[:-MAX_BACKUPS]:
         old.unlink(missing_ok=True)
+    live_port = getattr(save_config, "_active_live_port", None)
+    if live_port:
+        try:
+            _http_json("POST", f"http://127.0.0.1:{live_port}/api/config", payload=config, timeout=1.5)
+            return str(backup.relative_to(ROOT))
+        except (OSError, ValueError, urllib.error.URLError) as exc:
+            raise ToolError(f"同步配置到运行中的 MaaPetit 失败：{exc}") from exc
     handle, temp = tempfile.mkstemp(dir=CONFIG.parent, prefix=".mxu-ai-", suffix=".json")
     try:
         with os.fdopen(handle, "w", encoding="utf-8") as stream:
@@ -282,9 +349,29 @@ def get_setup_status(_):
     definitions = task_definitions(interface)
     config = load_config()
     is_running = running()
+    live_port = _find_live_api_port(config) if is_running else None
+    if live_port is not None:
+        try:
+            live_cfg = _http_json("GET", f"http://127.0.0.1:{live_port}/api/config", timeout=0.5)
+            if isinstance(live_cfg, dict):
+                config = live_cfg
+        except (OSError, ValueError, urllib.error.URLError):
+            live_port = None
+    game_win = None
+    try:
+        from maapetit.agent.live_control import find_game_window_fast
+        game_win = find_game_window_fast()
+    except Exception:
+        game_win = None
+    can_write = bool(ALLOW_WRITE and config is not None and (not is_running or live_port is not None))
     status = {
         "version": interface["version"], "app_running": is_running, "config_exists": config is not None,
-        "can_write": ALLOW_WRITE and not is_running and config is not None, "write_enabled": ALLOW_WRITE,
+        "can_write": can_write, "write_enabled": ALLOW_WRITE,
+        "control_enabled": ALLOW_CONTROL,
+        "live_api_connected": live_port is not None,
+        "live_api_port": live_port,
+        "game_window_found": game_win is not None,
+        "game_window": ({"hwnd": hex(game_win[0]), "title": game_win[1]} if game_win else None),
         "first_run_notice_confirmed": False, "pages": [],
         "requirements": ["游戏画面为 16:9 窗口模式，推荐 1920×1080 或 1280×720",
                          "若游戏以管理员权限运行，请同样以管理员权限启动 MaaPetit",
@@ -524,14 +611,24 @@ def read_manual(args):
 # ---------- Writing ----------
 
 def writable_config():
+    save_config._active_live_port = None
     if not ALLOW_WRITE:
-        raise ToolError("当前是只读模式。请让用户在「设置 → AI 助手」开启写入，并用新命令重新添加 MCP。")
+        raise ToolError("当前是只读模式。请移除 --read-only 参数或在「设置 → AI 助手」开启控制与写入。")
+    disk_cfg = load_config()
     if running():
-        raise ToolError("MaaPetit 正在运行，它保存时会覆盖修改。请让用户先关闭软件，然后重试。")
-    config = load_config()
-    if config is None:
-        raise ToolError("还没有配置文件。请先打开一次 MaaPetit，完成首次设置后关闭，再继续。")
-    return config
+        live_port = _find_live_api_port(disk_cfg)
+        if live_port is not None:
+            try:
+                live_cfg = _http_json("GET", f"http://127.0.0.1:{live_port}/api/config", timeout=0.8)
+                if isinstance(live_cfg, dict):
+                    save_config._active_live_port = live_port
+                    return live_cfg
+            except (OSError, ValueError, urllib.error.URLError):
+                pass
+        raise ToolError("MaaPetit 正在运行且未开启本地控制服务，保存时会覆盖修改。请先关闭软件或在设置中开启本地服务后重试。")
+    if disk_cfg is None:
+        raise ToolError("还没有配置文件。请先打开一次 MaaPetit，完成首次设置后再继续。")
+    return disk_cfg
 
 
 def set_task_enabled(args):
@@ -592,10 +689,67 @@ def set_game_keys(args):
     return {"option": args["option"], "stored": value, "backup": save_config(config)}
 
 
+# ---------- Live Game & Map Control ----------
+
+def _live_call(method_name: str, args: dict):
+    if not ALLOW_CONTROL:
+        raise ToolError("当前已禁用实时游戏操控（移除了控制权限）。请以默认模式启动 maapetit.mcp。")
+    from maapetit.agent.live_control import get_live_session
+    session = get_live_session(ROOT)
+    try:
+        return getattr(session, method_name)(args)
+    except (RuntimeError, ValueError) as exc:
+        raise ToolError(str(exc)) from exc
+
+
+def get_game_state(args):
+    return _live_call("get_game_state", args)
+
+
+def capture_game_screen(args):
+    return _live_call("capture_game_screen", args)
+
+
+def move_character(args):
+    return _live_call("move_character", args)
+
+
+def turn_camera(args):
+    return _live_call("turn_camera", args)
+
+
+def press_game_key(args):
+    return _live_call("press_game_key", args)
+
+
+def click_or_swipe_game(args):
+    return _live_call("click_or_swipe_game", args)
+
+
+def open_map(args):
+    return _live_call("open_map", args)
+
+
+def close_map(args):
+    return _live_call("close_map", args)
+
+
+def move_map(args):
+    return _live_call("move_map", args)
+
+
+def locate_player_on_map(args):
+    return _live_call("locate_player_on_map", args)
+
+
+def navigate_to_map_point(args):
+    return _live_call("navigate_to_map_point", args)
+
+
 PAGE = {"type": "string", "description": "配置页名称，来自 get_setup_status"}
 TASK = {"type": "string", "description": "任务名，来自 list_tasks"}
 READ_TOOLS = {
-    "get_setup_status": (get_setup_status, "首先调用。返回版本、软件是否运行、能否写入、现有配置页和任务，以及开始前要向用户确认的事项。", {}, []),
+    "get_setup_status": (get_setup_status, "首先调用。返回版本、软件与游戏窗口状态、能否写入/操控、现有配置页和任务，以及开始前确认事项。", {}, []),
     "list_tasks": (list_tasks, "列出面向用户的全部任务及其说明和选项。", {}, []),
     "get_task_options": (get_task_options, "返回任务的选项、可选值和默认值；提供 page 时同时返回当前值。", {"task": TASK, "page": PAGE}, ["task"]),
     "read_manual": (
@@ -606,18 +760,155 @@ READ_TOOLS = {
     ),
 }
 WRITE_TOOLS = {
-    "set_task_enabled": (set_task_enabled, "勾选或取消勾选任务。需要先取得用户同意。", {"page": PAGE, "task": TASK, "enabled": {"type": "boolean"}}, ["page", "task", "enabled"]),
-    "add_task": (add_task, "把任务添加到配置页末尾。需要先取得用户同意。", {"page": PAGE, "task": TASK}, ["page", "task"]),
-    "set_task_option": (set_task_option, "修改任务选项。switch 传布尔值，select 传 case 名，checkbox 传 case 名数组，input 传字段对象。需要先取得用户同意。",
+    "set_task_enabled": (set_task_enabled, "勾选或取消勾选任务（客户端运行时自动通过本地服务热同步）。", {"page": PAGE, "task": TASK, "enabled": {"type": "boolean"}}, ["page", "task", "enabled"]),
+    "add_task": (add_task, "把任务添加到配置页末尾（客户端运行时自动热同步）。", {"page": PAGE, "task": TASK}, ["page", "task"]),
+    "set_task_option": (set_task_option, "修改任务选项。switch 传布尔值，select 传 case 名，checkbox 传 case 名数组，input 传字段对象。",
                         {"page": PAGE, "task": TASK, "option": {"type": "string"}, "value": {}}, ["page", "task", "option", "value"]),
-    "set_game_keys": (set_game_keys, "修改全局游戏键位选项（如 GameKey_Skip）。select 传 case 名到 value，input/hotkey 传字段对象到 value 或 values。需要先取得用户同意。",
+    "set_game_keys": (set_game_keys, "修改全局游戏键位选项（如 GameKey_Skip）。select 传 case 名到 value，input/hotkey 传字段对象到 value 或 values。",
                       {"option": {"type": "string"}, "value": {}, "values": {"type": "object"}}, ["option"]),
 }
-ALLOW_WRITE = False
+CONTROL_TOOLS = {
+    "get_game_state": (
+        get_game_state,
+        "只读获取《星布谷地》实时连接状态、是否打开了 M 大地图、是否冲刺中、已缓存岛屿与小地图位姿（不抢前台焦点）。",
+        {
+            "check_ocr": {"type": "boolean", "description": "是否启用 OCR 精确复核地图状态，默认 false"},
+            "save_screenshot": {"type": "boolean", "description": "是否保存最新截图到 cache/runtime/agent_last_screen.png"},
+        },
+        [],
+    ),
+    "capture_game_screen": (
+        capture_game_screen,
+        "实时截取 1280×720 游戏画面并落盘，可选对指定 ROI 执行 PaddleOCR 文字识别或直接返回图像块。",
+        {
+            "ocr": {"type": "boolean", "description": "是否执行 OCR 提取画面文字与坐标框"},
+            "roi": {"type": "array", "items": {"type": "integer"}, "description": "可选 [x, y, w, h] 1280×720 识别区域"},
+            "include_base64": {"type": "boolean", "description": "是否在 MCP 响应中附带实时 JPEG 图像块"},
+        },
+        [],
+    ),
+    "move_character": (
+        move_character,
+        "操控游戏内角色 8 方向运动（自动切前台并在结束时强制释放按键防粘连；若 M 大地图打开默认先安全关图）。",
+        {
+            "direction": {
+                "type": "string",
+                "description": "移动方向：forward / backward / left / right / forward_left / forward_right / backward_left / backward_right（也支持 w/a/s/d/wa/wd/sa/sd）",
+            },
+            "duration_ms": {"type": "integer", "description": "按住移动时长（毫秒，40~15000），未传 distance_m 时默认 600"},
+            "distance_m": {"type": "number", "description": "可选：按目标物理米数（0.05~60m）自动换算时长"},
+            "sprint": {"type": "boolean", "description": "是否开启冲刺（奔跑）"},
+            "jump": {"type": "boolean", "description": "移动途中是否触发跳跃/翻越"},
+            "auto_close_map": {"type": "boolean", "description": "若当前处于 M 大地图是否自动先关图，默认 true"},
+        },
+        ["direction"],
+    ),
+    "turn_camera": (
+        turn_camera,
+        "操控角色第三人称镜头转向或一键压低俯视视角。",
+        {
+            "yaw_delta_deg": {"type": "number", "description": "水平转镜角度（顺时针右转为正、左转为负，-360~360）"},
+            "dx": {"type": "integer", "description": "可选：直接指定水平鼠标相对像素增量（-4000~4000）"},
+            "dy": {"type": "integer", "description": "可选：垂直俯仰鼠标相对像素增量（-1500~1500）"},
+            "pitch_top_down": {"type": "boolean", "description": "是否平滑压低至俯视视角"},
+            "island_id": {"type": "string", "description": "可选岛屿 ID，用于读取该岛实测鼠标灵敏度标定"},
+            "auto_close_map": {"type": "boolean", "description": "若处于 M 大地图是否先自动关图，默认 true"},
+        },
+        [],
+    ),
+    "press_game_key": (
+        press_game_key,
+        "点按或长按游戏语义键位/键盘按键（如 interact / jump / map / phone / backpack / tool_ring / food / stow_tool / F / Space / Esc）。",
+        {
+            "key": {"type": "string", "description": "语义动作名或键名"},
+            "hold_ms": {"type": "integer", "description": "按住时长（毫秒，默认 50 为轻点，>80 为按住后释放）"},
+            "post_delay_ms": {"type": "integer", "description": "按键后等待毫秒数，默认 180"},
+        },
+        ["key"],
+    ),
+    "click_or_swipe_game": (
+        click_or_swipe_game,
+        "在归一化 1280×720 游戏画面执行点击（支持按住 Alt 呼出光标）或无惯性拖拽滑动。",
+        {
+            "x": {"type": "integer", "description": "起点 X (0~1279)"},
+            "y": {"type": "integer", "description": "起点 Y (0~719)"},
+            "end_x": {"type": "integer", "description": "可选：拖拽终点 X (0~1279)，与 end_y 同传时执行滑动"},
+            "end_y": {"type": "integer", "description": "可选：拖拽终点 Y (0~719)"},
+            "duration_ms": {"type": "integer", "description": "滑动持续毫秒数，默认 240"},
+            "hold_alt": {"type": "boolean", "description": "点击时是否按住 Alt 光标键，默认 false"},
+            "post_delay_ms": {"type": "integer", "description": "动作后等待毫秒数，默认 250"},
+        },
+        ["x", "y"],
+    ),
+    "open_map": (
+        open_map,
+        "安全打开星球 M 大地图（自动校验是否已打开避免误关，支持打开后直接缩放及检测当前视口玩家）。",
+        {
+            "zoom_mode": {"type": "string", "description": "可选缩放：keep（默认）/ max（放大到最大平面倍率）/ min（缩小到全局）"},
+            "zoom_clicks": {"type": "integer", "description": "可选自定义缩放点击次数 (1~12)"},
+            "locate_player": {"type": "boolean", "description": "是否顺带检测当前画面中的玩家标记，默认 true"},
+        },
+        [],
+    ),
+    "close_map": (
+        close_map,
+        "安全关闭星球 M 大地图（若已在 3D 主画面则不发送按键，严防误触背包）。",
+        {},
+        [],
+    ),
+    "move_map": (
+        move_map,
+        "操控 M 大地图视口移动（支持 north/south/east/west WASD 平移、坐标拖拽滑动、以及放大/缩小），并返回地图是否实际移动或触达边界及玩家入屏状态。",
+        {
+            "direction": {"type": "string", "description": "地图平移方向：north / south / east / west（或 up/down/left/right/w/a/s/d）"},
+            "hold_ms": {"type": "integer", "description": "单步 WASD 平移按住毫秒数（35~2500，默认 220）"},
+            "steps": {"type": "integer", "description": "连续平移/拖拽步数（1~12，默认 1）"},
+            "drag_from": {"type": "array", "items": {"type": "integer"}, "description": "可选拖拽起点 [x1, y1] (1280×720)"},
+            "drag_to": {"type": "array", "items": {"type": "integer"}, "description": "可选拖拽终点 [x2, y2] (1280×720)"},
+            "duration_ms": {"type": "integer", "description": "拖拽持续毫秒数，默认 260"},
+            "zoom": {"type": "string", "description": "可选缩放：keep / in / out / max / min"},
+            "zoom_clicks": {"type": "integer", "description": "可选缩放点击次数 (1~12)"},
+            "auto_open": {"type": "boolean", "description": "若地图未打开是否自动先打开 M 大地图，默认 true"},
+        },
+        [],
+    ),
+    "locate_player_on_map": (
+        locate_player_on_map,
+        "在 M 大地图上顺着离屏箭头闭环搜寻并居中玩家，默认放大到最大倍率消除曲面畸变，并解算全岛像素坐标、0.6m 网格与朝向角。",
+        {
+            "zoom_max": {"type": "boolean", "description": "找到玩家后是否放大到最大倍率微调居中，默认 true"},
+            "close_after": {"type": "boolean", "description": "定位完成后是否自动关闭地图，默认 false"},
+            "max_steps": {"type": "integer", "description": "最大闭环平移步数，默认 16"},
+            "island_id": {"type": "string", "description": "可选指定岛屿缓存 ID 以投影全岛坐标"},
+            "player_name": {"type": "string", "description": "可选玩家昵称覆盖"},
+        },
+        [],
+    ),
+    "navigate_to_map_point": (
+        navigate_to_map_point,
+        "闭环驱动角色沿 2.5D 加权 A* 路线前往岛屿目标点（支持全景像素坐标 x,y 或网格坐标 cell_col,cell_row，自动起跳、冲刺并同步悬浮小地图）。",
+        {
+            "x": {"type": "number", "description": "目标全景像素 X 坐标"},
+            "y": {"type": "number", "description": "目标全景像素 Y 坐标"},
+            "cell_col": {"type": "integer", "description": "可选：目标 0.6m 网格列号（与 cell_row 同传）"},
+            "cell_row": {"type": "integer", "description": "可选：目标 0.6m 网格行号"},
+            "island_id": {"type": "string", "description": "可选岛屿缓存 ID，默认取最新已建图岛屿"},
+            "max_leg_sec": {"type": "number", "description": "单次导航超时秒数（5~180，默认 90）"},
+        },
+        [],
+    ),
+}
+ALLOW_WRITE = True
+ALLOW_CONTROL = True
 
 
 def tools():
-    return {**READ_TOOLS, **(WRITE_TOOLS if ALLOW_WRITE else {})}
+    active = dict(READ_TOOLS)
+    if ALLOW_WRITE:
+        active.update(WRITE_TOOLS)
+    if ALLOW_CONTROL:
+        active.update(CONTROL_TOOLS)
+    return active
 
 
 def schema(name, entry):
@@ -631,7 +922,7 @@ def handle(message):
     if method == "initialize":
         return {"protocolVersion": PROTOCOL_VERSION, "capabilities": {"tools": {}},
                 "serverInfo": {"name": "maapetit", "version": load_interface()["version"]},
-                "instructions": "帮助用户完成 MaaPetit 的首次配置。先调用 get_setup_status。修改配置前先说明要改什么并取得同意。这里不能启动任务或操作游戏。"}
+                "instructions": "MaaPetit 智能体控制与配置服务（默认已启用配置热同步与实时游戏操控）。可先调用 get_setup_status 或 get_game_state 查看客户端与游戏状态；支持操控角色八向移动/冲刺/跳跃/转镜、打开/关闭/平移/缩放 M 大地图、在地图上闭环定位玩家与 A* 定点导航。"}
     if method == "ping":
         return {}
     if method == "tools/list":
@@ -641,13 +932,16 @@ def handle(message):
         if not entry:
             return text_result(f"没有工具 {params.get('name')}。", True)
         try:
-            return text_result(json.dumps(entry[0](params.get("arguments") or {}), ensure_ascii=False, indent=2))
+            res = entry[0](params.get("arguments") or {})
+            if isinstance(res, dict) and isinstance(res.get("_mcp_content"), list):
+                return {"content": res["_mcp_content"], "isError": False}
+            return text_result(json.dumps(res, ensure_ascii=False, indent=2))
         except ToolError as error:
             return text_result(str(error), True)
         except KeyError as error:
             return text_result(f"缺少参数 {error}。", True)
         except (OSError, ValueError) as error:
-            return text_result(f"读取或写入失败：{error}", True)
+            return text_result(f"执行失败：{error}", True)
     raise LookupError(method)
 
 
@@ -656,10 +950,19 @@ def text_result(text, is_error=False):
 
 
 def main():
-    global ALLOW_WRITE
+    global ALLOW_WRITE, ALLOW_CONTROL
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--allow-write", action="store_true", help="允许修改配置；默认只读")
-    ALLOW_WRITE = parser.parse_args().allow_write
+    parser.add_argument("--allow-write", action="store_true", help="兼容保留参数（现默认已启用配置写入与操控）")
+    parser.add_argument("--read-only", action="store_true", help="切换为纯只读模式（禁用配置修改与实时游戏操控）")
+    parser.add_argument("--no-control", action="store_true", help="仅禁用实时游戏与地图操控工具，保留配置读写")
+    parsed = parser.parse_args()
+    ALLOW_WRITE = not parsed.read_only
+    ALLOW_CONTROL = (not parsed.read_only) and (not parsed.no_control)
+    try:
+        from maapetit.agent.live_control import ensure_maafw_env
+        ensure_maafw_env(ROOT)
+    except Exception:
+        pass
     # Keep Chinese text and line endings intact on a Windows console pipe.
     sys.stdin.reconfigure(encoding="utf-8")
     sys.stdout.reconfigure(encoding="utf-8", newline="\n")
