@@ -3,6 +3,7 @@
 //! 桌面专属模块（托盘、悬浮窗、系统重启）保留在 `mxu` 壳中；
 //! 所有核心业务命令均通过 `core_bridge` / `system` 薄封装委托给 `maapetit_core`。
 
+pub mod blueprint;
 pub mod core_bridge;
 pub mod debug_overlay;
 pub mod fishing_overlay;

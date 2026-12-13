@@ -232,7 +232,7 @@ async fn serve_until_shutdown(
                 agg,
                 web_settings.port,
                 web_settings.allow_lan,
-                None,
+                web_server::WebHostHooks::default(),
             )
             .await;
         }))

@@ -44,6 +44,13 @@ use crate::events::EventBus;
 /// 外部宿主注入的“以管理员权限重启”回调（桌面壳挂载；无头模式可为 `None`）。
 pub type RestartAsAdminHook = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 
+/// 桌面宿主可注入的能力。无头服务不依赖 Tauri，也不会自行加载本机游戏缓存。
+#[derive(Clone, Default)]
+pub struct WebHostHooks {
+    pub restart_as_admin: Option<RestartAsAdminHook>,
+    pub blueprint_snapshot: Option<fn() -> serde_json::Result<serde_json::Value>>,
+}
+
 /// Web 服务器默认监听端口
 pub const DEFAULT_PORT: u16 = 12701;
 /// 端口搜索范围上限
@@ -508,7 +515,7 @@ struct WebState {
     app_config: Arc<AppConfigState>,
     maa_state: Arc<MaaState>,
     events: Arc<EventBus>,
-    on_restart_as_admin: Option<RestartAsAdminHook>,
+    hooks: WebHostHooks,
     actual_port: u16,
     allow_lan_access: bool,
 }
@@ -778,7 +785,7 @@ pub async fn start_web_server(
     aggregator: Arc<AggregatorState>,
     port: u16,
     allow_lan_access: bool,
-    on_restart_as_admin: Option<RestartAsAdminHook>,
+    hooks: WebHostHooks,
 ) {
     let Some((mut shutdown_rx, _running_guard)) = server_lifecycle().register() else {
         log::info!("Web server startup skipped because shutdown was already requested");
@@ -883,7 +890,7 @@ pub async fn start_web_server(
         app_config,
         maa_state,
         events,
-        on_restart_as_admin,
+        hooks,
         actual_port,
         allow_lan_access,
     };
@@ -901,6 +908,7 @@ pub async fn start_web_server(
         .route("/redeem-codes", get(handle_get_redeem_codes_state))
         .route("/redeem-codes/status", post(handle_set_redeem_code_status))
         .route("/fishing-stats", get(handle_get_fishing_stats))
+        .route("/blueprint/snapshot", get(handle_get_blueprint_snapshot))
         .route("/fishing-stats/clear", post(handle_clear_fishing_stats))
         .route("/harvest-stats", get(handle_get_harvest_stats))
         .route("/harvest-stats/clear", post(handle_clear_harvest_stats))
@@ -2023,7 +2031,7 @@ async fn handle_is_elevated() -> impl IntoResponse {
 /// POST /api/system/restart-as-admin
 /// 以管理员权限重启应用
 async fn handle_restart_as_admin(State(state): State<WebState>) -> impl IntoResponse {
-    let Some(cb) = &state.on_restart_as_admin else {
+    let Some(cb) = &state.hooks.restart_as_admin else {
         return (
             StatusCode::NOT_IMPLEMENTED,
             Json(serde_json::json!({ "error": "当前运行模式不支持以管理员身份重启" })),
@@ -2094,6 +2102,16 @@ async fn handle_set_redeem_code_status(
 struct FishingStatsQuery {
     #[serde(rename = "accountKey")]
     account_key: Option<String>,
+}
+
+async fn handle_get_blueprint_snapshot(
+    State(state): State<WebState>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let snapshot = state
+        .hooks
+        .blueprint_snapshot
+        .ok_or(StatusCode::NOT_IMPLEMENTED)?;
+    snapshot().map(Json).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 async fn handle_get_fishing_stats(

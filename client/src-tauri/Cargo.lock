@@ -3177,6 +3177,7 @@ name = "mxu"
 version = "2.7.1-maapetit.25"
 dependencies = [
  "base64 0.22.1",
+ "chrono",
  "log",
  "maapetit-core",
  "reqwest 0.12.28",

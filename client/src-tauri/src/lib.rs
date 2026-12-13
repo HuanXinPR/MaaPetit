@@ -1,3 +1,4 @@
+pub mod blueprint;
 pub mod commands;
 mod tray;
 
@@ -304,9 +305,14 @@ pub fn run() {
                             aggregator_clone,
                             web_port,
                             allow_lan_access,
-                            Some(Arc::new(move || {
-                                commands::system::restart_as_admin(restart_handle.clone())
-                            })),
+                            web_server::WebHostHooks {
+                                restart_as_admin: Some(Arc::new(move || {
+                                    commands::system::restart_as_admin(restart_handle.clone())
+                                })),
+                                blueprint_snapshot: Some(|| {
+                                    serde_json::to_value(commands::blueprint::get_snapshot_for_web())
+                                }),
+                            },
                         )
                         .await;
                     });
@@ -436,6 +442,20 @@ pub fn run() {
             commands::core_bridge::clear_fishing_stats,
             commands::core_bridge::get_harvest_stats,
             commands::core_bridge::clear_harvest_stats,
+            commands::blueprint::blueprint_get_state,
+            commands::blueprint::blueprint_acknowledge_risk,
+            commands::blueprint::blueprint_set_custom_cache_dir,
+            commands::blueprint::blueprint_discover_caches,
+            commands::blueprint::blueprint_load_live_cache,
+            commands::blueprint::blueprint_start_watch,
+            commands::blueprint::blueprint_stop_watch,
+            commands::blueprint::blueprint_import_json,
+            commands::blueprint::blueprint_clear_target,
+            commands::blueprint::blueprint_export_live_json,
+            commands::blueprint::blueprint_toggle_zone_done,
+            commands::blueprint::blueprint_overlay_sync,
+            commands::blueprint::blueprint_overlay_set_click_through,
+            commands::blueprint::blueprint_overlay_set_size,
             commands::fishing_overlay::sync_fishing_overlay,
             commands::fishing_overlay::get_fishing_overlay_config,
             commands::fishing_overlay::fishing_overlay_set_size,
@@ -615,6 +635,7 @@ pub fn run() {
                 tauri::WindowEvent::Destroyed => {
                     commands::fishing_overlay::destroy_overlay(window.app_handle());
                     commands::debug_overlay::destroy_overlay(window.app_handle());
+                    commands::blueprint::destroy_overlay(window.app_handle());
                     if let Some(state) = window.try_state::<Arc<MaaState>>() {
                         state.cleanup_all_agent_children();
                     }
@@ -627,6 +648,7 @@ pub fn run() {
         .run(|app_handle, event| {
             // 退出前统一清理 Agent 子进程、释放 Web 监听端口并收尾遥测
             if matches!(event, tauri::RunEvent::Exit) {
+                commands::blueprint::destroy_overlay(app_handle);
                 commands::system::cleanup_before_exit(app_handle);
             }
         });
