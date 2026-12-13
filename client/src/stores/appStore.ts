@@ -605,6 +605,22 @@ export const useAppStore = create<AppState>()(
     },
     setHotkeys: (hotkeys) => set({ hotkeys }),
 
+    // 独立透明悬浮小地图配置
+    minimapSettings: {
+      enabled: false,
+      autoShow: true,
+      width: 300,
+      height: 300,
+      opacity: 0.88,
+      viewMode: 'follow',
+      zoom: 1.5,
+      editHotkey: 'Alt+Shift+M',
+      windowMode: 'overlay',
+      allowCapture: true,
+    },
+    updateMinimapSettings: (patch) =>
+      set((state) => ({ minimapSettings: { ...state.minimapSettings, ...patch } })),
+
     // 全局快捷键注册失败信息（不落盘，仅本次运行）
     globalHotkeyError: null,
     setGlobalHotkeyError: (err) => set({ globalHotkeyError: err }),
@@ -1686,6 +1702,19 @@ export const useAppStore = create<AppState>()(
         autoStartRemovedInstanceName: config.settings.autoStartRemovedInstanceName,
         minimizeToTray: config.settings.minimizeToTray ?? false,
         releaseWindowWhenIdle: config.settings.releaseWindowWhenIdle ?? true,
+        minimapSettings: {
+          enabled: false,
+          autoShow: true,
+          width: 300,
+          height: 300,
+          opacity: 0.88,
+          viewMode: 'follow',
+          zoom: 1.5,
+          editHotkey: 'Alt+Shift+M',
+          windowMode: 'overlay',
+          allowCapture: true,
+          ...(config.settings.minimap ?? {}),
+        },
         hdrCaptureMode: normalizeHdrCaptureMode(config.settings.hdrCaptureMode),
         hdrBrightness: clampHdrBrightness(config.settings.hdrBrightness),
         fishingOverlay: normalizeFishingOverlaySettings(config.settings.fishingOverlay),
@@ -2858,6 +2887,7 @@ function generateConfig(): MxuConfig {
           ),
           preActionConnectDelaySec: state.preActionConnectDelaySec,
           hotkeys: state.hotkeys,
+          minimap: state.minimapSettings,
         },
         customAccents: ba?.customAccents ?? state.customAccents,
       };
@@ -3037,6 +3067,7 @@ useAppStore.subscribe(
       preflightAcks: state.preflightAcks,
       externalNotification: state.externalNotification,
       hotkeys: state.hotkeys,
+      minimapSettings: state.minimapSettings,
       recentlyClosed: state.recentlyClosed,
       newTaskNames: state.newTaskNames,
       presetInitialized: state.presetInitialized,

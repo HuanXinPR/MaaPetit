@@ -864,3 +864,10 @@ html.debug-overlay-page #root {
   background: transparent !important;
   overflow: hidden !important;
 }
+
+html.minimap-transparent,
+html.minimap-transparent body,
+html.minimap-transparent #root {
+  background: transparent !important;
+  overflow: hidden;
+}
