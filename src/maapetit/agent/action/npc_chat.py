@@ -13,23 +13,26 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-import re
-import time as wall_time
 from typing import Any, Callable, Literal, Sequence
 
 from maa.custom_action import CustomAction
 
 from maapetit.agent.client_config import parse_custom_param
-from maapetit.agent.daily.catalog import RESIDENT_NAME_ALIASES, STAR_EXPRESS_NPCS, resident_name_candidates
+from maapetit.agent.daily.catalog import (
+    DEFAULT_DIALOGUE_CHOICE_BLACKLIST,
+    DIALOGUE_SPEAKER_ROI,
+    KNOWN_RESIDENT_NAMES,
+    check_dialogue_speaker,
+    resident_name_candidates,
+    resident_name_matches_text,
+)
 from maapetit.agent.navigation.models import GameWindowClosed, NavigationError
 from maapetit.agent.registration import agent_action
-from maapetit.agent.task_control import TaskStopped
+from maapetit.agent.task_control import TaskStopped, task_time
 
 
 # 覆盖 `daily/exploration.py:40` 与 `beacon_nav.py:50` 下边界（y=60..520）的 1280×720 右侧选项列 ROI。
 CHOICE_ROI = (800, 60, 440, 460)
-# 对话气泡左上肩部说话人名牌胶囊 ROI（y=488..540 位于气泡正文 y=535 上沿之上，与 CHOICE_ROI 无重叠）。
-DIALOGUE_SPEAKER_ROI = (330, 488, 250, 52)
 # 大世界 `[F] 友邻` 交互胶囊在 1280×720 下的经验位置（仅作 `interact_f.png` 模板漏检时的兜底）。
 INTERACT_PILL_X_MIN, INTERACT_PILL_X_MAX = 840, 930
 INTERACT_PILL_Y_MIN, INTERACT_PILL_Y_MAX = 330, 530
@@ -44,17 +47,7 @@ MAX_CONSECUTIVE_SAME_EXIT_CLICKS = 3
 EXIT_WAIT_HARD_TIMEOUT_S = 10.0
 MAX_EMPTY_PILL_OCR_RETRIES = 3
 
-_CJK_SPEAKER_RE = re.compile(r"^[\u4e00-\u9fff]{2,5}$")
-_SPEAKER_SENTENCE_PUNCT = frozenset("。！？!?，,、；;…")
-_NON_SPEAKER_LABELS = frozenset({
-    "请输入", "取消", "确认", "确定", "跳过", "继续", "对话", "提示", "自动", "历史", "关闭", "返回",
-})
-_KNOWN_RESIDENT_NAMES: tuple[str, ...] = tuple(dict.fromkeys((
-    *STAR_EXPRESS_NPCS,
-    "幻雪", "巴彦", "艾莎莎尼", "莫白", "格连", "墨尔斯", "西薇", "阿莱", "谷多曼",
-    *RESIDENT_NAME_ALIASES.keys(),
-    *(alias for aliases in RESIDENT_NAME_ALIASES.values() for alias in aliases),
-)))
+_KNOWN_RESIDENT_NAMES = KNOWN_RESIDENT_NAMES
 
 # 一级对话菜单中继入口（公测文案会随机轮换，如「找你有点事。」「有点事找你。」，不计作完成轮次）。
 SUBMENU_CHOICE_KEYWORDS: tuple[str, ...] = (
@@ -62,19 +55,44 @@ SUBMENU_CHOICE_KEYWORDS: tuple[str, ...] = (
 )
 # 二级聊天入口（公测文案会随机轮换，如「找你聊天。」「聊点什么吗？」「闲聊一下。」「和你聊聊。」「我们聊天吧？」）。
 CHAT_CHOICE_KEYWORDS: tuple[str, ...] = (
-    "找你聊天", "我们聊天吧", "聊天吧", "和你聊聊", "聊一聊", "闲聊", "聊点什么", "聊聊吗", "聊聊天",
+    "找你聊天", "我们聊天吧", "聊天吧", "和你聊聊", "陪我聊聊", "找你聊聊",
+    "聊一聊", "闲聊", "聊点什么", "聊聊吗", "聊聊天",
     "随便聊聊", "再聊聊", "陪你聊聊", "一起聊聊", "聊会儿", "聊两句", "说说话", "唠唠",
 )
-EXIT_CHOICE_KEYWORDS: tuple[str, ...] = (
-    "现在没事了", "没事了", "没什么事", "晚点再聊", "待会再聊", "一会儿再聊",
-    "下次再聊", "下次聊", "下次再说", "改天再聊", "回头再聊", "有空再聊",
-    "我想好再找你", "想好再找你", "想好了再",
-    "先不聊了", "不打扰了", "再见", "先走了", "回见", "离开", "取消",
+# 二级菜单未知随机聊天变体兜底词组（避免裸单字「谈/说」误中「谈钱吧」等议价或功能项）。
+_SUBMENU_CHAT_FALLBACK_KEYWORDS: tuple[str, ...] = (
+    "聊", "谈天", "谈心", "谈谈", "谈点", "说说话", "说说近况", "说说趣事",
 )
-SKIP_CHOICE_KEYWORDS: tuple[str, ...] = (
+_SUBMENU_CHAT_FALLBACK_BLOCKLIST: tuple[str, ...] = (
+    "谈钱", "谈价", "价格", "买", "卖",
+)
+EXIT_CHOICE_KEYWORDS: tuple[str, ...] = (
+    "现在没事了", "没事了", "没什么事", "暂时没事",
+    "晚点再聊", "待会再聊", "一会儿再聊",
+    "下次再聊", "下次聊", "下次再说", "下次再来", "改天再聊", "回头再聊", "有空再聊",
+    "我想好再找你", "想好再找你", "想好了再",
+    "先不聊了", "先不了", "先不玩", "我随便逛逛", "我再想想", "让我再想想", "晚点再出发",
+    "不打扰了", "再见", "先走了", "回见", "离开", "取消",
+)
+# 自动同步 daily/catalog.py 中的全量友邻/功能 NPC 黑名单，排除聊天入口、一级入口与退出项后全部拦截。
+_CHAT_AND_SUBMENU_EXCLUSIONS: frozenset[str] = frozenset((
+    *SUBMENU_CHOICE_KEYWORDS,
+    *CHAT_CHOICE_KEYWORDS,
+    "聊天",
+))
+_EXTRA_SKIP_CHOICE_KEYWORDS: tuple[str, ...] = (
     "送礼", "赠礼", "赠送", "去星空街市", "传送", "购买", "商店", "充值", "兑换",
     "委托", "帮忙", "拍照", "合影", "邀约", "装扮", "搬家", "管理", "浇水",
 )
+SKIP_CHOICE_KEYWORDS: tuple[str, ...] = tuple(dict.fromkeys((
+    *_EXTRA_SKIP_CHOICE_KEYWORDS,
+    *(
+        kw
+        for kw in DEFAULT_DIALOGUE_CHOICE_BLACKLIST
+        if kw not in _CHAT_AND_SUBMENU_EXCLUSIONS
+        and not any(exit_kw in kw for exit_kw in EXIT_CHOICE_KEYWORDS)
+    ),
+)))
 # 触发「请输入」自由文本弹窗的回复选项关键词（PaddleOCR 常丢弃末尾「……」，需同时匹配无省略号前缀）。
 INPUT_TRIGGER_REPLY_KEYWORDS: tuple[str, ...] = (
     # 家族 A：首次询问个人偏好（通常为第 1 项，实机已确认书籍/动画/电影均为「最近看过……」）。
@@ -380,7 +398,7 @@ def select_dialogue_choice(
             reply_items.append(item)
 
     # 兜底：若已点过一级入口进入二级菜单（即使中间按 skip 过了过场句）且出现未知随机聊天变体
-    # （含「聊/谈/说」且与退出项并列、不含跳过词），视为聊天入口。
+    # （匹配闲聊语义词组且排除交易/价格字样、与退出项并列），视为聊天入口。
     if (
         chat_item is None
         and (submenu_clicked or submenu_entered)
@@ -390,7 +408,12 @@ def select_dialogue_choice(
         and reply_items
     ):
         chat_fallback = next(
-            (it for it in reply_items if any(ch in _compact_text(it.text) for ch in ("聊", "谈", "说"))),
+            (
+                it
+                for it in reply_items
+                if any(kw in _compact_text(it.text) for kw in _SUBMENU_CHAT_FALLBACK_KEYWORDS)
+                and not any(blk in _compact_text(it.text) for blk in _SUBMENU_CHAT_FALLBACK_BLOCKLIST)
+            ),
             None,
         )
         if chat_fallback is not None:
@@ -467,6 +490,67 @@ def _padded_roi(box: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
     return (rx, ry, rw, rh)
 
 
+def _runtime_scales(runtime) -> tuple[float, float]:
+    """读取运行时的垂直/水平缩放因子（16:9 基准及离线桩对象回退为 1.0）。"""
+    try:
+        v_scale = max(0.5, min(1.5, float(getattr(runtime, "capture_vertical_scale", 1.0))))
+    except (TypeError, ValueError):
+        v_scale = 1.0
+    try:
+        h_scale = min(1.0, max(0.4, float(getattr(runtime, "capture_horizontal_scale", 1.0))))
+    except (TypeError, ValueError):
+        h_scale = 1.0
+    return (v_scale, h_scale)
+
+
+def _scale_panel_x(x: int, horizontal_scale: float) -> int:
+    if horizontal_scale >= 0.999:
+        return int(x)
+    centre = FRAME_WIDTH / 2.0
+    return round(centre + (x - centre) * horizontal_scale)
+
+
+def _scale_centered_roi(
+    roi: tuple[int, int, int, int],
+    *,
+    vertical_scale: float = 1.0,
+    horizontal_scale: float = 1.0,
+    pad_y: int = 0,
+) -> tuple[int, int, int, int]:
+    """按居中面板模型映射 1280×720 ROI（16:9 下精确返回原值）。"""
+    x, y, w, h = roi
+    if abs(vertical_scale - 1.0) >= 1e-4:
+        anchor_y = FRAME_HEIGHT / 2.0
+        pad = max(0, int(pad_y))
+        y0 = max(0, min(FRAME_HEIGHT - 1, round(anchor_y + (y - anchor_y) * vertical_scale) - pad))
+        y1 = max(y0 + 1, min(FRAME_HEIGHT, round(anchor_y + (y + h - anchor_y) * vertical_scale) + pad))
+        y, h = y0, y1 - y0
+    if horizontal_scale < 0.999:
+        left = max(0, min(FRAME_WIDTH - 1, _scale_panel_x(x, horizontal_scale)))
+        right = max(left + 1, min(FRAME_WIDTH, _scale_panel_x(x + w, horizontal_scale)))
+        x, w = left, right - left
+    return (x, y, w, h)
+
+
+def _scale_choice_search_roi(runtime) -> tuple[int, int, int, int]:
+    _, h_scale = _runtime_scales(runtime)
+    if h_scale >= 0.999:
+        return CHOICE_ROI
+    x, y, w, h = CHOICE_ROI
+    left = max(0, min(x, _scale_panel_x(x, h_scale)))
+    right = min(FRAME_WIDTH, max(x + w, _scale_panel_x(x + w, h_scale)))
+    return (left, y, max(1, right - left), h)
+
+
+def _detector_choice_pills(detector, frame) -> tuple[tuple[int, int, int, int], ...]:
+    find_pills = getattr(detector, "find_choice_pills", None)
+    if callable(find_pills):
+        raw = find_pills(frame)
+        if isinstance(raw, Sequence):
+            return tuple(_normalize_box(b) for b in raw)
+    return ()
+
+
 def collect_dialogue_choices(
     runtime,
     detector,
@@ -476,7 +560,7 @@ def collect_dialogue_choices(
     allow_roi_fallback: bool = True,
 ) -> list[ChoiceItem]:
     """收集右侧对话选项文本与点击框（逐胶囊 OCR + `CHOICE_ROI` 兜底合并去重）。"""
-    raw_pills = detector._find_choice_pills(frame) if pills is None else pills
+    raw_pills = _detector_choice_pills(detector, frame) if pills is None else pills
     pills_by_y = sorted((_normalize_box(b) for b in raw_pills), key=lambda b: (b[1], b[0]))
 
     items: list[ChoiceItem] = []
@@ -512,7 +596,7 @@ def collect_dialogue_choices(
         or not any(_is_chat_text(item.text) or _is_submenu_text(item.text) for item in items)
     )
     if need_fallback:
-        roi_hits = runtime.ocr(roi=CHOICE_ROI, frame=frame)
+        roi_hits = runtime.ocr(roi=_scale_choice_search_roi(runtime), frame=frame)
         # 归并落在未识别胶囊框内的多行 OCR 文本。
         unmatched_buckets: dict[int, list[Any]] = {}
         loose_hits = []
@@ -562,15 +646,15 @@ class _FrameState:
 
 
 def _inspect_frame(runtime, detector, frame, *, allow_choice_ocr: bool = True) -> _FrameState:
-    has_bubble = bool(detector._has_cream_bubble_body(frame))
-    hit = detector.detect(frame)
-    # 必须先确认暖米白对话气泡存在（与 DialogueDetector.detect 同契约），
-    # 否则大世界 `[F] 友邻` 深色胶囊（落在 CHOICE_ROI 内）和地面纹理会被误判为选项/三圆点，导致卡死不按交互键。
-    if not has_bubble and hit is None:
+    # 统一走 DialogueDetector.detect(include_waiting=True) 公开接口，保留气泡上下界、
+    # 文字墨迹、bubble_quote 水印、[F] 淡出防误触及非 16:9 比例缩放。
+    hit = detector.detect(frame, include_waiting=True)
+    if hit is None:
         return _FrameState(has_bubble=False, pills=(), waiting_dots=False, hit=None, choices=())
 
-    pills = tuple(_normalize_box(b) for b in detector._find_choice_pills(frame))
-    waiting_dots = bool(detector._has_waiting_dots(frame))
+    waiting_dots = getattr(hit, "kind", None) == "waiting"
+    raw_pills = getattr(hit, "choice_boxes", None) or ()
+    pills = tuple(_normalize_box(b) for b in raw_pills)
 
     if waiting_dots and not pills:
         choices: tuple[ChoiceItem, ...] = ()
@@ -578,7 +662,7 @@ def _inspect_frame(runtime, detector, frame, *, allow_choice_ocr: bool = True) -
         choices = tuple(collect_dialogue_choices(runtime, detector, frame, pills=pills, allow_roi_fallback=allow_choice_ocr))
     else:
         choices = ()
-    return _FrameState(has_bubble=has_bubble, pills=pills, waiting_dots=waiting_dots, hit=hit, choices=choices)
+    return _FrameState(has_bubble=True, pills=pills, waiting_dots=waiting_dots, hit=hit, choices=choices)
 
 
 def _is_main_hud_safe(runtime, frame) -> bool:
@@ -588,25 +672,45 @@ def _is_main_hud_safe(runtime, frame) -> bool:
     return bool(ui.is_main_hud(frame=frame))
 
 
-def _has_text_input_modal_body(frame) -> bool:
+def _has_text_input_modal_body(
+    frame,
+    *,
+    vertical_scale: float = 1.0,
+    horizontal_scale: float = 1.0,
+) -> bool:
     """快速检测画面中央「请输入」暖米白椭圆主体（普通对话气泡位于底部 y=535..680，零 OCR 开销）。"""
     shape = getattr(frame, "shape", None)
     if shape is not None and getattr(frame, "ndim", 0) == 3 and len(shape) >= 2:
-        rx, ry, rw, rh = TEXT_INPUT_MODAL_ROI
+        rx, ry, rw, rh = _scale_centered_roi(
+            TEXT_INPUT_MODAL_ROI,
+            vertical_scale=vertical_scale,
+            horizontal_scale=horizontal_scale,
+        )
         if shape[0] < ry + rh or shape[1] < rx + rw:
             return False
         roi = frame[ry : ry + rh, rx : rx + rw]
-        b, g, r = roi[:, :, 0], roi[:, :, 1], roi[:, :, 2]
-        cream = (r >= 220) & (g >= 210) & (b >= 175) & (r >= b)
+        b = roi[:, :, 0].astype("int16")
+        g = roi[:, :, 1].astype("int16")
+        r = roi[:, :, 2].astype("int16")
+        cream = (
+            (b >= 175) & (b <= 238)
+            & (g >= 210) & (g <= 252)
+            & (r >= 220) & (r <= 254)
+            & (r >= b + 8)
+        )
         return float(cream.mean()) >= TEXT_INPUT_MODAL_CREAM_RATIO
     return bool(getattr(frame, "text_input_modal", False))
 
 
 def _find_text_input_cancel_box(runtime, frame) -> tuple[int, int, int, int] | None:
     """识别自由文本输入弹窗（「请输入」+「取消」/「确认」），命中则返回「取消」按钮框。"""
-    if not _has_text_input_modal_body(frame):
+    v_scale, h_scale = _runtime_scales(runtime)
+    if not _has_text_input_modal_body(frame, vertical_scale=v_scale, horizontal_scale=h_scale):
         return None
-    btn_hits = runtime.ocr(roi=TEXT_INPUT_BUTTONS_ROI, frame=frame)
+    buttons_roi = _scale_centered_roi(
+        TEXT_INPUT_BUTTONS_ROI, vertical_scale=v_scale, horizontal_scale=h_scale, pad_y=4,
+    )
+    btn_hits = runtime.ocr(roi=buttons_roi, frame=frame)
     cancel_box: tuple[int, int, int, int] | None = None
     has_confirm = False
     for hit in btn_hits:
@@ -620,7 +724,10 @@ def _find_text_input_cancel_box(runtime, frame) -> tuple[int, int, int, int] | N
     if cancel_box is None:
         return None
     if not has_confirm:
-        hdr_hits = runtime.ocr(roi=TEXT_INPUT_HEADER_ROI, frame=frame)
+        header_roi = _scale_centered_roi(
+            TEXT_INPUT_HEADER_ROI, vertical_scale=v_scale, horizontal_scale=h_scale, pad_y=4,
+        )
+        hdr_hits = runtime.ocr(roi=header_roi, frame=frame)
         has_header = any(
             ("输入" in _compact_text(getattr(h, "text", "")) or "请入" in _compact_text(getattr(h, "text", "")))
             for h in hdr_hits
@@ -631,15 +738,7 @@ def _find_text_input_cancel_box(runtime, frame) -> tuple[int, int, int, int] | N
 
 
 def _name_matches_interact_text(text: str, candidate: str) -> bool:
-    compact = _compact_text(text)
-    target = _compact_text(candidate)
-    if not compact or not target:
-        return False
-    if target.casefold() in compact.casefold():
-        return True
-    if len(target) >= 3:
-        return target[:2] in compact or target[-2:] in compact
-    return False
+    return resident_name_matches_text(text, candidate)
 
 
 def _check_dialogue_speaker(
@@ -647,32 +746,8 @@ def _check_dialogue_speaker(
     frame,
     candidates: Sequence[str],
 ) -> tuple[Literal["match", "other", "unknown"], str]:
-    """校验当前已开对话气泡名牌：仅在明确识别出非目标友邻时返回 `other`，OCR 为空/无名牌返回 `unknown`。"""
-    ocr_fn = getattr(runtime, "ocr", None)
-    if not callable(ocr_fn) or not candidates:
-        return ("unknown", "")
-    hits = ocr_fn(roi=DIALOGUE_SPEAKER_ROI, frame=frame)
-    texts = [str(getattr(h, "text", "")).strip() for h in (hits or ()) if str(getattr(h, "text", "")).strip()]
-    if not texts:
-        return ("unknown", "")
-    for text in texts:
-        for cand in candidates:
-            if _name_matches_interact_text(text, cand):
-                return ("match", text)
-    target_set = {_compact_text(c) for c in candidates if _compact_text(c)}
-    for text in texts:
-        compact = _compact_text(text)
-        for known in _KNOWN_RESIDENT_NAMES:
-            if known not in target_set and known in compact:
-                return ("other", known)
-    for text in texts:
-        compact = _compact_text(text)
-        if any(ch in _SPEAKER_SENTENCE_PUNCT for ch in compact):
-            continue
-        cleaned = compact.strip("[]【】()（）·:：-—「」『』")
-        if cleaned not in _NON_SPEAKER_LABELS and _CJK_SPEAKER_RE.match(cleaned):
-            return ("other", cleaned)
-    return ("unknown", "")
+    """校验当前已开对话气泡名牌（委托 daily.catalog 公共实现）。"""
+    return check_dialogue_speaker(runtime, frame, candidates)
 
 
 def _match_nearby_interact(navigator, frame, candidates: Sequence[str], *, runtime=None, detector=None) -> str | None:
@@ -681,13 +756,27 @@ def _match_nearby_interact(navigator, frame, candidates: Sequence[str], *, runti
             return name
     # 兜底：若阴影背景或自定义交互键导致 `interact_f.png` 模板未命中，
     # 检查大世界交互列（已知无暖米白对话气泡）中的深色胶囊文本是否命中目标友邻名。
-    if runtime is None or detector is None or not hasattr(detector, "_find_choice_pills"):
+    if runtime is None or detector is None:
         return None
-    for raw_box in detector._find_choice_pills(frame):
+    pills = _detector_choice_pills(detector, frame)
+    if not pills:
+        return None
+    v_scale, h_scale = _runtime_scales(runtime)
+    x_min = _scale_panel_x(INTERACT_PILL_X_MIN, h_scale)
+    x_max = _scale_panel_x(INTERACT_PILL_X_MAX, h_scale)
+    if abs(v_scale - 1.0) < 1e-4:
+        y_min, y_max = INTERACT_PILL_Y_MIN, INTERACT_PILL_Y_MAX
+    else:
+        y_min = min(INTERACT_PILL_Y_MIN, max(0, round(FRAME_HEIGHT + (INTERACT_PILL_Y_MIN - FRAME_HEIGHT) * v_scale) - 8))
+        y_max = max(INTERACT_PILL_Y_MAX, min(FRAME_HEIGHT, round(FRAME_HEIGHT + (INTERACT_PILL_Y_MAX - FRAME_HEIGHT) * v_scale) + 8))
+    min_w = max(45, int(round(85 * h_scale)))
+    min_h = max(18, int(round(28 * v_scale)))
+    max_h = max(min_h + 10, int(round(72 * v_scale)))
+    for raw_box in pills:
         px, py, pw, ph = _normalize_box(raw_box)
-        if not (INTERACT_PILL_X_MIN <= px <= INTERACT_PILL_X_MAX and INTERACT_PILL_Y_MIN <= py <= INTERACT_PILL_Y_MAX):
+        if not (x_min <= px <= x_max and y_min <= py <= y_max):
             continue
-        if pw < 85 or not (28 <= ph <= 72):
+        if pw < min_w or not (min_h <= ph <= max_h):
             continue
         hits = runtime.ocr(roi=_padded_roi((px, py, pw, ph)), frame=frame)
         combined = "".join(str(h.text).strip() for h in hits if str(h.text).strip())
@@ -864,6 +953,8 @@ def _track_and_navigate(
     navigator,
     tracker,
     config: NpcChatConfig,
+    *,
+    canceler: Callable[..., Any] | None = None,
 ) -> bool:
     matched_name: str | None = None
     primary = config.target_candidates[0]
@@ -892,19 +983,51 @@ def _track_and_navigate(
     if matched_name is None:
         return False
 
+    effective_canceler = canceler
+    if (
+        effective_canceler is None
+        and getattr(tracker, "__name__", "") == "start_map_tracking"
+        and "beacon_nav" in getattr(tracker, "__module__", "")
+    ):
+        from maapetit.agent.navigation.beacon_nav import cancel_map_tracking
+
+        effective_canceler = cancel_map_tracking
+
     other_candidates = tuple(c for c in config.target_candidates if c != matched_name)
+    arrived = False
+    skip_cleanup = False
     try:
         if other_candidates:
             try:
-                return bool(navigator.navigate_to(matched_name, timeout_s=config.nav_timeout_s, aliases=other_candidates))
+                arrived = bool(navigator.navigate_to(matched_name, timeout_s=config.nav_timeout_s, aliases=other_candidates))
             except TypeError:
-                return bool(navigator.navigate_to(matched_name, timeout_s=config.nav_timeout_s))
-        return bool(navigator.navigate_to(matched_name, timeout_s=config.nav_timeout_s))
+                arrived = bool(navigator.navigate_to(matched_name, timeout_s=config.nav_timeout_s))
+        else:
+            arrived = bool(navigator.navigate_to(matched_name, timeout_s=config.nav_timeout_s))
+        return arrived
     except (TaskStopped, GameWindowClosed):
+        skip_cleanup = True
         raise
     except NavigationError as err:
         runtime.log(f"【自动找友邻聊天】寻路前往「{matched_name}」异常：{err}")
         return False
+    finally:
+        # 寻路失败、超时或抛出异常（且窗口未关闭、未收到停止信号）时清理青色信标，避免残留 HUD。
+        if not arrived and not skip_cleanup and not runtime.stopped and effective_canceler is not None:
+            try:
+                if other_candidates:
+                    try:
+                        effective_canceler(
+                            runtime, target_name=matched_name, category="友邻", aliases=other_candidates,
+                        )
+                    except TypeError:
+                        effective_canceler(runtime, target_name=matched_name, category="友邻")
+                else:
+                    effective_canceler(runtime, target_name=matched_name, category="友邻")
+            except (TaskStopped, GameWindowClosed):
+                raise
+            except Exception as err:
+                runtime.log(f"【自动找友邻聊天】清理残留地图信标失败（已忽略）：{err}")
 
 
 def _format_summary(config: NpcChatConfig, completed_rounds: int, reason: str) -> str:
@@ -1172,7 +1295,7 @@ def _run_dialogue_session(
         # 仅在确认无气泡/选项/三圆点后才检查主界面 HUD，避免对话正文提到「地图/手机」误判退出。
         no_dialogue_frames = DIALOGUE_EXIT_CONFIRM_FRAMES if _is_main_hud_safe(runtime, frame) else no_dialogue_frames + 1
         if runtime.stopped:
-            return prog
+            return _stopped_progress()
         if no_dialogue_frames >= DIALOGUE_EXIT_CONFIRM_FRAMES:
             if chat_option_clicked:
                 prog.completed_rounds += 1
@@ -1190,9 +1313,11 @@ def run_npc_chat(
     navigator,
     detector,
     tracker,
-    clock: Callable[[], float] = wall_time.monotonic,
+    canceler: Callable[..., Any] | None = None,
+    clock: Callable[[], float] | None = None,
 ) -> NpcChatResult:
     """执行自动循环找指定友邻聊天状态机（支持室外寻路、室内原地、菜单直连与退回主界面复用）。"""
+    clock_fn = task_time.monotonic if clock is None else clock
     completed_rounds = 0
     nav_attempts = 0
     consecutive_nav_failures = 0
@@ -1221,7 +1346,7 @@ def run_npc_chat(
             skip_next_reacquire_wait = False
             probe = _try_open_nearby_dialogue(
                 runtime, navigator, detector, config.target_candidates,
-                wait_s=probe_wait_s, clock=clock,
+                wait_s=probe_wait_s, clock=clock_fn,
             )
             if probe == "stopped":
                 exit_reason = "收到手动停止信号"
@@ -1253,7 +1378,7 @@ def run_npc_chat(
                         runtime.log(
                             f"【自动找友邻聊天】检测到当前对话为非目标友邻「{speaker}」（目标「{config.target_name}」），拒绝接管。"
                         )
-                        if _wait_dialogue_exit(runtime, detector, clock=clock):
+                        if _wait_dialogue_exit(runtime, detector, clock=clock_fn):
                             return "stopped" if runtime.stopped else "none"
                         return "stopped" if runtime.stopped else "wrong"
                     return "ok"
@@ -1271,7 +1396,7 @@ def run_npc_chat(
                 if pre_nav == "none":
                     nav_attempts += 1
                     runtime.log(f"【自动找友邻聊天】附近未见「{config.target_name}」，启动地图信标寻路（第 {nav_attempts} 次）……")
-                    if not _track_and_navigate(runtime, navigator, tracker, config):
+                    if not _track_and_navigate(runtime, navigator, tracker, config, canceler=canceler):
                         # 寻路返回 False（如 open_map 对话保护）时补检是否已进目标对话，命中则不计失败。
                         post_fail = _recheck_dialogue_compatible()
                         if post_fail == "stopped":
@@ -1292,7 +1417,7 @@ def run_npc_chat(
                     else:
                         opened = _try_open_nearby_dialogue(
                             runtime, navigator, detector, config.target_candidates,
-                            wait_s=config.reacquire_wait_s, clock=clock,
+                            wait_s=config.reacquire_wait_s, clock=clock_fn,
                         )
                         if opened == "stopped":
                             exit_reason = "收到手动停止信号"
@@ -1316,7 +1441,7 @@ def run_npc_chat(
                 runtime, detector, config,
                 completed_rounds=completed_rounds,
                 consecutive_unavailable=consecutive_unavailable,
-                clock=clock,
+                clock=clock_fn,
                 avoided_replies=avoided_replies,
             )
             completed_rounds = prog.completed_rounds
@@ -1340,7 +1465,7 @@ class NpcChatAction(CustomAction):
     def run(self, context, argv):
         from maapetit.agent.daily.exploration import DialogueDetector
         from maapetit.agent.daily.runtime import Runtime
-        from maapetit.agent.navigation.beacon_nav import BeaconNavigator, start_map_tracking
+        from maapetit.agent.navigation.beacon_nav import BeaconNavigator, cancel_map_tracking, start_map_tracking
 
         runtime = Runtime(context, allow_background=False)
         try:
@@ -1353,7 +1478,11 @@ class NpcChatAction(CustomAction):
             runtime,
             config,
             navigator=BeaconNavigator(runtime),
-            detector=DialogueDetector(),
+            detector=DialogueDetector(
+                vertical_scale_fn=lambda: runtime.capture_vertical_scale,
+                horizontal_scale_fn=lambda: runtime.capture_horizontal_scale,
+            ),
             tracker=start_map_tracking,
+            canceler=cancel_map_tracking,
         )
         return result.succeeded

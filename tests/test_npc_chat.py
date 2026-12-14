@@ -109,19 +109,29 @@ class FakeUI:
 
 
 class FakeDetector:
-    def _has_cream_bubble_body(self, frame: FakeFrame) -> bool:
+    def has_bubble_body(self, frame: FakeFrame) -> bool:
         return frame.has_bubble
 
-    def _find_choice_pills(self, frame: FakeFrame) -> list[tuple[int, int, int, int]]:
+    def find_choice_pills(self, frame: FakeFrame) -> list[tuple[int, int, int, int]]:
         return list(frame.pills)
 
-    def _has_waiting_dots(self, frame: FakeFrame) -> bool:
-        return frame.waiting_dots
-
-    def detect(self, frame: FakeFrame):
-        if frame.hit_kind is None:
+    def detect(self, frame: FakeFrame, *, include_waiting: bool = False):
+        if not frame.has_bubble and frame.hit_kind is None:
             return None
-        return types.SimpleNamespace(kind=frame.hit_kind)
+        if frame.pills:
+            return types.SimpleNamespace(
+                kind="choice",
+                box=frame.pills[0],
+                choice_count=len(frame.pills),
+                choice_boxes=tuple(frame.pills),
+            )
+        if frame.waiting_dots:
+            return types.SimpleNamespace(kind="waiting", choice_boxes=()) if include_waiting else None
+        if frame.hit_kind is not None:
+            return types.SimpleNamespace(kind=frame.hit_kind, choice_boxes=())
+        if frame.has_bubble:
+            return types.SimpleNamespace(kind="typing", choice_boxes=())
+        return None
 
 
 class FakeNavigator:

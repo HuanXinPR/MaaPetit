@@ -11,13 +11,13 @@ Uses the game's built-in Map -> 寻找友邻 cyan bullseye beacon (`◎`):
 from __future__ import annotations
 
 from collections.abc import Callable
-import re
 import time as wall_time
+from typing import TYPE_CHECKING
 
 import cv2
 import numpy as np
 
-from maapetit.agent.daily.catalog import RESIDENT_NAME_ALIASES, STAR_EXPRESS_NPCS
+from maapetit.agent.daily.catalog import DIALOGUE_SPEAKER_ROI, check_dialogue_speaker
 from maapetit.agent.daily.runtime import RESOURCE, Runtime
 from maapetit.agent.game_keys import Binding
 from maapetit.agent.game_view import hud_x, scale_bottom_anchored_roi
@@ -26,6 +26,9 @@ from maapetit.agent.jump_vision import has_jump_prompt as _has_jump_prompt
 from maapetit.agent.navigation.controller import ForegroundInput, relative_camera
 from maapetit.agent.protocols import RuntimeProtocol
 from maapetit.agent.task_control import task_time
+
+if TYPE_CHECKING:
+    from maapetit.agent.daily.exploration import DialogueDetector
 
 
 # Calibrated 1280x720 ROIs from real 《星布谷地》 screenshots.
@@ -58,20 +61,7 @@ INTERACT_F_THRESHOLD = 0.84
 
 DIALOGUE_CHOICE_ROI = (800, 230, 440, 290)
 DIALOGUE_BUBBLE_ROI = (360, 535, 560, 145)
-DIALOGUE_SPEAKER_ROI = (330, 488, 250, 52)
 BAZAAR_HUD_ROI = (1040, 0, 220, 105)
-
-_CJK_SPEAKER_RE = re.compile(r"^[\u4e00-\u9fff]{2,5}$")
-_SPEAKER_SENTENCE_PUNCT = frozenset("。！？!?，,、；;…")
-_NON_SPEAKER_LABELS = frozenset({
-    "请输入", "取消", "确认", "确定", "跳过", "继续", "对话", "提示", "自动", "历史", "关闭", "返回",
-})
-_KNOWN_RESIDENT_NAMES: tuple[str, ...] = tuple(dict.fromkeys((
-    *STAR_EXPRESS_NPCS,
-    "幻雪", "巴彦", "艾莎莎尼", "莫白", "格连", "墨尔斯", "西薇", "阿莱", "谷多曼",
-    *RESIDENT_NAME_ALIASES.keys(),
-    *(alias for aliases in RESIDENT_NAME_ALIASES.values() for alias in aliases),
-)))
 
 VK_W = ord("W")
 VK_A = ord("A")
@@ -166,7 +156,7 @@ def open_map(runtime: Runtime) -> bool:
         if runtime.stopped:
             return False
         frame = runtime.capture()
-        if _is_dialogue_open(frame):
+        if _is_dialogue_open_for_runtime(runtime, frame):
             return False
         if _is_map_open(runtime, frame):
             return True
@@ -597,13 +587,47 @@ def _compute_pitch_dy(frame: Frame, by: int, err_x: float, pitch_sign: int) -> i
     return 0
 
 
-def _is_dialogue_open(frame: Frame) -> bool:
-    """Fast warm-cream dialogue bubble check matching exploration.py."""
-    rx, ry, rw, rh = DIALOGUE_BUBBLE_ROI
-    roi = frame[ry : ry + rh, rx : rx + rw]
-    b, g, r = roi[:, :, 0], roi[:, :, 1], roi[:, :, 2]
-    cream = (r >= 220) & (g >= 210) & (b >= 175) & (r >= b)
-    return float(np.mean(cream)) >= 0.55
+_DIALOGUE_DETECTOR: DialogueDetector | None = None
+
+
+def _get_dialogue_detector() -> DialogueDetector:
+    global _DIALOGUE_DETECTOR
+    if _DIALOGUE_DETECTOR is None:
+        from maapetit.agent.daily.exploration import DialogueDetector
+
+        _DIALOGUE_DETECTOR = DialogueDetector()
+    return _DIALOGUE_DETECTOR
+
+
+def _is_dialogue_open(
+    frame: Frame,
+    *,
+    vertical_scale: float = 1.0,
+    horizontal_scale: float = 1.0,
+) -> bool:
+    """复用 DialogueDetector 严格判定对话气泡（暖米白上下界 + 墨迹 + 引号水印 + [F] 淡出抑制）。"""
+    if frame is None or getattr(frame, "ndim", 0) != 3 or frame.shape[0] < 720 or frame.shape[1] < 1280:
+        return False
+    detector = _get_dialogue_detector()
+    if detector.ready:
+        return (
+            detector.detect(
+                frame,
+                include_waiting=True,
+                vertical_scale=vertical_scale,
+                horizontal_scale=horizontal_scale,
+            )
+            is not None
+        )
+    return detector.has_bubble_body(frame, vertical_scale=vertical_scale)
+
+
+def _is_dialogue_open_for_runtime(runtime: object, frame: Frame) -> bool:
+    return _is_dialogue_open(
+        frame,
+        vertical_scale=getattr(runtime, "capture_vertical_scale", 1.0),
+        horizontal_scale=getattr(runtime, "capture_horizontal_scale", 1.0),
+    )
 
 
 def _dedupe_target_names(target_name: str, aliases: tuple[str, ...] = ()) -> tuple[str, ...]:
@@ -663,46 +687,11 @@ class BeaconNavigator:
 
     def _is_dialogue_speaker_compatible(self, frame: Frame, names: tuple[str, ...]) -> bool:
         """已开对话时校验名牌：仅明确识别出非目标友邻时返回 False，避免盲目判为到达目标。"""
-        ocr_fn = getattr(self.runtime, "ocr", None)
-        if not names or not callable(ocr_fn):
-            return True
-        hits = ocr_fn(roi=DIALOGUE_SPEAKER_ROI, frame=frame)
-        texts = [str(getattr(h, "text", "")).strip() for h in (hits or ()) if str(getattr(h, "text", "")).strip()]
-        if not texts:
-            return True
-        for text in texts:
-            compact = "".join(text.split())
-            for name in names:
-                target = "".join(name.split())
-                if not target:
-                    continue
-                if target.casefold() in compact.casefold():
-                    return True
-                if len(target) >= 3 and (target[:2] in compact or target[-2:] in compact):
-                    return True
-        target_set = {"".join(n.split()) for n in names if "".join(n.split())}
-        detected_other = ""
-        for text in texts:
-            compact = "".join(text.split())
-            for known in _KNOWN_RESIDENT_NAMES:
-                if known not in target_set and known in compact:
-                    detected_other = known
-                    break
-            if detected_other:
-                break
-        if not detected_other:
-            for text in texts:
-                compact = "".join(text.split())
-                if any(ch in _SPEAKER_SENTENCE_PUNCT for ch in compact):
-                    continue
-                cleaned = compact.strip("[]【】()（）·:：-—「」『』")
-                if cleaned not in _NON_SPEAKER_LABELS and _CJK_SPEAKER_RE.match(cleaned):
-                    detected_other = cleaned
-                    break
-        if detected_other:
+        status, speaker = check_dialogue_speaker(self.runtime, frame, names)
+        if status == "other":
             log_fn = getattr(self.runtime, "log", None)
             if callable(log_fn):
-                log_fn(f"寻路中止：当前已打开非目标友邻「{detected_other}」的对话（目标「{names[0]}」）。")
+                log_fn(f"寻路中止：当前已打开非目标友邻「{speaker}」的对话（目标「{names[0]}」）。")
             return False
         return True
 
@@ -762,7 +751,7 @@ class BeaconNavigator:
                 if elapsed >= hard_back_limit:
                     break
                 frame = self.runtime.capture()
-                if _is_dialogue_open(frame):
+                if _is_dialogue_open_for_runtime(self.runtime, frame):
                     return (self._is_dialogue_speaker_compatible(frame, names), actual_dir)
                 if self._matches_target(frame, names):
                     return (True, actual_dir)
@@ -787,7 +776,7 @@ class BeaconNavigator:
             # Re-evaluate ocean side from the clear dry-beach vantage point after backing away from the pier wall.
             if allow_post_back_reorient:
                 post_frame = self.runtime.capture()
-                if _is_dialogue_open(post_frame):
+                if _is_dialogue_open_for_runtime(self.runtime, post_frame):
                     return (self._is_dialogue_speaker_compatible(post_frame, names), actual_dir)
                 if self._matches_target(post_frame, names):
                     return (True, actual_dir)
@@ -806,7 +795,7 @@ class BeaconNavigator:
                 if self.runtime.stopped:
                     return (False, actual_dir)
                 frame = self.runtime.capture()
-                if _is_dialogue_open(frame):
+                if _is_dialogue_open_for_runtime(self.runtime, frame):
                     return (self._is_dialogue_speaker_compatible(frame, names), actual_dir)
                 if self._matches_target(frame, names):
                     return (True, actual_dir)
@@ -892,7 +881,7 @@ class BeaconNavigator:
                 frame = self.runtime.capture()
 
                 # 对话已打开时先松键；仅当名牌兼容目标友邻（或无法读出名牌）时才判为到达。
-                if _is_dialogue_open(frame):
+                if _is_dialogue_open_for_runtime(self.runtime, frame):
                     adapter.release()
                     return self._is_dialogue_speaker_compatible(frame, names)
 
@@ -905,7 +894,7 @@ class BeaconNavigator:
                         free_motion_since = None
                         wall_time.sleep(0.16)
                         settled = self.runtime.capture()
-                        if _is_dialogue_open(settled):
+                        if _is_dialogue_open_for_runtime(self.runtime, settled):
                             return self._is_dialogue_speaker_compatible(settled, names)
                         if _matches_target(settled):
                             return True
@@ -964,13 +953,13 @@ class BeaconNavigator:
                                     break
                                 wall_time.sleep(0.12)
                                 probe = self.runtime.capture()
-                                if _is_dialogue_open(probe) or _matches_target(probe):
+                                if _is_dialogue_open_for_runtime(self.runtime, probe) or _matches_target(probe):
                                     break
                         finally:
                             adapter._up(fwd_b)
                         wall_time.sleep(0.14)
                         settled = self.runtime.capture()
-                        if _is_dialogue_open(settled):
+                        if _is_dialogue_open_for_runtime(self.runtime, settled):
                             adapter.release()
                             return self._is_dialogue_speaker_compatible(settled, names)
                         if _matches_target(settled):
@@ -984,7 +973,7 @@ class BeaconNavigator:
                     if lost_sweeps > 12:
                         # If tracking banner vanished, maybe we already arrived right next to NPC.
                         if self.runtime.find_text("正在寻找", roi=(15, 130, 260, 120), frame=frame) is None:
-                            if _is_dialogue_open(frame):
+                            if _is_dialogue_open_for_runtime(self.runtime, frame):
                                 return self._is_dialogue_speaker_compatible(frame, names)
                             return _matches_target(frame)
                         lost_sweeps = 0
@@ -1186,7 +1175,7 @@ class BeaconNavigator:
                             # 脱困移动命中后同样等待刹车惯性停稳复检，丢 [F] 则抑冲继续重靠。
                             wall_time.sleep(0.16)
                             settled = self.runtime.capture()
-                            if _is_dialogue_open(settled):
+                            if _is_dialogue_open_for_runtime(self.runtime, settled):
                                 return self._is_dialogue_speaker_compatible(settled, names)
                             if _matches_target(settled):
                                 return True
@@ -1256,7 +1245,7 @@ def travel_to_bazaar(runtime: Runtime, *, timeout_s: float = 70.0) -> bool:
             selected_bazaar = True
             continue
 
-        if _is_dialogue_open(frame):
+        if _is_dialogue_open_for_runtime(runtime, frame):
             runtime.press_key(VK_F, post_delay=0.7)
             continue
 

@@ -1175,6 +1175,459 @@ class TestNpcChatRealGameRegressions(unittest.TestCase):
         self.assertLess(w_indices[0], shift_indices[0])
         self.assertLess(shift_indices[0], w_indices[1])
 
+    def test_beacon_nav_dialogue_open_rejects_snow_sand_and_accepts_real_bubble(self):
+        # 评审 1：_is_dialogue_open 复用 DialogueDetector，必须拒绝纯白雪地/亮黄沙滩/缺水印/[F] 淡出残影，
+        # 同时在 16:9 与 16:10 合成真实对话气泡下返回 True。
+        import cv2
+        from maapetit.agent.daily.exploration import (
+            ARROW_ROI,
+            DIALOGUE_INTERACT_F_ROI,
+            DialogueDetector,
+            QUOTE_ROI,
+        )
+        from maapetit.agent.navigation import beacon_nav
+
+        detector = DialogueDetector()
+        if not detector.ready or detector._quote_template is None:
+            self.skipTest("dialogue templates missing")
+
+        def _paste(canvas: np.ndarray, tpl: tuple[str, np.ndarray, np.ndarray], x: int, y: int) -> None:
+            _, bgr, alpha = tpl
+            th, tw = bgr.shape[:2]
+            af = (alpha.astype(np.float32) / 255.0)[:, :, None]
+            dst = canvas[y : y + th, x : x + tw].astype(np.float32)
+            canvas[y : y + th, x : x + tw] = np.clip(
+                bgr.astype(np.float32) * af + dst * (1.0 - af), 0, 255
+            ).astype(np.uint8)
+
+        # 1) 纯白雪地、亮黄沙滩、无墨迹暖米白、无引号水印暖米白+墨迹：全部拒绝。
+        snow = np.full((720, 1280, 3), (255, 255, 255), dtype=np.uint8)
+        sand = np.full((720, 1280, 3), (185, 228, 242), dtype=np.uint8)
+        blank_cream = np.full((720, 1280, 3), (212, 234, 236), dtype=np.uint8)
+        no_quote = blank_cream.copy()
+        no_quote[570:595, 420:760] = (55, 65, 80)
+        for label, img in (
+            ("snow", snow),
+            ("sand", sand),
+            ("blank_cream", blank_cream),
+            ("no_quote", no_quote),
+        ):
+            self.assertFalse(beacon_nav._is_dialogue_open(img), f"false positive on {label}")
+
+        # 2) 真实合成对话气泡（typing / teardrop / waiting / choice）返回 True。
+        def _compose(*, arrow: bool = False, waiting: bool = False, choice: bool = False) -> np.ndarray:
+            frame = np.full((720, 1280, 3), (60, 90, 70), dtype=np.uint8)
+            frame[520:685, 350:938] = (212, 234, 236)
+            frame[570:595, 420:760] = (55, 65, 80)
+            assert detector._quote_template is not None
+            qx, qy, _, _ = QUOTE_ROI
+            _paste(frame, detector._quote_template, qx + 16, qy + 10)
+            if arrow and detector._arrow_templates:
+                ax, ay, _, _ = ARROW_ROI
+                _paste(frame, detector._arrow_templates[0], ax + 14, ay + 11)
+            if waiting:
+                for dx in (616, 636, 656):
+                    frame[672:682, dx : dx + 10] = (90, 190, 235)
+            if choice:
+                frame[320:356, 920:1120] = (42, 46, 53)
+                frame[330:344, 950:1030] = (235, 235, 235)
+            return frame
+
+        for label, frame in (
+            ("typing", _compose()),
+            ("teardrop", _compose(arrow=True)),
+            ("waiting", _compose(waiting=True)),
+            ("choice", _compose(choice=True)),
+        ):
+            self.assertTrue(beacon_nav._is_dialogue_open(frame), f"missed real bubble: {label}")
+
+        # 3) 叠加大世界 `[F]` 淡出重影时必须抑制为 False。
+        if detector._interact_f_template is not None:
+            fading = _compose(choice=True)
+            ft = detector._interact_f_template
+            fx, fy, _, _ = DIALOGUE_INTERACT_F_ROI
+            fading[fy + 20 : fy + 20 + ft.shape[0], fx + 10 : fx + 10 + ft.shape[1]] = ft
+            self.assertFalse(beacon_nav._is_dialogue_open(fading))
+
+        # 4) 16:10 底部锚定缩放（vertical_scale=0.9）下传入缩放因子返回 True。
+        base_frame = _compose(waiting=True)
+        ui_h = round(720 * 0.9)
+        ui = cv2.resize(base_frame, (1152, ui_h), interpolation=cv2.INTER_AREA)
+        raw_16x10 = np.full((720, 1152, 3), (60, 90, 70), dtype=np.uint8)
+        raw_16x10[720 - ui_h : 720, :] = ui
+        norm_16x10 = cv2.resize(raw_16x10, (1280, 720), interpolation=cv2.INTER_LINEAR)
+        self.assertTrue(beacon_nav._is_dialogue_open(norm_16x10, vertical_scale=0.9))
+
+    def test_blacklist_sync_blocks_service_npc_options_and_tightens_submenu_fallback(self):
+        # 评审 2：同步 DEFAULT_DIALOGUE_CHOICE_BLACKLIST 功能项与退出变体，并收紧二级菜单「谈」兜底。
+        from maapetit.agent.daily.catalog import DEFAULT_DIALOGUE_CHOICE_BLACKLIST
+
+        # 1) 所有评审指出的功能 NPC 危险选项即使在 progressed_after_choice=True 时也绝不落入 reply_items。
+        service_options = (
+            "送份礼物", "送你礼物", "礼物请收下", "友邻服饰", "开石",
+            "扩建", "卖东西", "星海旅行", "斗虫", "聚餐", "谈钱吧", "有其他的事",
+        )
+        for text in service_options:
+            item = npc_chat.ChoiceItem(text, (880, 300, 180, 42), is_pill=True)
+            dec_no_exit = npc_chat.select_dialogue_choice(
+                [item], chat_option_clicked=True, progressed_after_choice=True, need_more_rounds=True,
+            )
+            self.assertEqual(dec_no_exit.action, "none", text)
+            self.assertIsNone(dec_no_exit.choice, text)
+
+            exit_item = npc_chat.ChoiceItem("我随便逛逛", (880, 360, 180, 42), is_pill=True)
+            dec_with_exit = npc_chat.select_dialogue_choice(
+                [item, exit_item], chat_option_clicked=True, progressed_after_choice=True, need_more_rounds=True,
+            )
+            self.assertEqual(dec_with_exit.action, "complete_and_exit", text)
+            self.assertEqual(dec_with_exit.choice, exit_item, text)
+
+        # 2) 新增退出变体必须识别为退出项。
+        for exit_text in ("我随便逛逛", "先不了", "下次再来", "暂时没事", "我再想想", "让我再想想", "晚点再出发"):
+            ex = npc_chat.ChoiceItem(exit_text, (880, 400, 160, 40), is_pill=True)
+            dec = npc_chat.select_dialogue_choice(
+                [ex], chat_option_clicked=False, progressed_after_choice=False, need_more_rounds=True,
+            )
+            self.assertEqual(dec.action, "exit_unavailable", exit_text)
+            self.assertEqual(dec.choice, ex, exit_text)
+
+        # 3) 二级子菜单兜底：保留「谈点近况吧。」，严禁命中「谈钱吧」「谈价钱」「说说价格」。
+        exit_opt = npc_chat.ChoiceItem("先不了", (880, 420, 140, 36), is_pill=True)
+        for bad_text in ("谈钱吧", "谈价钱", "说说价格"):
+            bad_opt = npc_chat.ChoiceItem(bad_text, (880, 360, 140, 36), is_pill=True)
+            dec = npc_chat.select_dialogue_choice(
+                [bad_opt, exit_opt],
+                chat_option_clicked=False,
+                progressed_after_choice=False,
+                need_more_rounds=True,
+                submenu_clicked=True,
+            )
+            self.assertNotEqual(dec.action, "click_chat", bad_text)
+            self.assertEqual(dec.action, "exit_unavailable", bad_text)
+
+        # 4) DEFAULT_DIALOGUE_CHOICE_BLACKLIST 全量词条均被 npc_chat 四大分类覆盖（除用于防误杀的泛词「聊天」）。
+        for kw in DEFAULT_DIALOGUE_CHOICE_BLACKLIST:
+            if kw == "聊天":
+                continue
+            covered = (
+                npc_chat._is_chat_text(kw)
+                or npc_chat._is_submenu_text(kw)
+                or npc_chat._is_exit_text(kw)
+                or npc_chat._is_skip_text(kw)
+            )
+            self.assertTrue(covered, f"blacklist keyword not covered by npc_chat: {kw}")
+
+    def test_npc_chat_public_detector_api_and_non_16x9_scaling(self):
+        # 评审 3：仅使用 DialogueDetector 公开方法、传递缩放函数、并适配非 16:9 ROI。
+        import types
+        import cv2
+        from maapetit.agent.daily import catalog
+        from maapetit.agent.daily.exploration import (
+            DIALOGUE_INTERACT_F_ROI,
+            DialogueDetector,
+            QUOTE_ROI,
+        )
+
+        # 1) 仅暴露公开 detect/find_choice_pills 的严格检测器可完整驱动 _inspect_frame 与 _match_nearby_interact。
+        class PublicOnlyDetector:
+            def __init__(self):
+                self.include_waiting_calls: list[bool] = []
+
+            def detect(self, frame, *, include_waiting: bool = False):
+                self.include_waiting_calls.append(include_waiting)
+                if not frame.has_bubble:
+                    return None
+                if frame.pills:
+                    return types.SimpleNamespace(kind="choice", choice_boxes=tuple(frame.pills))
+                if frame.waiting_dots and include_waiting:
+                    return types.SimpleNamespace(kind="waiting", choice_boxes=())
+                return types.SimpleNamespace(kind="typing", choice_boxes=())
+
+            def find_choice_pills(self, frame):
+                return list(frame.pills)
+
+        pub = PublicOnlyDetector()
+        clock = FakeClock()
+        wait_frame = FakeFrame("wait", has_bubble=True, waiting_dots=True)
+        rt = ScriptedRuntime(lambda: wait_frame, clock)
+        st_wait = npc_chat._inspect_frame(rt, pub, wait_frame, allow_choice_ocr=True)
+        self.assertTrue(st_wait.in_dialogue)
+        self.assertTrue(st_wait.waiting_dots)
+        self.assertEqual(pub.include_waiting_calls, [True])
+
+        # 2) 21:9 超宽屏（h_scale=0.744）下：居中弹窗、交互兜底胶囊与名牌 ROI 均正确缩放，且拒绝纯白雪地。
+        h_scale = 0.744
+        rt.capture_horizontal_scale = h_scale  # type: ignore[attr-defined]
+        rt.capture_vertical_scale = 1.0  # type: ignore[attr-defined]
+        modal_roi_uw = npc_chat._scale_centered_roi(
+            npc_chat.TEXT_INPUT_MODAL_ROI, vertical_scale=1.0, horizontal_scale=h_scale,
+        )
+        self.assertGreater(modal_roi_uw[0], npc_chat.TEXT_INPUT_MODAL_ROI[0])
+        self.assertLess(modal_roi_uw[2], npc_chat.TEXT_INPUT_MODAL_ROI[2])
+
+        uw_modal = np.zeros((720, 1280, 3), dtype=np.uint8)
+        mx, my, mw, mh = modal_roi_uw
+        uw_modal[my : my + mh, mx : mx + mw] = (214, 235, 233)
+        self.assertTrue(npc_chat._has_text_input_modal_body(uw_modal, horizontal_scale=h_scale))
+        snow = np.full((720, 1280, 3), (255, 255, 255), dtype=np.uint8)
+        self.assertFalse(npc_chat._has_text_input_modal_body(snow, horizontal_scale=h_scale))
+
+        uw_pill_x = npc_chat._scale_panel_x(870, h_scale)
+        uw_pill = (uw_pill_x, 420, 72, 38)  # 21:9 压缩后宽度 < 85px，缩放后应仍被识别
+        uw_world = FakeFrame(
+            "uw_world",
+            has_bubble=False,
+            pills=[uw_pill],
+            choice_ocr=[FakeOCRHit("云果", uw_pill)],
+        )
+        matched = npc_chat._match_nearby_interact(
+            FakeNavigator(), uw_world, ("云果",), runtime=rt, detector=pub,
+        )
+        self.assertEqual(matched, "云果")
+
+        speaker_roi_uw = catalog.dialogue_speaker_roi(rt)
+        self.assertGreater(speaker_roi_uw[0], catalog.DIALOGUE_SPEAKER_ROI[0])
+        self.assertLess(speaker_roi_uw[2], catalog.DIALOGUE_SPEAKER_ROI[2])
+
+        # 3) 真实 DialogueDetector 接入 _inspect_frame：16:10 帧命中且 [F] 淡出重影被抑制。
+        real_det = DialogueDetector(vertical_scale_fn=lambda: 0.9, horizontal_scale_fn=lambda: 1.0)
+        if real_det.ready and real_det._quote_template is not None:
+            frame16x9 = np.full((720, 1280, 3), (60, 90, 70), dtype=np.uint8)
+            frame16x9[520:685, 350:938] = (212, 234, 236)
+            frame16x9[570:595, 420:760] = (55, 65, 80)
+            _, bgr, alpha = real_det._quote_template
+            qx, qy, _, _ = QUOTE_ROI
+            af = (alpha.astype(np.float32) / 255.0)[:, :, None]
+            dst = frame16x9[qy + 10 : qy + 10 + bgr.shape[0], qx + 16 : qx + 16 + bgr.shape[1]].astype(np.float32)
+            frame16x9[qy + 10 : qy + 10 + bgr.shape[0], qx + 16 : qx + 16 + bgr.shape[1]] = np.clip(
+                bgr.astype(np.float32) * af + dst * (1.0 - af), 0, 255
+            ).astype(np.uint8)
+            ui_h = round(720 * 0.9)
+            ui = cv2.resize(frame16x9, (1152, ui_h), interpolation=cv2.INTER_AREA)
+            raw16x10 = np.full((720, 1152, 3), (60, 90, 70), dtype=np.uint8)
+            raw16x10[720 - ui_h : 720, :] = ui
+            norm16x10 = cv2.resize(raw16x10, (1280, 720), interpolation=cv2.INTER_LINEAR)
+            st_16x10 = npc_chat._inspect_frame(rt, real_det, norm16x10, allow_choice_ocr=False)
+            self.assertTrue(st_16x10.in_dialogue)
+
+            if real_det._interact_f_template is not None:
+                fading = frame16x9.copy()
+                ft = real_det._interact_f_template
+                fx, fy, _, _ = DIALOGUE_INTERACT_F_ROI
+                fading[fy + 20 : fy + 20 + ft.shape[0], fx + 10 : fx + 10 + ft.shape[1]] = ft
+                st_fading = npc_chat._inspect_frame(
+                    rt, DialogueDetector(), fading, allow_choice_ocr=False,
+                )
+                self.assertFalse(st_fading.in_dialogue)
+
+        # 4) NpcChatAction.run() 正确向 DialogueDetector 注入缩放回调，并传入 cancel_map_tracking。
+        captured_det_kwargs: dict[str, object] = {}
+        captured_run_kwargs: dict[str, object] = {}
+        fake_rt = types.SimpleNamespace(
+            capture_vertical_scale=0.9,
+            capture_horizontal_scale=0.75,
+            log=lambda msg: None,
+        )
+
+        def fake_detector_ctor(**kwargs):
+            captured_det_kwargs.update(kwargs)
+            return pub
+
+        def fake_run_npc_chat(runtime, config, **kwargs):
+            captured_run_kwargs.update(kwargs)
+            return npc_chat.NpcChatResult(True, config.target_name, 1, "done")
+
+        from maapetit.agent.daily import exploration as exp_mod
+        from maapetit.agent.daily import runtime as rt_mod
+        from maapetit.agent.navigation import beacon_nav
+
+        with (
+            mock.patch.object(rt_mod, "Runtime", return_value=fake_rt),
+            mock.patch.object(exp_mod, "DialogueDetector", side_effect=fake_detector_ctor),
+            mock.patch.object(beacon_nav, "BeaconNavigator", return_value=FakeNavigator()),
+            mock.patch.object(npc_chat, "run_npc_chat", side_effect=fake_run_npc_chat),
+        ):
+            argv = types.SimpleNamespace(
+                node_name="MaaPetit_NpcChat",
+                custom_action_param='{"target_mode":"云果","max_rounds":1}',
+            )
+            ok = npc_chat.NpcChatAction().run(object(), argv)
+        self.assertTrue(ok)
+        self.assertTrue(callable(captured_det_kwargs.get("vertical_scale_fn")))
+        self.assertTrue(callable(captured_det_kwargs.get("horizontal_scale_fn")))
+        self.assertAlmostEqual(captured_det_kwargs["vertical_scale_fn"](), 0.9)  # type: ignore[operator]
+        self.assertAlmostEqual(captured_det_kwargs["horizontal_scale_fn"](), 0.75)  # type: ignore[operator]
+        self.assertIs(captured_run_kwargs.get("canceler"), beacon_nav.cancel_map_tracking)
+
+    def test_default_clock_is_task_time_and_nav_failure_cancels_tracking(self):
+        # 评审 4：默认时钟为 task_time.monotonic（切窗暂停冻表不误超时）；寻路失败/超时/异常必清信标，成功/停机/窗口关闭不误清。
+        from maapetit.agent.navigation.models import GameWindowClosed, NavigationError
+        from maapetit.agent.task_control import task_time
+
+        # 4.0) 未显式传 clock 时必须读取 task_time.monotonic；即使墙钟跳变超过 round_timeout_s 也不误判超时。
+        chat_box = (875, 360, 105, 31)
+        exit_box = (884, 423, 134, 20)
+        stage = {"cur": "menu", "ticks": 0}
+
+        def frozen_task_clock() -> float:
+            stage["ticks"] += 1
+            # 模拟切窗暂停 200s 期间 task_time 仅缓慢推进 0.5s，不触发 round_timeout_s=5.0。
+            return 100.0 + stage["ticks"] * 0.05
+
+        def provider_clock() -> FakeFrame:
+            if stage["cur"] == "menu":
+                return FakeFrame(
+                    "menu",
+                    has_bubble=True,
+                    pills=[chat_box, exit_box],
+                    choice_ocr=[FakeOCRHit("找你聊天。", chat_box), FakeOCRHit("再见", exit_box)],
+                )
+            if stage["cur"] == "talk":
+                return FakeFrame("talk", has_bubble=True, hit_kind="teardrop")
+            return FakeFrame("hud", main_hud=True)
+
+        def on_action_clock(kind: str, payload) -> None:
+            if kind == "click_box" and payload == chat_box:
+                stage["cur"] = "talk"
+            elif kind == "press_key" and payload == "skip":
+                stage["cur"] = "hud"
+
+        wall_jump_clock = FakeClock(1000.0)
+        rt_clock = ScriptedRuntime(provider_clock, wall_jump_clock, on_action=on_action_clock)
+        cfg_clock = npc_chat.parse_npc_chat_params(
+            {"target_mode": "云果", "max_rounds": 1, "nav_mode": "nearby_only", "round_timeout_s": 5.0}
+        )
+        with mock.patch.object(task_time, "monotonic", side_effect=frozen_task_clock) as mock_task_mono:
+            res_clock = npc_chat.run_npc_chat(
+                rt_clock,
+                cfg_clock,
+                navigator=FakeNavigator(),
+                detector=FakeDetector(),
+                tracker=lambda *a, **k: False,
+            )
+        self.assertTrue(res_clock.succeeded)
+        self.assertEqual(res_clock.completed_rounds, 1)
+        self.assertGreaterEqual(mock_task_mono.call_count, 3)
+
+        cfg = npc_chat.parse_npc_chat_params({"target_mode": "萨飞里", "max_rounds": 1, "nav_mode": "auto"})
+
+        # 4a) navigate_to 返回 False（超时/失败）-> 必须调用 canceler 清理信标（带别名）。
+        canceled: list[tuple[str, str, tuple[str, ...]]] = []
+
+        def fake_canceler(rt, *, target_name=None, category="友邻", aliases=()):
+            del rt
+            canceled.append((str(target_name), category, tuple(aliases)))
+            return True
+
+        rt_fail = ScriptedRuntime(lambda: FakeFrame("hud", main_hud=True), FakeClock())
+        ok_fail = npc_chat._track_and_navigate(
+            rt_fail,
+            FakeNavigator(navigate_fn=lambda *a, **k: False),
+            lambda *a, **k: True,
+            cfg,
+            canceler=fake_canceler,
+        )
+        self.assertFalse(ok_fail)
+        self.assertEqual(canceled, [("萨飞里", "友邻", ("萨菲里",))])
+
+        # 4b) navigate_to 抛 NavigationError -> 记录日志并清理信标。
+        canceled.clear()
+
+        def raise_nav_err(*a, **k):
+            del a, k
+            raise NavigationError("nav timeout")
+
+        ok_err = npc_chat._track_and_navigate(
+            rt_fail,
+            FakeNavigator(navigate_fn=raise_nav_err),
+            lambda *a, **k: True,
+            cfg,
+            canceler=fake_canceler,
+        )
+        self.assertFalse(ok_err)
+        self.assertEqual(canceled, [("萨飞里", "友邻", ("萨菲里",))])
+
+        # 4c) navigate_to 返回 True（到达）-> 不调用 canceler。
+        canceled.clear()
+        ok_arrived = npc_chat._track_and_navigate(
+            rt_fail,
+            FakeNavigator(navigate_fn=lambda *a, **k: True),
+            lambda *a, **k: True,
+            cfg,
+            canceler=fake_canceler,
+        )
+        self.assertTrue(ok_arrived)
+        self.assertEqual(canceled, [])
+
+        # 4d) navigate_to 期间收到停止信号 -> 不再按键开地图取消。
+        canceled.clear()
+        rt_stop = ScriptedRuntime(lambda: FakeFrame("hud", main_hud=True), FakeClock())
+
+        def nav_sets_stop(*a, **k):
+            del a, k
+            rt_stop.stopped = True
+            return False
+
+        ok_stop = npc_chat._track_and_navigate(
+            rt_stop,
+            FakeNavigator(navigate_fn=nav_sets_stop),
+            lambda *a, **k: True,
+            cfg,
+            canceler=fake_canceler,
+        )
+        self.assertFalse(ok_stop)
+        self.assertEqual(canceled, [])
+
+        # 4e) GameWindowClosed 向上传播且不触发 canceler。
+        canceled.clear()
+
+        def raise_closed(*a, **k):
+            del a, k
+            raise GameWindowClosed("closed")
+
+        with self.assertRaises(GameWindowClosed):
+            npc_chat._track_and_navigate(
+                rt_fail,
+                FakeNavigator(navigate_fn=raise_closed),
+                lambda *a, **k: True,
+                cfg,
+                canceler=fake_canceler,
+            )
+        self.assertEqual(canceled, [])
+
+    def test_shared_speaker_helper_and_session_tail_stop_progress(self):
+        # 评审 5：说话人校验/ROI 抽至 daily/catalog.py 复用，且 _run_dialogue_session 末尾停止统一走 _stopped_progress。
+        from maapetit.agent.daily import catalog
+        from maapetit.agent.navigation import beacon_nav
+
+        self.assertIs(npc_chat.DIALOGUE_SPEAKER_ROI, catalog.DIALOGUE_SPEAKER_ROI)
+        self.assertIs(beacon_nav.DIALOGUE_SPEAKER_ROI, catalog.DIALOGUE_SPEAKER_ROI)
+
+        clock = FakeClock(100.0)
+        empty_frame = FakeFrame("empty", has_bubble=False, main_hud=False)
+        rt = ScriptedRuntime(lambda: empty_frame, clock)
+
+        class StoppingUI:
+            def is_main_hud(self, frame=None) -> bool:
+                del frame
+                rt.stopped = True
+                return False
+
+        rt.ui = StoppingUI()  # type: ignore[assignment]
+        cfg_loop = npc_chat.parse_npc_chat_params({"target_mode": "云果", "max_rounds": 0})
+        prog = npc_chat._run_dialogue_session(
+            rt,
+            FakeDetector(),
+            cfg_loop,
+            completed_rounds=2,
+            consecutive_unavailable=0,
+            clock=clock,
+        )
+        self.assertTrue(prog.stop)
+        self.assertTrue(prog.succeeded)
+        self.assertEqual(prog.exit_reason, "收到手动停止信号")
+        self.assertEqual(prog.completed_rounds, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
