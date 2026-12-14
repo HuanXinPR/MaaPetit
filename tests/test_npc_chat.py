@@ -11,8 +11,8 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-AGENT_DIR = ROOT / "agent"
-for _entry in (str(ROOT), str(AGENT_DIR)):
+SRC_DIR = ROOT / "src"
+for _entry in (str(ROOT), str(SRC_DIR)):
     if _entry not in sys.path:
         sys.path.insert(0, _entry)
 
@@ -58,11 +58,11 @@ def _install_optional_runtime_stubs() -> None:
 
 _install_optional_runtime_stubs()
 
-import registration  # noqa: E402
-from daily.catalog import RESIDENT_NAME_ALIASES, resident_name_candidates  # noqa: E402
-from task_control import TaskStopped  # noqa: E402
-from agent.action import npc_chat  # noqa: E402
-from agent.action.npc_chat import (  # noqa: E402
+from maapetit.agent import registration  # noqa: E402
+from maapetit.agent.daily.catalog import RESIDENT_NAME_ALIASES, resident_name_candidates  # noqa: E402
+from maapetit.agent.task_control import TaskStopped  # noqa: E402
+from maapetit.agent.action import npc_chat  # noqa: E402
+from maapetit.agent.action.npc_chat import (  # noqa: E402
     CHOICE_ROI,
     ChoiceItem,
     collect_dialogue_choices,
@@ -216,12 +216,8 @@ def _menu_frame(
 
 
 def _load_mcp_server_module():
-    path = ROOT / "ai" / "mcp_server.py"
-    spec = importlib.util.spec_from_file_location("maapetit_mcp_server", path)
-    assert spec and spec.loader
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    from maapetit import mcp as mcp_module
+    return mcp_module
 
 
 class TestNpcChatRegistrationAndAliases(unittest.TestCase):

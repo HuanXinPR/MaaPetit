@@ -1,36 +1,61 @@
-import { useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AlertTriangle } from 'lucide-react';
-import { ModalPortal, useModalFocusTrap } from '@/components/ui/Modal';
+import { DialogFrame } from '@/components/ui/DialogFrame';
 import type { PreflightIssue } from '@/utils/preflight';
 
-export function PreflightDialog({ issues, onCancel, onContinue }: {
-  issues: PreflightIssue[]; onCancel: () => void; onContinue: () => void;
+export function PreflightDialog({
+  issues,
+  onCancel,
+  onContinue,
+}: {
+  issues: PreflightIssue[];
+  onCancel: () => void;
+  onContinue: () => void;
 }) {
   const { t } = useTranslation();
-  const panelRef = useRef<HTMLDivElement>(null);
-  useModalFocusTrap({ containerRef: panelRef, onEscape: onCancel });
-  return <ModalPortal>
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4 backdrop-blur-sm">
-      <div ref={panelRef} role="dialog" aria-modal="true" aria-labelledby="preflight-title"
-        className="flex max-h-[80vh] w-full max-w-md flex-col rounded-xl border border-border bg-bg-secondary shadow-xl">
-        <h2 id="preflight-title" className="flex items-center gap-2 border-b border-border px-5 py-3.5 text-base font-semibold text-text-primary">
-          <AlertTriangle className="h-5 w-5 text-warning" />{t('preflight.title')}
-        </h2>
-        <ul className="flex-1 space-y-3 overflow-y-auto px-5 py-4">
-          {issues.map((issue) => <li key={issue.id}>
-            <p className="text-sm font-medium text-text-primary">{issue.title}</p>
-            <p className="mt-0.5 text-xs leading-5 text-text-secondary">{issue.detail}</p>
-            {issue.once && <p className="mt-1 text-xs text-text-muted">{t('preflight.onceHint')}</p>}
-          </li>)}
-        </ul>
-        <div className="flex gap-2 border-t border-border px-5 py-3.5">
-          <button type="button" onClick={onCancel}
-            className="flex-1 rounded-lg bg-bg-tertiary px-4 py-2 text-sm font-medium text-text-secondary hover:bg-bg-hover">{t('preflight.fixFirst')}</button>
-          <button type="button" onClick={onContinue}
-            className="flex-1 rounded-lg bg-accent px-4 py-2 text-sm font-medium text-on-accent hover:bg-accent-hover">{t('preflight.continueRun')}</button>
-        </div>
-      </div>
-    </div>
-  </ModalPortal>;
+
+  return (
+    <DialogFrame
+      open
+      onClose={onCancel}
+      width={480}
+      closeLabel={t('common.close')}
+      title={
+        <span className="inline-flex items-center gap-2.5">
+          <span className="w-7 h-7 rounded-[8px] border border-warning/35 bg-warning/10 text-warning inline-flex items-center justify-center shrink-0">
+            <AlertTriangle className="h-4 w-4" />
+          </span>
+          <span>{t('preflight.title')}</span>
+        </span>
+      }
+      description="点击「开始运行」前检测到以下配置或环境待确认项"
+      footer={
+        <>
+          <button type="button" onClick={onCancel} className="mp-btn mp-btn-sm">
+            {t('preflight.fixFirst')}
+          </button>
+          <button type="button" onClick={onContinue} className="mp-btn mp-btn-sm mp-btn-primary">
+            {t('preflight.continueRun')}
+          </button>
+        </>
+      }
+    >
+      <ul className="space-y-3">
+        {issues.map((issue, idx) => (
+          <li
+            key={issue.id}
+            className="rounded-[10px] border border-border bg-bg-elevated px-4 py-3 space-y-1.5"
+          >
+            <p className="text-[13.5px] font-semibold text-text-primary">
+              {idx + 1}. {issue.title}
+            </p>
+            <p className="text-xs leading-5 text-text-secondary">{issue.detail}</p>
+            {issue.once && (
+              <p className="pt-0.5 text-[11.5px] text-text-muted">{t('preflight.onceHint')}</p>
+            )}
+          </li>
+        ))}
+      </ul>
+    </DialogFrame>
+  );
 }

@@ -73,25 +73,27 @@ const requiredItems: Record<string, string[]> = {
   monthly_crystal_exchange: ['启示水晶', '共鸣水晶'],
   crown: ['challenge'],
 };
+const PETIT_SERVER_OFFSET_MS = 8 * 60 * 60 * 1000;
+const HOUR_MS = 60 * 60 * 1000;
 export const PETIT_DAILY_RESET_HOUR = 6;
 export const PETIT_CROP_PRICE_HOURS = [12, 20] as const;
 
 export function gameDay(now = Date.now()): Date {
   // 《星布谷地》 daily server reset is 06:00 local server time (UTC+8).
-  return new Date(now + (8 - PETIT_DAILY_RESET_HOUR) * 3600000);
+  return new Date(now + PETIT_SERVER_OFFSET_MS - PETIT_DAILY_RESET_HOUR * HOUR_MS);
 }
 
 export function petitServerDayKey(now = Date.now()): string {
-  const date = new Date(now);
-  const anchor = new Date(date);
-  anchor.setHours(PETIT_DAILY_RESET_HOUR, 0, 0, 0);
-  if (date < anchor) {
-    anchor.setDate(anchor.getDate() - 1);
-  }
-  const yyyy = anchor.getFullYear();
-  const mm = String(anchor.getMonth() + 1).padStart(2, '0');
-  const dd = String(anchor.getDate()).padStart(2, '0');
-  return `${yyyy}-${mm}-${dd}`;
+  return gameDay(now).toISOString().slice(0, 10);
+}
+
+/** 用 UTC 方法操作已平移到游戏服务器时区的时钟。 */
+function serverTimeUntilHour(now: number, hour: number): number {
+  const serverNow = now + PETIT_SERVER_OFFSET_MS;
+  const next = new Date(serverNow);
+  next.setUTCHours(hour, 0, 0, 0);
+  if (next.getTime() <= serverNow) next.setUTCDate(next.getUTCDate() + 1);
+  return next.getTime() - serverNow;
 }
 
 export function formatCountdownMs(ms: number): string {
@@ -104,43 +106,30 @@ export function formatCountdownMs(ms: number): string {
 }
 
 export function nextDailyResetCountdown(now = Date.now()): string {
-  const date = new Date(now);
-  const next = new Date(date);
-  next.setHours(PETIT_DAILY_RESET_HOUR, 0, 0, 0);
-  if (date >= next) {
-    next.setDate(next.getDate() + 1);
-  }
-  return formatCountdownMs(next.getTime() - now);
+  return formatCountdownMs(serverTimeUntilHour(now, PETIT_DAILY_RESET_HOUR));
 }
 
 export function cropMarketWindowInfo(now = Date.now()): { label: string; nextLabel: string; countdown: string } {
-  const date = new Date(now);
-  const hour = date.getHours();
-  if (hour >= 20 || hour < PETIT_DAILY_RESET_HOUR) {
-    const next = new Date(date);
-    next.setHours(PETIT_DAILY_RESET_HOUR, 0, 0, 0);
-    if (hour >= 20) next.setDate(next.getDate() + 1);
+  const hour = new Date(now + PETIT_SERVER_OFFSET_MS).getUTCHours();
+  const [midday, evening] = PETIT_CROP_PRICE_HOURS;
+  if (hour >= evening || hour < PETIT_DAILY_RESET_HOUR) {
     return {
       label: i18n.t('quickAssist.marketEvening'),
       nextLabel: i18n.t('quickAssist.marketNextMorning'),
-      countdown: formatCountdownMs(next.getTime() - now),
+      countdown: nextDailyResetCountdown(now),
     };
   }
-  if (hour >= 12) {
-    const next = new Date(date);
-    next.setHours(20, 0, 0, 0);
+  if (hour >= midday) {
     return {
       label: i18n.t('quickAssist.marketMidday'),
       nextLabel: i18n.t('quickAssist.marketNextEvening'),
-      countdown: formatCountdownMs(next.getTime() - now),
+      countdown: formatCountdownMs(serverTimeUntilHour(now, evening)),
     };
   }
-  const next = new Date(date);
-  next.setHours(12, 0, 0, 0);
   return {
     label: i18n.t('quickAssist.marketMorning'),
     nextLabel: i18n.t('quickAssist.marketNextMidday'),
-    countdown: formatCountdownMs(next.getTime() - now),
+    countdown: formatCountdownMs(serverTimeUntilHour(now, midday)),
   };
 }
 

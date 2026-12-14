@@ -1,8 +1,12 @@
 {
   "global_option": [
-    "AssistPickupSkipSnowball",
-    "AssistPickupBlacklist",
-    "AssistPickupWhitelist"
+    "AssistPickupMode",
+    "AssistPickupAllowPick",
+    "AssistPickupAllowHarvest",
+    "AssistPickupAllowSnowball",
+    "AssistPickupAllowOpen",
+    "AssistPickupWhitelist",
+    "AssistPickupBlacklist"
   ],
   "setting": [
     {
@@ -10,18 +14,63 @@
       "label": "$setting.pickup_assist.label",
       "description": "$setting.pickup_assist.description",
       "option": [
-        "AssistPickupSkipSnowball",
-        "AssistPickupBlacklist",
-        "AssistPickupWhitelist"
+        "AssistPickupMode",
+        "AssistPickupAllowPick",
+        "AssistPickupAllowHarvest",
+        "AssistPickupAllowSnowball",
+        "AssistPickupAllowOpen",
+        "AssistPickupWhitelist",
+        "AssistPickupBlacklist"
       ],
       "default_expand": false
     }
   ],
   "option": {
-    "AssistPickupSkipSnowball": {
+    "AssistPickupMode": {
+      "type": "select",
+      "label": "$option.AssistPickupMode.label",
+      "description": "$option.AssistPickupMode.description",
+      "default_case": "tap",
+      "cases": [
+        {
+          "name": "tap",
+          "label": "$option.AssistPickupMode.case.tap",
+          "pipeline_override": {
+            "MaaPetit_Assist_PickupFilter": {
+              "custom_action_param": {
+                "mode": "tap"
+              }
+            }
+          }
+        },
+        {
+          "name": "hold",
+          "label": "$option.AssistPickupMode.case.hold",
+          "pipeline_override": {
+            "MaaPetit_Assist_PickupFilter": {
+              "custom_action_param": {
+                "mode": "hold"
+              }
+            }
+          }
+        },
+        {
+          "name": "step_forward",
+          "label": "$option.AssistPickupMode.case.step_forward",
+          "pipeline_override": {
+            "MaaPetit_Assist_PickupFilter": {
+              "custom_action_param": {
+                "mode": "step_forward"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "AssistPickupAllowPick": {
       "type": "switch",
-      "label": "$option.AssistPickupSkipSnowball.label",
-      "description": "$option.AssistPickupSkipSnowball.description",
+      "label": "$option.AssistPickupAllowPick.label",
+      "description": "$option.AssistPickupAllowPick.description",
       "default_case": "Yes",
       "cases": [
         {
@@ -30,7 +79,7 @@
           "pipeline_override": {
             "MaaPetit_Assist_PickupFilter": {
               "custom_action_param": {
-                "skip_snowball": true
+                "allow_pick": true
               }
             }
           }
@@ -41,7 +90,97 @@
           "pipeline_override": {
             "MaaPetit_Assist_PickupFilter": {
               "custom_action_param": {
-                "skip_snowball": false
+                "allow_pick": false
+              }
+            }
+          }
+        }
+      ]
+    },
+    "AssistPickupAllowHarvest": {
+      "type": "switch",
+      "label": "$option.AssistPickupAllowHarvest.label",
+      "description": "$option.AssistPickupAllowHarvest.description",
+      "default_case": "No",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "$option.common.on",
+          "pipeline_override": {
+            "MaaPetit_Assist_PickupFilter": {
+              "custom_action_param": {
+                "allow_harvest": true
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "$option.common.off",
+          "pipeline_override": {
+            "MaaPetit_Assist_PickupFilter": {
+              "custom_action_param": {
+                "allow_harvest": false
+              }
+            }
+          }
+        }
+      ]
+    },
+    "AssistPickupAllowSnowball": {
+      "type": "switch",
+      "label": "$option.AssistPickupAllowSnowball.label",
+      "description": "$option.AssistPickupAllowSnowball.description",
+      "default_case": "No",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "$option.common.on",
+          "pipeline_override": {
+            "MaaPetit_Assist_PickupFilter": {
+              "custom_action_param": {
+                "allow_snowball": true
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "$option.common.off",
+          "pipeline_override": {
+            "MaaPetit_Assist_PickupFilter": {
+              "custom_action_param": {
+                "allow_snowball": false
+              }
+            }
+          }
+        }
+      ]
+    },
+    "AssistPickupAllowOpen": {
+      "type": "switch",
+      "label": "$option.AssistPickupAllowOpen.label",
+      "description": "$option.AssistPickupAllowOpen.description",
+      "default_case": "No",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "$option.common.on",
+          "pipeline_override": {
+            "MaaPetit_Assist_PickupFilter": {
+              "custom_action_param": {
+                "allow_open": true
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "$option.common.off",
+          "pipeline_override": {
+            "MaaPetit_Assist_PickupFilter": {
+              "custom_action_param": {
+                "allow_open": false
               }
             }
           }
@@ -236,6 +375,36 @@
         }
       ]
     },
+    "AssistAutoSprint": {
+      "type": "switch",
+      "label": "$option.AssistAutoSprint.label",
+      "description": "$option.AssistAutoSprint.description",
+      "default_case": "No",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "$option.common.on",
+          "pipeline_override": {
+            "MaaPetit_Assist_AutoSprint": {
+              "custom_action_param": {
+                "value": true
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "$option.common.off",
+          "pipeline_override": {
+            "MaaPetit_Assist_AutoSprint": {
+              "custom_action_param": {
+                "value": false
+              }
+            }
+          }
+        }
+      ]
+    },
     "AssistAutoCatch": {
       "type": "switch",
       "label": "$option.AssistAutoCatch.label",
@@ -296,6 +465,36 @@
         }
       ]
     },
+    "AssistHarvestStats": {
+      "type": "switch",
+      "label": "$option.AssistHarvestStats.label",
+      "description": "$option.AssistHarvestStats.description",
+      "default_case": "Yes",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "$option.common.on",
+          "pipeline_override": {
+            "MaaPetit_Assist_HarvestStats": {
+              "custom_action_param": {
+                "value": true
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "$option.common.off",
+          "pipeline_override": {
+            "MaaPetit_Assist_HarvestStats": {
+              "custom_action_param": {
+                "value": false
+              }
+            }
+          }
+        }
+      ]
+    },
     "AssistRhythm": {
       "type": "switch",
       "label": "$option.AssistRhythm.label",
@@ -348,6 +547,36 @@
           "label": "$option.common.off",
           "pipeline_override": {
             "MaaPetit_Assist_Cooking": {
+              "custom_action_param": {
+                "value": false
+              }
+            }
+          }
+        }
+      ]
+    },
+    "AssistCrafting": {
+      "type": "switch",
+      "label": "$option.AssistCrafting.label",
+      "description": "$option.AssistCrafting.description",
+      "default_case": "No",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "$option.common.on",
+          "pipeline_override": {
+            "MaaPetit_Assist_Crafting": {
+              "custom_action_param": {
+                "value": true
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "$option.common.off",
+          "pipeline_override": {
+            "MaaPetit_Assist_Crafting": {
               "custom_action_param": {
                 "value": false
               }

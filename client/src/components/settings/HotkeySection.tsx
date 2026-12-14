@@ -1,8 +1,21 @@
+import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Keyboard, Play, StopCircle, AlertCircle, Globe, Sparkles } from 'lucide-react';
+import { AlertCircle } from 'lucide-react';
 import { useAppStore } from '@/stores/appStore';
+import { useShallow } from 'zustand/react/shallow';
 import { SwitchButton, buildHotkeyCombo } from '@/components/FormControls';
 import { DesktopOnlyWrapper } from '@/components/ui/DesktopOnlyWrapper';
+import { isWaylandSession, isWindowsOS } from '@/utils/paths';
+import { HelpTip } from '@/components/ui/HelpTip';
+import { KeycapButton } from '@/components/ui/KeycapButton';
+
+type HotkeyField = 'startTasks' | 'stopTasks' | 'toggleDialogue';
+
+export const DEFAULT_HOTKEYS: Record<HotkeyField, string> = {
+  startTasks: 'F10',
+  stopTasks: 'F11',
+  toggleDialogue: 'F9',
+};
 
 const MOUSE_BUTTON_NAMES: Record<number, string> = {
   1: 'MouseMiddle',
@@ -12,141 +25,224 @@ const MOUSE_BUTTON_NAMES: Record<number, string> = {
 
 export function HotkeySection() {
   const { t } = useTranslation();
-  const { hotkeys, setHotkeys } = useAppStore();
+  const { hotkeys, setHotkeys } = useAppStore(
+    useShallow((state) => ({
+      hotkeys: state.hotkeys,
+      setHotkeys: state.setHotkeys,
+    })),
+  );
   const globalHotkeyError = useAppStore((state) => state.globalHotkeyError);
+  const backendOS = useAppStore((state) => state.backendOS);
+  const [recordingField, setRecordingField] = useState<HotkeyField | null>(null);
+
+  /**
+   * 鼠标侧键 / 中键只能由 Windows 后端消费：Rust 的 `set_mouse_hotkeys` 整个实现包在
+   * `#[cfg(windows)]` 里，其他平台是空函数。Linux 上继续允许录制等于记录一个
+   * 永远不会触发的快捷键，而且界面看不出它没生效 —— 直接不让录。
+   */
+  const mouseKeysSupported = isWindowsOS(backendOS);
+
+  /**
+   * Wayland 会话下全局快捷键不可靠：`tauri-plugin-global-shortcut` 的 Linux 实现是
+   * X11 `XGrabKey`，拿不到 Wayland 原生窗口的按键，注册会“成功”但按下去没反应。
+   * 这里只提示、不禁用 —— X11 会话仍然可用。
+   */
+  const waylandSession = isWaylandSession();
+
   const formatHotkeyDisplay = (value: string): string => {
     if (value === 'MouseMiddle') return t('mouseKey.middleFull');
     if (value === 'MouseX1') return t('mouseKey.x1Full');
     if (value === 'MouseX2') return t('mouseKey.x2Full');
     return value;
   };
-  const toggleDialogueKey = hotkeys.toggleDialogue || 'F9';
+  const toggleDialogueKey = hotkeys.toggleDialogue || DEFAULT_HOTKEYS.toggleDialogue;
   const hasConflict =
     hotkeys.startTasks === hotkeys.stopTasks ||
     toggleDialogueKey === hotkeys.startTasks ||
     toggleDialogueKey === hotkeys.stopTasks;
 
-  const setCaptureGuard = (active: boolean) => {
-    document.documentElement.dataset.maapetitKeyCapture = active ? 'active' : String(Date.now() + 300);
-  };
+  useEffect(() => {
+    if (!recordingField) return;
+    document.documentElement.dataset.maapetitKeyCapture = 'active';
 
-  const handleMouseBind = (
-    e: React.MouseEvent<HTMLInputElement>,
-    field: 'startTasks' | 'stopTasks' | 'toggleDialogue',
-  ) => {
-    const mouseName = MOUSE_BUTTON_NAMES[e.button];
-    if (!mouseName) return;
-    e.preventDefault();
-    e.stopPropagation();
-    setCaptureGuard(false);
-    setHotkeys({
-      ...hotkeys,
-      [field]: mouseName,
-    });
-  };
+    const finishRecording = () => {
+      document.documentElement.dataset.maapetitKeyCapture = String(Date.now() + 300);
+      setRecordingField(null);
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === 'Escape') {
+        finishRecording();
+        return;
+      }
+      const combo = buildHotkeyCombo(e as unknown as Parameters<typeof buildHotkeyCombo>[0]);
+      if (!combo) return;
+      const latest = useAppStore.getState().hotkeys;
+      setHotkeys({
+        ...latest,
+        [recordingField]: combo,
+      });
+      finishRecording();
+    };
+
+    const isTargetActiveKeycap = (target: EventTarget | null) =>
+      target instanceof Element &&
+      Boolean(target.closest(`[data-keycap-record-id="${recordingField}"]`));
+
+    const onMouseDown = (e: MouseEvent) => {
+      const onActiveKeycap = isTargetActiveKeycap(e.target);
+      if (onActiveKeycap) {
+        // 当前平台不支持鼠标键时不要录制，否则会记下一个永远不会触发的快捷键。
+        if (!mouseKeysSupported) {
+          finishRecording();
+          return;
+        }
+        const mouseName = MOUSE_BUTTON_NAMES[e.button];
+        if (mouseName) {
+          e.preventDefault();
+          e.stopPropagation();
+          const latest = useAppStore.getState().hotkeys;
+          setHotkeys({
+            ...latest,
+            [recordingField]: mouseName,
+          });
+          finishRecording();
+        }
+        return;
+      }
+      finishRecording();
+    };
+
+    const onAuxClick = (e: MouseEvent) => {
+      if (isTargetActiveKeycap(e.target)) {
+        e.preventDefault();
+      }
+    };
+
+    const onWindowBlur = () => {
+      finishRecording();
+    };
+
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('mousedown', onMouseDown, true);
+    window.addEventListener('auxclick', onAuxClick, true);
+    window.addEventListener('blur', onWindowBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('mousedown', onMouseDown, true);
+      window.removeEventListener('auxclick', onAuxClick, true);
+      window.removeEventListener('blur', onWindowBlur);
+      document.documentElement.dataset.maapetitKeyCapture = String(Date.now() + 300);
+    };
+  }, [recordingField, setHotkeys, mouseKeysSupported]);
+
+  const rows: ReadonlyArray<{
+    field: HotkeyField;
+    label: string;
+    desc: string;
+    value: string;
+  }> = [
+    {
+      field: 'startTasks',
+      label: t('settings.hotkeysStartTasks'),
+      desc: '点击右侧按键框后直接按下目标按键或组合键完成录制',
+      value: hotkeys.startTasks || DEFAULT_HOTKEYS.startTasks,
+    },
+    {
+      field: 'stopTasks',
+      label: t('settings.hotkeysStopTasks'),
+      desc: '立即停止当前正在运行的自动流任务（不应与开始任务快捷键相同）',
+      value: hotkeys.stopTasks || DEFAULT_HOTKEYS.stopTasks,
+    },
+    {
+      field: 'toggleDialogue',
+      label: t('residentAssist.hotkeyToggleLabel'),
+      desc: mouseKeysSupported
+        ? '支持键盘按键、组合键以及鼠标侧键 1 / 侧键 2 / 中键'
+        : t(
+            'settings.hotkeysMouseKeysUnsupported',
+            '当前系统只支持键盘按键与组合键；鼠标侧键与中键仅 Windows 可用',
+          ),
+      value: toggleDialogueKey,
+    },
+  ];
 
   return (
-    <section id="section-hotkeys" className="space-y-4 scroll-mt-4">
-      <h2 className="text-sm font-semibold text-text-primary uppercase tracking-wider flex items-center gap-2">
-        <Keyboard className="w-4 h-4" />
-        {t('settings.hotkeys')}
-      </h2>
+    <section id="section-hotkeys" className="space-y-4">
+      <h2 className="text-base font-bold text-text-primary">{t('settings.hotkeys')}</h2>
 
       <DesktopOnlyWrapper>
-        <div className="bg-bg-secondary rounded-xl p-4 border border-border space-y-4">
-          <p className="text-xs text-text-muted">
-            {t('settings.hotkeysHint')}{t('residentAssist.hotkeyHintExtra')}
-          </p>
+        <div className="space-y-4">
+          {/* 按键映射白卡 */}
+          <div className="mp-card">
+            {rows.map(({ field, label, desc, value }) => {
+              const defaultVal = DEFAULT_HOTKEYS[field];
+              const isRecording = recordingField === field;
+              const isCustomized = value !== defaultVal;
+              return (
+                <div key={field} className="mp-set-row">
+                  <div className="mp-set-row-left">
+                    <div className="mp-set-row-label">
+                      <span>{label}</span>
+                      <HelpTip alwaysVisible content={desc} />
+                    </div>
+                  </div>
+                  <div className="mp-set-row-right">
+                    {isRecording && (
+                      <span className="text-xs text-text-muted">按 Esc 取消</span>
+                    )}
+                    <KeycapButton
+                      recordId={field}
+                      value={formatHotkeyDisplay(value)}
+                      recording={isRecording}
+                      recordingLabel={t('redesign.hotkey.recording')}
+                      isCustomized={isCustomized}
+                      resetTitle={`${t('redesign.hotkey.resetDefault')} (${defaultVal})`}
+                      ariaLabel={label}
+                      onStartRecord={() => setRecordingField(isRecording ? null : field)}
+                      onReset={() =>
+                        setHotkeys({
+                          ...hotkeys,
+                          [field]: defaultVal,
+                        })
+                      }
+                    />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-            {/* 开始任务快捷键 */}
-            <div className="space-y-2">
-              <label className="flex items-center gap-2 text-xs font-medium text-text-secondary">
-                <Play className="w-3 h-3 text-accent" />
-                <span>{t('settings.hotkeysStartTasks')}</span>
-              </label>
-              <input
-                type="text"
-                readOnly
-                value={formatHotkeyDisplay(hotkeys.startTasks)}
-                placeholder="F10"
-                onFocus={() => setCaptureGuard(true)}
-                onBlur={() => setCaptureGuard(false)}
-                onMouseDown={(e) => handleMouseBind(e, 'startTasks')}
-                onAuxClick={(e) => e.preventDefault()}
-                onKeyDown={(e) => {
-                  e.preventDefault();
-                  const combo = buildHotkeyCombo(e);
-                  if (!combo) return;
-                  setHotkeys({
-                    ...hotkeys,
-                    startTasks: combo,
-                  });
-                }}
-                className="w-full px-3 py-2 rounded-lg bg-bg-tertiary border border-border text-sm text-text-primary focus:outline-none focus:ring-2 focus:ring-accent/50 cursor-pointer"
-              />
+          {/* 全局快捷键开关白卡 */}
+          <div className="mp-card">
+            <div className="mp-set-row">
+              <div className="mp-set-row-left">
+                <div className="mp-set-row-label">
+                  <span>{t('settings.hotkeysGlobal')}</span>
+                  <HelpTip alwaysVisible content={t('settings.hotkeysGlobalHint')} />
+                </div>
+              </div>
+              <div className="mp-set-row-right">
+                <SwitchButton
+                  value={hotkeys.globalEnabled ?? false}
+                  onChange={(v) => setHotkeys({ ...hotkeys, globalEnabled: v })}
+                />
+              </div>
             </div>
 
-            {/* 结束任务快捷键 */}
-            <div className="space-y-2">
-              <label className="flex items-center gap-2 text-xs font-medium text-text-secondary">
-                <StopCircle className="w-3 h-3 text-accent" />
-                <span>{t('settings.hotkeysStopTasks')}</span>
-              </label>
-              <input
-                type="text"
-                readOnly
-                value={formatHotkeyDisplay(hotkeys.stopTasks)}
-                placeholder="F11"
-                onFocus={() => setCaptureGuard(true)}
-                onBlur={() => setCaptureGuard(false)}
-                onMouseDown={(e) => handleMouseBind(e, 'stopTasks')}
-                onAuxClick={(e) => e.preventDefault()}
-                onKeyDown={(e) => {
-                  e.preventDefault();
-                  const combo = buildHotkeyCombo(e);
-                  if (!combo) return;
-                  setHotkeys({
-                    ...hotkeys,
-                    stopTasks: combo,
-                  });
-                }}
-                className="w-full px-3 py-2 rounded-lg bg-bg-tertiary border border-border text-sm text-text-primary focus:outline-none focus:ring-2 focus:ring-accent/50 cursor-pointer"
-              />
-            </div>
-
-            {/* 开关常驻辅助快捷键 */}
-            <div className="space-y-2">
-              <label className="flex items-center gap-2 text-xs font-medium text-text-secondary">
-                <Sparkles className="w-3 h-3 text-accent" />
-                <span>{t('residentAssist.hotkeyToggleLabel')}</span>
-              </label>
-              <input
-                type="text"
-                readOnly
-                value={formatHotkeyDisplay(toggleDialogueKey)}
-                placeholder="F9"
-                onFocus={() => setCaptureGuard(true)}
-                onBlur={() => setCaptureGuard(false)}
-                onMouseDown={(e) => handleMouseBind(e, 'toggleDialogue')}
-                onAuxClick={(e) => e.preventDefault()}
-                onKeyDown={(e) => {
-                  e.preventDefault();
-                  const combo = buildHotkeyCombo(e);
-                  if (!combo) return;
-                  setHotkeys({
-                    ...hotkeys,
-                    toggleDialogue: combo,
-                  });
-                }}
-                className="w-full px-3 py-2 rounded-lg bg-bg-tertiary border border-border text-sm text-text-primary focus:outline-none focus:ring-2 focus:ring-accent/50 cursor-pointer"
-              />
-            </div>
+            {waylandSession && (hotkeys.globalEnabled ?? false) && (
+              <div className="px-4 py-3 border-t border-border flex items-start gap-2 text-xs leading-5 text-warning">
+                <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <span>{t('settings.hotkeysWaylandWarning')}</span>
+              </div>
+            )}
           </div>
 
           {hasConflict && (
-            <div className="flex items-center gap-2 text-xs text-warning">
-              <AlertCircle className="w-3 h-3" />
+            <div className="flex items-center gap-2 rounded-[8px] border border-warning/35 bg-warning/10 px-3 py-2 text-xs text-warning">
+              <AlertCircle className="w-3.5 h-3.5 shrink-0" />
               <span>
                 {t('settings.hotkeysConflict')}
                 {hotkeys.globalEnabled && ` (${t('settings.hotkeysGlobalOnlyStart')})`}
@@ -154,9 +250,8 @@ export function HotkeySection() {
             </div>
           )}
 
-          {/* 全局快捷键注册失败提示 */}
           {globalHotkeyError && (
-            <div className="flex items-start gap-2 px-2.5 py-1.5 rounded-lg bg-error/10 text-error text-xs">
+            <div className="flex items-start gap-2 rounded-[8px] border border-error/35 bg-error/10 px-3 py-2 text-xs text-error">
               <AlertCircle className="w-3.5 h-3.5 flex-shrink-0 mt-0.5" />
               <span>
                 {globalHotkeyError.conflict
@@ -168,21 +263,6 @@ export function HotkeySection() {
               </span>
             </div>
           )}
-
-          {/* 全局快捷键开关 */}
-          <div className="flex items-center justify-between pt-4 border-t border-border">
-            <div className="flex items-center gap-3">
-              <Globe className="w-5 h-5 text-accent" />
-              <div>
-                <span className="font-medium text-text-primary">{t('settings.hotkeysGlobal')}</span>
-                <p className="text-xs text-text-muted mt-0.5">{t('settings.hotkeysGlobalHint')}</p>
-              </div>
-            </div>
-            <SwitchButton
-              value={hotkeys.globalEnabled ?? false}
-              onChange={(v) => setHotkeys({ ...hotkeys, globalEnabled: v })}
-            />
-          </div>
         </div>
       </DesktopOnlyWrapper>
     </section>

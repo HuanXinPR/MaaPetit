@@ -1,10 +1,10 @@
 {
   "name": "quece",
   "label": {"zh-CN": "鹊可羽蓝", "zh-TW": "鵲可羽藍", "en-US": "Quece Sky"},
-  "default": "#2b83cf",
-  "hover": "#216eb3",
+  "default": "#2563eb",
+  "hover": "#1d4ed8",
   "secondary": "#e47f8e",
-  "light": "#e4f2fc",
+  "light": "#e8f0fe",
   "lightDark": "#1a2d40",
-  "dark": {"default": "#6ec0ff", "hover": "#8fd0ff", "secondary": "#f49ca9"}
+  "dark": {"default": "#58b2fa", "hover": "#7cc4ff", "secondary": "#f49ca9", "cta": "#2f6feb", "ctaHover": "#2660d6"}
 }

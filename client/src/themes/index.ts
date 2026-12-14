@@ -49,8 +49,19 @@ const accentThemes: Record<AccentColor, AccentTheme> = {
 /** 默认强调色；配置中保存的旧预设已移除时也回到这里。 */
 const DEFAULT_ACCENT: AccentColor = 'quece';
 
+const HEX_COLOR_RE = /^#[0-9a-f]{6}$/i;
+
+export function isValidHexColor(hex: string): boolean {
+  return HEX_COLOR_RE.test(hex.trim());
+}
+
+export function sanitizeHexColor(hex: string | undefined, fallback: string): string {
+  const trimmed = hex?.trim() ?? '';
+  return HEX_COLOR_RE.test(trimmed) ? trimmed : fallback;
+}
+
 function relativeLuminance(hex: string): number {
-  if (!/^#[0-9a-f]{6}$/i.test(hex)) return 0.5;
+  if (!HEX_COLOR_RE.test(hex)) return 0.5;
   const channel = (start: number) => {
     const value = parseInt(hex.slice(start, start + 2), 16) / 255;
     return value <= 0.03928 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
@@ -64,10 +75,31 @@ function contrastRatio(a: string, b: string): number {
   return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
 }
 
-/** 白字在强调色上看不清时改用深色字，自定义强调色同样适用。 */
-function onAccentColor(hex: string): string {
-  const luminance = relativeLuminance(hex);
-  return 1.05 / (luminance + 0.05) >= 4.5 ? '#ffffff' : '#16181d';
+function apcaLuminance(hex: string): number {
+  if (!/^#[0-9a-f]{6}$/i.test(hex)) return 0.5;
+  const r = parseInt(hex.slice(1, 3), 16) / 255;
+  const g = parseInt(hex.slice(3, 5), 16) / 255;
+  const b = parseInt(hex.slice(5, 7), 16) / 255;
+  const y = 0.2126729 * r ** 2.4 + 0.7151522 * g ** 2.4 + 0.072175 * b ** 2.4;
+  return y < 0.022 ? y + (0.022 - y) ** 1.414 : y;
+}
+
+function apcaAbsContrast(textHex: string, bgHex: string): number {
+  const yt = apcaLuminance(textHex);
+  const yb = apcaLuminance(bgHex);
+  if (yb > yt) {
+    const sapc = (yb ** 0.56 - yt ** 0.57) * 1.14;
+    return sapc >= 0.1 ? (sapc - 0.027) * 100 : 0;
+  }
+  const sapc = (yb ** 0.65 - yt ** 0.62) * 1.14;
+  return sapc <= -0.1 ? Math.abs((sapc + 0.027) * 100) : 0;
+}
+
+/** 按 APCA 感知对比度为强调色底面挑选更清晰的白字或深色字（含自定义强调色）。 */
+export function onAccentColor(hex: string): string {
+  return apcaAbsContrast('#ffffff', hex) >= apcaAbsContrast('#16181d', hex)
+    ? '#ffffff'
+    : '#16181d';
 }
 
 /** 日志信息色跟随当前主题强调色，若自定义强调色在当前背景下对比度不足则回退为可读天蓝色。 */
@@ -92,27 +124,98 @@ const registeredCustomAccentNames = new Set<AccentColor>();
  * 成功、警告、错误按昼夜模式配置，信息色跟随当前模式的强调色。
  */
 const semanticColors = {
-  light: { success: '#2d7a52', warning: '#a87018', error: '#c0443d' },
-  dark: { success: '#6fd39e', warning: '#f0c875', error: '#f59891' },
+  light: {
+    success: '#047857',
+    warning: '#d97706',
+    error: '#dc2626',
+    dangerCta: '#dc2626',
+    gold: '#eab308',
+    purple: '#7c3aed',
+    radiant: '#db2777',
+    chipGoldBg: '#fef9c3',
+    chipGoldBorder: '#eab308',
+    chipGoldText: '#854d0e',
+    chipGoldQty: '#a16207',
+    chipGoldRadBg: '#fde047',
+    chipGoldRadText: '#713f12',
+    chipPurpleBg: '#f3e8ff',
+    chipPurpleBorder: '#a855f7',
+    chipPurpleText: '#6b21a8',
+    chipPurpleQty: '#7e22ce',
+    chipPurpleRadBg: '#e9d5ff',
+    chipPurpleRadText: '#581c87',
+    kbdBg: '#ffffff',
+    kbdBorder: '#cbd5e1',
+    kbdText: '#334155',
+    backdrop: 'rgba(15, 23, 42, 0.36)',
+  },
+  dark: {
+    success: '#6fd39e',
+    warning: '#f0c875',
+    error: '#f59891',
+    dangerCta: '#d13438',
+    gold: '#f0c45c',
+    purple: '#b197fc',
+    radiant: '#f58eb2',
+    chipGoldBg: 'rgba(240, 196, 92, 0.14)',
+    chipGoldBorder: 'rgba(240, 196, 92, 0.48)',
+    chipGoldText: '#f7dc8d',
+    chipGoldQty: '#f0c45c',
+    chipGoldRadBg: 'rgba(240, 196, 92, 0.24)',
+    chipGoldRadText: '#fef08a',
+    chipPurpleBg: 'rgba(177, 151, 252, 0.15)',
+    chipPurpleBorder: 'rgba(177, 151, 252, 0.48)',
+    chipPurpleText: '#dfd2ff',
+    chipPurpleQty: '#c4b5fd',
+    chipPurpleRadBg: 'rgba(177, 151, 252, 0.25)',
+    chipPurpleRadText: '#ede9fe',
+    kbdBg: '#262a33',
+    kbdBorder: '#434a5a',
+    kbdText: '#c5cbd6',
+    backdrop: 'rgba(0, 0, 0, 0.56)',
+  },
 };
+
+/** 解析主按钮 CTA 颜色（深色 Option B 优先采用独立深色 CTA 底色 + 自动对比前景）。 */
+export function resolveCtaColors(accent: AccentTheme, isDark: boolean): {
+  bg: string;
+  hover: string;
+  text: string;
+  hoverText: string;
+} {
+  const bg = sanitizeHexColor(isDark ? accent.dark?.cta ?? accent.default : accent.default, queceAccent.default);
+  const hover = sanitizeHexColor(isDark ? accent.dark?.ctaHover ?? accent.hover : accent.hover, queceAccent.hover);
+  return { bg, hover, text: onAccentColor(bg), hoverText: onAccentColor(hover) };
+}
 
 /** 当前主题状态 */
 let currentMode: ThemeMode = 'light';
 let currentAccent: AccentColor = 'quece';
 
 /**
- * 将主题配置应用到 CSS 变量
+ * 将主题配置应用到 CSS 变量（单一运行时令牌来源）
  */
 function applyCSSVariables(mode: ModeTheme, accent: AccentTheme, isDark: boolean): void {
   const root = document.documentElement;
   root.dataset.maapetitAccent = accent.name;
 
-  // 背景色
+  // 背景色（保留旧 --color-bg-* 契约，并补充设计体系语义表面令牌）
+  const bgCanvas = mode.bg.primary;
+  const bgPanel = isDark ? mode.bg.secondary : mode.bg.tertiary;
+  const bgChrome = mode.bg.chrome ?? bgPanel;
+  const bgElevated = mode.bg.elevated ?? (isDark ? mode.bg.tertiary : mode.bg.secondary);
+  const bgLog = mode.bg.log ?? bgPanel;
+
   root.style.setProperty('--color-bg-primary', mode.bg.primary);
   root.style.setProperty('--color-bg-secondary', mode.bg.secondary);
   root.style.setProperty('--color-bg-tertiary', mode.bg.tertiary);
   root.style.setProperty('--color-bg-hover', mode.bg.hover);
   root.style.setProperty('--color-bg-active', mode.bg.active);
+  root.style.setProperty('--color-bg-canvas', bgCanvas);
+  root.style.setProperty('--color-bg-panel', bgPanel);
+  root.style.setProperty('--color-bg-chrome', bgChrome);
+  root.style.setProperty('--color-bg-elevated', bgElevated);
+  root.style.setProperty('--color-log-bg', bgLog);
 
   // 文字色
   root.style.setProperty('--color-text-primary', mode.text.primary);
@@ -123,15 +226,18 @@ function applyCSSVariables(mode: ModeTheme, accent: AccentTheme, isDark: boolean
   // 边框色
   root.style.setProperty('--color-border', mode.border.default);
   root.style.setProperty('--color-border-strong', mode.border.strong);
+  root.style.setProperty('--color-border-chrome', mode.border.chrome ?? mode.border.default);
 
   // 阴影
   root.style.setProperty('--shadow-sm', mode.shadow.sm);
   root.style.setProperty('--shadow-md', mode.shadow.md);
   root.style.setProperty('--shadow-lg', mode.shadow.lg);
 
-  // 强调色（根据模式选择浅色或深色背景）
+  // 强调色（根据模式选择浅色或深色前景，并自动派生选中/CTA 表面）
   const accentColor = isDark ? accent.dark?.default ?? accent.default : accent.default;
   const accentHover = isDark ? accent.dark?.hover ?? accent.hover : accent.hover;
+  const cta = resolveCtaColors(accent, isDark);
+
   root.style.setProperty('--color-accent', accentColor);
   root.style.setProperty('--color-accent-hover', accentHover);
   root.style.setProperty('--color-accent-light', isDark ? accent.lightDark : accent.light);
@@ -140,13 +246,39 @@ function applyCSSVariables(mode: ModeTheme, accent: AccentTheme, isDark: boolean
     '--color-accent-secondary',
     (isDark ? accent.dark?.secondary : accent.secondary) ?? accentColor,
   );
+  root.style.setProperty('--color-cta-bg', cta.bg);
+  root.style.setProperty('--color-cta-hover', cta.hover);
+  root.style.setProperty('--color-cta-text', cta.text);
+  root.style.setProperty('--color-cta-hover-text', cta.hoverText);
 
-  // 语义色
+  // 语义色与稀有度徽章令牌
   const semantic = semanticColors[isDark ? 'dark' : 'light'];
   root.style.setProperty('--color-success', semantic.success);
   root.style.setProperty('--color-info', accentColor);
   root.style.setProperty('--color-warning', semantic.warning);
   root.style.setProperty('--color-error', semantic.error);
+  root.style.setProperty('--color-danger-cta', semantic.dangerCta);
+  root.style.setProperty('--color-danger-cta-text', '#ffffff');
+  root.style.setProperty('--color-gold', semantic.gold);
+  root.style.setProperty('--color-purple', semantic.purple);
+  root.style.setProperty('--color-radiant', semantic.radiant);
+  root.style.setProperty('--color-chip-gold-bg', semantic.chipGoldBg);
+  root.style.setProperty('--color-chip-gold-border', semantic.chipGoldBorder);
+  root.style.setProperty('--color-chip-gold-text', semantic.chipGoldText);
+  root.style.setProperty('--color-chip-gold-qty', semantic.chipGoldQty);
+  root.style.setProperty('--color-chip-gold-rad-bg', semantic.chipGoldRadBg);
+  root.style.setProperty('--color-chip-gold-rad-text', semantic.chipGoldRadText);
+  root.style.setProperty('--color-chip-purple-bg', semantic.chipPurpleBg);
+  root.style.setProperty('--color-chip-purple-border', semantic.chipPurpleBorder);
+  root.style.setProperty('--color-chip-purple-text', semantic.chipPurpleText);
+  root.style.setProperty('--color-chip-purple-qty', semantic.chipPurpleQty);
+  root.style.setProperty('--color-chip-purple-rad-bg', semantic.chipPurpleRadBg);
+  root.style.setProperty('--color-chip-purple-rad-text', semantic.chipPurpleRadText);
+  root.style.setProperty('--color-kbd-bg', semantic.kbdBg);
+  root.style.setProperty('--color-kbd-border', semantic.kbdBorder);
+  root.style.setProperty('--color-kbd-text', semantic.kbdText);
+  root.style.setProperty('--color-backdrop', semantic.backdrop);
+
   // Logs follow the active accent when contrast is readable, avoiding a fixed green tint.
   root.style.setProperty('--color-log-info', logInfoColor(accentColor, mode.bg.secondary, isDark));
 }
@@ -168,8 +300,9 @@ export function applyTheme(mode: ThemeMode, accent: AccentColor): void {
   currentMode = mode;
   currentAccent = accent;
 
-  // 切换 dark class
+  // 切换 dark class 并同步 color-scheme（修复 Windows WebView2 深色原生 <select> / 滚动条）
   document.documentElement.classList.toggle('dark', mode === 'dark');
+  document.documentElement.style.colorScheme = mode;
 
   // 应用 CSS 变量
   applyCSSVariables(modeTheme, accentTheme, mode === 'dark');
@@ -304,14 +437,16 @@ export type {
  */
 export function registerCustomAccent(accent: CustomAccent): void {
   const name = accent.name;
+  const fallback = accentThemes[DEFAULT_ACCENT];
+  const safeDefault = sanitizeHexColor(accent.colors?.default, fallback.default);
 
   customAccentThemes[name] = {
     name,
     label: accent.label,
-    default: accent.colors.default,
-    hover: accent.colors.hover,
-    light: accent.colors.light,
-    lightDark: accent.colors.lightDark,
+    default: safeDefault,
+    hover: sanitizeHexColor(accent.colors?.hover, safeDefault),
+    light: sanitizeHexColor(accent.colors?.light, fallback.light),
+    lightDark: sanitizeHexColor(accent.colors?.lightDark, fallback.lightDark),
   };
 
   registeredCustomAccentNames.add(name);

@@ -428,7 +428,7 @@ const collectOptionOverrides = (
   ) {
     const inputDefs =
       optionDef.type === 'hotkey' ? optionDef.hotkeys || [] : optionDef.inputs || [];
-    let overrideStr = JSON.stringify(optionDef.pipeline_override);
+    const replacements = new Map<string, PlaceholderReplacement>();
 
     for (const inputDef of inputDefs) {
       const inputName = inputDef.name;
@@ -438,68 +438,96 @@ const collectOptionOverrides = (
       // 对应 ClickKey / KeyDown 等动作的 `key` 字段（要求 int，见流水线协议）
       if (optionDef.type === 'hotkey') {
         const { primary, modifiers } = splitHotkeyCombo(inputVal);
-        const resolveKeyCode = (name: string): string => {
+        const resolveKeyCode = (name: string): number => {
           const code = name ? convertHotkeyKeyName(name, controllerType) : null;
-          return code !== null ? String(code) : '';
+          return code !== null ? code : 0;
         };
-        const placeholderValues: Record<string, string> = {
+        const placeholderValues: Record<string, number> = {
           [`{${inputName}}`]: resolveKeyCode(primary),
           [`{${inputName}.primary}`]: resolveKeyCode(primary),
           [`{${inputName}.modifier1}`]: resolveKeyCode(modifiers[0] ?? ''),
           [`{${inputName}.modifier2}`]: resolveKeyCode(modifiers[1] ?? ''),
         };
         for (const [placeholder, keyCode] of Object.entries(placeholderValues)) {
-          const escapedPlaceholder = placeholder.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-          const intVal = keyCode || '0';
-          // 优先替换带引号的占位符（去掉引号，产出裸整数），再兜底替换未加引号写法
-          overrideStr = overrideStr.replace(new RegExp(`"${escapedPlaceholder}"`, 'g'), intVal);
-          overrideStr = overrideStr.replace(new RegExp(escapedPlaceholder, 'g'), intVal);
+          replacements.set(placeholder, { exact: keyCode, embedded: String(keyCode) });
         }
         continue;
       }
 
       const pipelineType = inputDef.pipeline_type || 'string';
       const placeholder = `{${inputName}}`;
-      const escapedPlaceholder = placeholder.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const placeholderRegex = new RegExp(escapedPlaceholder, 'g');
 
       if (pipelineType === 'int') {
-        overrideStr = overrideStr.replace(
-          new RegExp(`"${escapedPlaceholder}"`, 'g'),
-          inputVal || '0',
-        );
-        overrideStr = overrideStr.replace(placeholderRegex, inputVal || '0');
+        const trimmed = String(inputVal ?? '').trim();
+        const intVal = /^-?\d+$/.test(trimmed) ? parseInt(trimmed, 10) : 0;
+        replacements.set(placeholder, { exact: intVal, embedded: String(intVal) });
       } else if (pipelineType === 'bool') {
-        const boolVal = ['true', '1', 'yes', 'y'].includes((inputVal || '').toLowerCase())
-          ? 'true'
-          : 'false';
-        overrideStr = overrideStr.replace(new RegExp(`"${escapedPlaceholder}"`, 'g'), boolVal);
-        overrideStr = overrideStr.replace(placeholderRegex, boolVal);
+        const boolVal = ['true', '1', 'yes', 'y'].includes((inputVal || '').toLowerCase());
+        replacements.set(placeholder, { exact: boolVal, embedded: String(boolVal) });
       } else {
-        // 字符串值需要 JSON 转义，避免 Windows 路径中的 '\' 破坏 JSON
         const stringVal = inputVal || '';
-        const escapedStringVal = JSON.stringify(stringVal).slice(1, -1);
-        // 优先替换被双引号包裹的完整占位符，保持 JSON 字符串结构正确
-        overrideStr = overrideStr.replace(
-          new RegExp(`"${escapedPlaceholder}"`, 'g'),
-          JSON.stringify(stringVal),
-        );
-        // 兜底替换未加引号的占位符（极少数写法）
-        overrideStr = overrideStr.replace(placeholderRegex, escapedStringVal);
+        replacements.set(placeholder, { exact: stringVal, embedded: stringVal });
       }
     }
 
-    try {
-      overrides.push(JSON.parse(overrideStr));
-    } catch (e) {
-      loggers.task.warn('解析选项覆盖失败:', {
-        errorMessage: e instanceof Error ? e.message : String(e),
-        errorStack: e instanceof Error ? e.stack : undefined,
-        overrideStr,
-      });
+    const keys = Array.from(replacements.keys()).sort((a, b) => b.length - a.length);
+    const combinedRegex = keys.length > 0 ? new RegExp(keys.map(escapeRegExp).join('|'), 'g') : null;
+    const resolved = substitutePipelinePlaceholders(
+      optionDef.pipeline_override,
+      replacements,
+      combinedRegex,
+    );
+    if (resolved && typeof resolved === 'object' && !Array.isArray(resolved)) {
+      overrides.push(resolved as Record<string, unknown>);
     }
   }
 };
+
+interface PlaceholderReplacement {
+  exact: unknown;
+  embedded: string;
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * 递归克隆并单遍替换 pipeline_override 中的占位符：
+ * - 整串匹配直接保留 int / bool / string 原始类型；
+ * - 嵌入子串通过回调单遍替换，彻底避免 String.replace 的 `$&` / `$$` / `$'` 模式注入，
+ *   也不会把前一个输入值里的 `{other}` 再次展开为后一个输入项的值。
+ */
+function substitutePipelinePlaceholders(
+  node: unknown,
+  replacements: Map<string, PlaceholderReplacement>,
+  combinedRegex: RegExp | null,
+): unknown {
+  if (typeof node === 'string') {
+    const exactMatch = replacements.get(node);
+    if (exactMatch !== undefined) {
+      return exactMatch.exact;
+    }
+    if (!combinedRegex) {
+      return node;
+    }
+    return node.replace(combinedRegex, (token) => replacements.get(token)?.embedded ?? token);
+  }
+  if (Array.isArray(node)) {
+    return node.map((item) => substitutePipelinePlaceholders(item, replacements, combinedRegex));
+  }
+  if (node && typeof node === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
+      const nextKey = combinedRegex
+        ? key.replace(combinedRegex, (token) => replacements.get(token)?.embedded ?? token)
+        : key;
+      out[nextKey] = substitutePipelinePlaceholders(value, replacements, combinedRegex);
+    }
+    return out;
+  }
+  return node;
+}
 
 /**
  * 为单个任务生成 pipeline override JSON

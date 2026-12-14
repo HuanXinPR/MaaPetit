@@ -8,6 +8,7 @@ import { useAppStore } from '@/stores/appStore';
 import { isTauri } from '@/utils/paths';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { primaryButton, secondaryButton, Segmented } from '@/components/ui/FeaturePage';
+import { SelectDropdown } from '@/components/ui/SelectDropdown';
 import { SwitchTrack } from '@/components/ui/SwitchTrack';
 import { SKETCH_CHESTS } from '@/services/scoring/wardrobeBrowserData';
 import {
@@ -68,21 +69,29 @@ function NumberField({ label, value, min, max, step = 1, onChange }: {
     }} /></Field>;
 }
 
-function CheckpointEditor({ value, known, map, fallback, onChange }: {
-  value?: Checkpoint; known: Checkpoint[]; map: string; fallback: { x: number; y: number }; onChange: (value?: Checkpoint) => void;
+function CheckpointEditor({ value, known, map, fallback, disabled = false, onChange }: {
+  value?: Checkpoint; known: Checkpoint[]; map: string; fallback: { x: number; y: number }; disabled?: boolean; onChange: (value?: Checkpoint) => void;
 }) {
   const custom = value && !known.some((item) => item.name === value.name);
   return <div className="space-y-2">
-    <select className={field} value={custom ? '__custom' : value?.name ?? ''} onChange={(event) => {
-      const name = event.target.value;
-      if (!name) return onChange(undefined);
-      if (name === '__custom') return onChange({ name: '', province: '', region: '', ...fallback });
-      onChange(known.find((item) => item.name === name));
-    }}>
-      <option value="">不传送</option>
-      {known.map((item) => <option key={item.name} value={item.name}>{item.name}</option>)}
-      <option value="__custom">其他传送点…</option>
-    </select>
+    <SelectDropdown
+      align="start"
+      ariaLabel="传送点"
+      disabled={disabled}
+      value={custom ? '__custom' : value?.name ?? ''}
+      onChange={(name) => {
+        if (!name) return onChange(undefined);
+        if (name === '__custom') return onChange({ name: '', province: '', region: '', ...fallback });
+        onChange(known.find((item) => item.name === name));
+      }}
+      triggerClassName="!h-8 text-xs"
+      minMenuWidth={180}
+      options={[
+        { value: '', label: '不传送' },
+        ...known.map((item) => ({ value: item.name, label: item.name })),
+        { value: '__custom', label: '其他传送点…' },
+      ]}
+    />
     {custom && <div className="grid grid-cols-2 gap-2 rounded-lg bg-bg-tertiary p-2">
       <div className="col-span-2"><Field label="传送点名称（与游戏一致）"><input className={field} value={value.name} onChange={(event) => onChange({ ...value, name: event.target.value })} /></Field></div>
       <Field label="大区"><input className={field} value={value.province} placeholder={map === 'home' ? '家园' : '如 奇迹大陆'} onChange={(event) => onChange({ ...value, province: event.target.value })} /></Field>
@@ -123,18 +132,14 @@ function PointInspector({ point, index, known, map, readOnly, onChange, onRemove
       <NumberField label="最多抛竿" value={Number(params.cast_count ?? 3)} min={1} max={20} onChange={(value) => set('cast_count', value)} />
       <NumberField label="水面朝向（°）" value={Number(params.facing_heading ?? 0)} min={0} max={359} onChange={(value) => set('facing_heading', value)} />
     </div>}
-    {action === 'macro' && <Field label="连招"><select className={field} value={String(params.id ?? '')} onChange={(event) => set('id', event.target.value)}>
-      {MACROS.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
-    </select></Field>}
+    {action === 'macro' && <Field label="连招"><SelectDropdown align="start" ariaLabel="连招" disabled={readOnly} value={String(params.id ?? '')} onChange={(val) => set('id', val)} triggerClassName="!h-8 text-xs" minMenuWidth={160} options={MACROS.map(([id, label]) => ({ value: id, label }))} /></Field>}
     {action === 'key' && <div className="grid grid-cols-2 gap-2">
-      <div className="col-span-2"><Field label="按键"><select className={field} value={String(params.key ?? '')} onChange={(event) => set('key', event.target.value)}>
-        {ROUTE_KEYS.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
-      </select></Field></div>
+      <div className="col-span-2"><Field label="按键"><SelectDropdown align="start" ariaLabel="按键" disabled={readOnly} value={String(params.key ?? '')} onChange={(val) => set('key', val)} triggerClassName="!h-8 text-xs" minMenuWidth={160} options={ROUTE_KEYS.map(([id, label]) => ({ value: id, label }))} /></Field></div>
       <NumberField label="按住秒数" value={Number(params.hold ?? 0.1)} min={0} max={10} step={0.1} onChange={(value) => set('hold', value)} />
       <NumberField label="次数" value={Number(params.times ?? 1)} min={1} max={50} onChange={(value) => set('times', Math.round(value))} />
     </div>}
     {action === 'teleport' && <Field label="传送到">
-      <CheckpointEditor value={params.checkpoint as Checkpoint | undefined} known={known} map={map} fallback={point}
+      <CheckpointEditor value={params.checkpoint as Checkpoint | undefined} known={known} map={map} fallback={point} disabled={readOnly}
         onChange={(value) => set('checkpoint', value)} />
     </Field>}
     <div className="grid grid-cols-2 gap-2">
@@ -448,8 +453,8 @@ export function RouteEditorPage({ onClose }: { onClose: () => void }) {
               <span className="block truncate text-xs font-medium">{item.title || item.id}</span>
               <span className="block text-[11px] text-text-muted">{maps.find((value) => value.id === item.map)?.title} · {item.points} 点</span>
             </button>
-            <button onClick={() => void revealItemInDir(item.path)} title="打开所在文件夹" className="hidden p-1.5 text-text-muted hover:text-text-primary group-hover:block"><FolderOpen className="h-3.5 w-3.5" /></button>
-            <button onClick={() => setPendingDelete(item)} title="删除"className="hidden p-1.5 pr-2 text-text-muted hover:text-error group-hover:block"><Trash2 className="h-3.5 w-3.5" /></button>
+            <button onClick={() => void revealItemInDir(item.path)} title="打开所在文件夹" className="hidden p-1.5 text-text-muted hover:text-text-primary group-hover:block [@media(any-hover:none)]:block"><FolderOpen className="h-3.5 w-3.5" /></button>
+            <button onClick={() => setPendingDelete(item)} title="删除" className="hidden p-1.5 pr-2 text-text-muted hover:text-error group-hover:block [@media(any-hover:none)]:block"><Trash2 className="h-3.5 w-3.5" /></button>
           </div>)}
           <button onClick={() => setShowBuiltin(!showBuiltin)} className="mt-2 flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs text-text-secondary hover:bg-bg-hover">
             内置路线（参考）<span className="tabular-nums text-text-muted">{routes.builtin.length}</span>
@@ -525,14 +530,22 @@ export function RouteEditorPage({ onClose }: { onClose: () => void }) {
             <button onClick={discardRecording} className={secondaryButton}><X className="h-3.5 w-3.5" />放弃</button>
             <button onClick={keepRecording} className={primaryButton}><Check className="h-3.5 w-3.5" />{route && !readOnly && route.map === finished.map && route.points.length ? '接到路线后面' : '保存为路线'}</button>
           </div> : <div className="flex items-center gap-2 rounded-2xl border border-border bg-bg-secondary/95 px-3 py-2 shadow-lg">
-            <select aria-label="录制地图" value={route?.map ?? recordMap} disabled={Boolean(route?.points.length)} onChange={(event) => {
-              setRecordMap(event.target.value);
-              if (route && !route.points.length) setRoute({ ...route, map: event.target.value });
-            }} className="rounded-lg border border-border bg-bg-primary px-2 py-1.5 text-xs outline-none">
-              {maps.map((item) => <option key={item.id} value={item.id}>{item.title}</option>)}
-            </select>
+            <SelectDropdown
+              align="start"
+              ariaLabel="录制地图"
+              value={route?.map ?? recordMap}
+              disabled={Boolean(route?.points.length)}
+              onChange={(val) => {
+                setRecordMap(val);
+                if (route && !route.points.length) setRoute({ ...route, map: val });
+              }}
+              className="min-w-[128px]"
+              triggerClassName="!h-8 text-xs"
+              minMenuWidth={160}
+              options={maps.map((item) => ({ value: item.id, label: item.title }))}
+            />
             <button onClick={() => void startRecording(route?.map ?? recordMap)} className="inline-flex items-center gap-2 rounded-lg bg-error px-3.5 py-1.5 text-xs font-medium text-white hover:opacity-90">
-              <span className="h-2 w-2 rounded-full bg-white" />开始录制
+              <span className="h-2 w-2 rounded-full bg-current" />开始录制
             </button>
           </div>}
         </div>
@@ -588,7 +601,7 @@ export function RouteEditorPage({ onClose }: { onClose: () => void }) {
                 <span className="h-2 w-2 shrink-0 rounded-full border border-border" style={item.action ? { background: actionMeta(item.action).color, borderColor: 'transparent' } : undefined} />
                 <span className={clsx('truncate', !item.action && 'text-text-secondary')}>{pointLabel(item)}{item.jump && <span className="ml-1 text-warning">· 跳跃</span>}</span>
               </button>
-              {!readOnly && <span className="hidden pr-1 group-hover:flex">
+              {!readOnly && <span className="hidden pr-1 group-hover:flex [@media(any-hover:none)]:flex">
                 <button onClick={() => movePoint(index, -1)} title="上移" className="rounded p-1 text-text-muted hover:text-text-primary"><ArrowUp className="h-3 w-3" /></button>
                 <button onClick={() => movePoint(index, 1)} title="下移" className="rounded p-1 text-text-muted hover:text-text-primary"><ArrowDown className="h-3 w-3" /></button>
               </span>}

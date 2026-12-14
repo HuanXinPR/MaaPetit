@@ -12,6 +12,9 @@ export interface ModeTheme {
     tertiary: string;
     hover: string;
     active: string;
+    chrome?: string;
+    elevated?: string;
+    log?: string;
   };
   text: {
     primary: string;
@@ -22,6 +25,7 @@ export interface ModeTheme {
   border: {
     default: string;
     strong: string;
+    chrome?: string;
   };
   shadow: {
     sm: string;
@@ -45,7 +49,7 @@ export interface AccentTheme {
   light: string; // 浅色模式下的背景色
   lightDark: string; // 深色模式下的背景色
   /** 深色模式的强调色前景；缺省时沿用 default / hover。 */
-  dark?: { default: string; hover: string; secondary?: string };
+  dark?: { default: string; hover: string; secondary?: string; cta?: string; ctaHover?: string };
   /** 辅助色，与强调色搭配使用的点缀。缺省时沿用强调色。 */
   secondary?: string;
 }

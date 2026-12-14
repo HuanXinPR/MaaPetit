@@ -14,57 +14,275 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    name: Detect changed paths
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      python: ${{ steps.changes.outputs.python }}
+      client: ${{ steps.changes.outputs.client }}
+      rust: ${{ steps.changes.outputs.rust }}
+      docs: ${{ steps.changes.outputs.docs }}
+      github_yaml: ${{ steps.changes.outputs.github_yaml }}
+    steps:
+      # Pull requests use the files API. Only push comparisons need Git history.
+      - uses: actions/checkout@v6
+        if: github.event_name == 'push'
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - uses: dorny/paths-filter@v3
+        id: changes
+        with:
+          filters: |
+            python:
+              - 'src/**'
+              - 'tests/**'
+              - 'scripts/**'
+              - '.github/scripts/**'
+              - 'tasks/**'
+              - 'options/**'
+              - 'resource/**'
+              - 'ai/**'
+              - 'build/**'
+              - 'changelog.d/**'
+              - 'interface.json'
+              - '.python-version'
+              - 'pyproject.toml'
+              - 'uv.lock'
+              - 'CHANGELOG.md'
+              - 'client/src/utils/cuisineRecipes.ts'
+              - 'client/src/utils/cuisineRecipesEn.ts'
+              - 'client/package.json'
+              - 'client/src-tauri/Cargo.toml'
+              - 'client/src-tauri/crates/**/Cargo.toml'
+              - 'client/src-tauri/Cargo.lock'
+              - 'client/src-tauri/tauri.conf.json'
+              - '.github/workflows/ci.yml'
+            client:
+              - 'client/src/**'
+              - 'client/public/**'
+              - 'client/index.html'
+              - 'client/package.json'
+              - 'client/pnpm-lock.yaml'
+              - 'client/tsconfig*.json'
+              - 'client/vite.config.*'
+              - '.node-version'
+              - '.github/workflows/ci.yml'
+            rust:
+              - 'client/package.json'
+              - 'client/src-tauri/**'
+              - 'rust-toolchain.toml'
+              - 'build/update-mirrors.json'
+              - 'resource/data/diagnostic_images.json'
+              - 'client/src/data/aggregatorWikiIcons.json'
+              - '.github/workflows/ci.yml'
+            docs:
+              - 'docs/**'
+              - 'ai/**'
+              - 'licenses/**'
+              - 'changelog.d/**'
+              - 'README.md'
+              - 'README.en.md'
+              - 'CHANGELOG.md'
+              - 'LICENSE'
+              - 'THIRD_PARTY_NOTICES.md'
+              - 'src/maapetit/mcp.py'
+              - 'tests/test_docs_and_mcp.py'
+              - '.github/workflows/ci.yml'
+            github_yaml:
+              - '.github/**/*.yml'
+              - '.github/**/*.yaml'
+
+  preflight:
+    name: Preflight & Manifest Checks
+    needs: changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+      - name: Verify source manifests & model hashes
+        run: uv run --no-project python scripts/release.py check
+      - name: Validate .github YAML files
+        if: needs.changes.outputs.github_yaml == 'true'
+        run: |
+          uv run --no-project --with pyyaml python - <<'PY'
+          import pathlib, yaml
+          for p in sorted(pathlib.Path(".github").rglob("*.y*ml")):
+              if p.suffix.lower() not in (".yml", ".yaml"):
+                  continue
+              data = yaml.safe_load(p.read_text(encoding="utf-8"))
+              assert isinstance(data, dict), f"{p}: top-level YAML must be a mapping"
+              if p.parent.name == "ISSUE_TEMPLATE" and p.name != "config.yml":
+                  for req in ("name", "description", "body"):
+                      assert data.get(req), f"{p}: missing required Issue Form field '{req}'"
+              print(f"YAML OK: {p}")
+          PY
+      - name: Run lightweight docs & MCP tests
+        if: needs.changes.outputs.docs == 'true'
+        run: PYTHONPATH=src uv run --no-project --with pytest pytest tests/test_docs_and_mcp.py -v
+
   python-checks:
     name: Python & Manifest Checks
+    needs: changes
+    if: needs.changes.outputs.python == 'true'
     runs-on: windows-2022
     timeout-minutes: 15
     env:
       PYTHONUTF8: '1'
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
         with:
-          python-version: '3.12.10'
-          cache: pip
-          cache-dependency-path: requirements.txt
-      - name: Verify source manifests & model hashes
-        run: python scripts/release.py check
-      - name: Install pinned test vision dependencies
-        shell: pwsh
-        run: |
-          $req = Get-Content requirements.txt | Where-Object { $_ -match '^(numpy|opencv-python)==' }
-          $pkgs = $req | ForEach-Object { $_ -replace '^opencv-python==', 'opencv-python-headless==' }
-          if (-not $pkgs) { throw 'Failed to parse numpy/opencv-python versions from requirements.txt' }
-          python -m pip install --upgrade pip
-          python -m pip install @pkgs
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - name: Sync locked Python environment
+        run: uv sync --frozen
+      - name: Run ty type check
+        run: uv run --frozen ty check
       - name: Run Python unit tests
-        run: python -m unittest discover -s tests -p "test_*.py" -v
+        run: uv run --frozen pytest -n auto --dist worksteal --durations=20 -v
 
   client-checks:
     name: Client Typecheck & Build
+    needs: changes
+    if: needs.changes.outputs.client == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     defaults:
       run:
         working-directory: client
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: client/package.json
+      - uses: actions/setup-node@v6
         with:
           node-version-file: .node-version
-      - name: Install pinned pnpm
-        id: pnpm
-        run: |
-          version=$(node -p "const pm = require('./package.json').packageManager || ''; const m = pm.match(/^pnpm@(\d+\.\d+\.\d+)/); if (!m) process.exit(1); m[1]")
-          npm install --global "pnpm@${version}"
-          echo "store=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@v4
-        with:
-          path: ${{ steps.pnpm.outputs.store }}
-          key: ${{ runner.os }}-pnpm-store-${{ hashFiles('client/pnpm-lock.yaml') }}
-          restore-keys: |
-            ${{ runner.os }}-pnpm-store-
+          cache: pnpm
+          cache-dependency-path: client/pnpm-lock.yaml
       - name: Install client dependencies
         run: pnpm install --frozen-lockfile
       - name: Typecheck and build frontend
         run: pnpm run build
+      - name: Run frontend unit tests
+        run: pnpm test
+
+  rust-checks:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Rust Check & Unit Tests
+            mode: test
+            cache: v2-rust-ci
+          - name: Rust Clippy
+            mode: clippy
+            cache: v2-rust-clippy
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: windows-2022
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: client/src-tauri
+    env:
+      CARGO_INCREMENTAL: '0'
+      # Test inherits dev. Keep debug assertions, omit debug symbols from the CI cache.
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Exclude Rust build dirs from Windows Defender
+        shell: pwsh
+        run: |
+          try {
+            $paths = @(
+              $env:GITHUB_WORKSPACE,
+              (Join-Path $env:USERPROFILE '.cargo')
+            ) | Where-Object { $_ }
+            foreach ($p in $paths) {
+              Add-MpPreference -ExclusionPath $p -ErrorAction SilentlyContinue
+            }
+          } catch {
+            Write-Warning "Skipping Windows Defender exclusion: $_"
+          }
+      - name: Install pinned Rust toolchain
+        shell: pwsh
+        run: |
+          # Both build scripts watch dist. Create the CI placeholder before Cargo fingerprints it.
+          if (!(Test-Path ../dist/index.html)) {
+            New-Item -ItemType File -Path ../dist/index.html -Force | Out-Null
+          }
+          rustup show
+          # Use the pinned toolchain's LLD for CI executables only. Set it before
+          # rust-cache so the linker participates in the compilation cache key.
+          if ('${{ matrix.mode }}' -eq 'test') {
+            'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=rust-lld' >> $env:GITHUB_ENV
+          }
+      - name: Restore Rust compilation cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: client/src-tauri
+          prefix-key: ${{ matrix.cache }}
+          cache-on-failure: false
+      - name: Lint Rust workspace and all targets (locked)
+        if: matrix.mode == 'clippy'
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # Build normal binaries and test harnesses together so cargo test can reuse them.
+      - name: Build Rust workspace and all test targets (locked)
+        if: matrix.mode == 'test'
+        run: cargo build --workspace --all-targets --locked
+      - name: Run Rust workspace unit tests (locked)
+        if: matrix.mode == 'test'
+        run: cargo test --workspace --locked
+
+  ci-gate:
+    name: CI Gate
+    needs: [changes, preflight, python-checks, client-checks, rust-checks]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify all required CI jobs passed
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          PREFLIGHT_RESULT: ${{ needs.preflight.result }}
+          PYTHON_REQUIRED: ${{ needs.changes.outputs.python }}
+          CLIENT_REQUIRED: ${{ needs.changes.outputs.client }}
+          RUST_REQUIRED: ${{ needs.changes.outputs.rust }}
+          PYTHON_RESULT: ${{ needs.python-checks.result }}
+          CLIENT_RESULT: ${{ needs.client-checks.result }}
+          RUST_RESULT: ${{ needs.rust-checks.result }}
+        run: |
+          echo "preflight=$PREFLIGHT_RESULT python=$PYTHON_RESULT client=$CLIENT_RESULT rust=$RUST_RESULT"
+          if [ "$CHANGES_RESULT" != "success" ] || [ "$PREFLIGHT_RESULT" != "success" ]; then
+            echo "::error::Change detection ($CHANGES_RESULT) or preflight ($PREFLIGHT_RESULT) failed"
+            exit 1
+          fi
+          check_job() {
+            local name=$1 required=$2 result=$3
+            if [[ "$result" == success || ( "$required" == false && "$result" == skipped ) ]]; then
+              return 0
+            fi
+            echo "::error::Job $name ended with result '$result' (required=$required)"
+            exit 1
+          }
+          check_job python-checks "$PYTHON_REQUIRED" "$PYTHON_RESULT"
+          check_job client-checks "$CLIENT_REQUIRED" "$CLIENT_RESULT"
+          check_job rust-checks "$RUST_REQUIRED" "$RUST_RESULT"

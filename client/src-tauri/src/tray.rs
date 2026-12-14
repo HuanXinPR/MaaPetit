@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Mutex, OnceLock,
@@ -118,38 +119,35 @@ pub fn handle_close_requested(app: &AppHandle) -> bool {
     }
 }
 
-/// 更新托盘图标
-/// icon_path: 图标文件的相对路径（相对于 exe 目录）
-pub fn update_tray_icon(icon_path: &str) -> Result<(), String> {
-    // 路径安全校验：禁止路径遍历
+/// 解析并校验托盘图标路径：允许 `exe_dir` 内的相对/绝对路径及符号链接挂载的子目录，
+/// 禁止 `..` 与越界路径。
+fn resolve_tray_icon_path(exe_dir: &Path, icon_path: &str) -> Result<PathBuf, String> {
     if icon_path.contains("..") {
         return Err("Invalid icon path: path traversal not allowed".to_string());
     }
 
-    // 获取 exe 目录
-    let exe_dir = std::env::current_exe()
-        .map_err(|e| format!("Failed to get exe path: {}", e))?
-        .parent()
-        .ok_or("Failed to get exe directory")?
-        .to_path_buf();
+    let normalized_exe_dir =
+        maapetit_core::commands::utils::normalize_path(&exe_dir.to_string_lossy());
+    let normalized_path = maapetit_core::commands::utils::normalize_path(
+        &normalized_exe_dir.join(icon_path).to_string_lossy(),
+    );
 
-    let full_path = exe_dir.join(icon_path);
-
-    // 校验最终路径是否在 exe 目录内
-    let canonical_path = full_path
-        .canonicalize()
-        .map_err(|e| format!("Failed to resolve icon path: {}", e))?;
-    let canonical_exe_dir = exe_dir
-        .canonicalize()
-        .map_err(|e| format!("Failed to resolve exe directory: {}", e))?;
-
-    if !canonical_path.starts_with(&canonical_exe_dir) {
+    if !normalized_path.starts_with(&normalized_exe_dir) {
         return Err("Invalid icon path: must be within application directory".to_string());
     }
 
+    Ok(normalized_path)
+}
+
+/// 更新托盘图标
+/// icon_path: 图标文件的相对或绝对路径（必须在程序目录内）
+pub fn update_tray_icon(icon_path: &str) -> Result<(), String> {
+    let exe_dir = maapetit_core::commands::utils::get_exe_directory()?;
+    let resolved_path = resolve_tray_icon_path(&exe_dir, icon_path)?;
+
     // 读取图标文件
-    let icon_data = std::fs::read(&canonical_path)
-        .map_err(|e| format!("Failed to read icon file {:?}: {}", canonical_path, e))?;
+    let icon_data = std::fs::read(&resolved_path)
+        .map_err(|e| format!("Failed to read icon file {:?}: {}", resolved_path, e))?;
 
     // 创建图标
     let icon = Image::from_bytes(&icon_data).map_err(|e| format!("Failed to parse icon: {}", e))?;
@@ -218,5 +216,78 @@ pub fn update_tray_menu(
         Ok(())
     } else {
         Err("Tray icon not initialized".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_tray_icon_path;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "maapetit_tray_test_{}_{}_{}",
+            label,
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn allows_relative_and_absolute_paths_within_exe_dir() {
+        let exe_dir = make_temp_dir("within");
+        let icon = exe_dir.join("resource").join("icon.png");
+        fs::create_dir_all(icon.parent().unwrap()).unwrap();
+        fs::write(&icon, b"png").unwrap();
+
+        assert_eq!(
+            resolve_tray_icon_path(&exe_dir, "resource/icon.png").unwrap(),
+            icon
+        );
+        assert_eq!(
+            resolve_tray_icon_path(&exe_dir, &icon.to_string_lossy()).unwrap(),
+            icon
+        );
+
+        let _ = fs::remove_dir_all(&exe_dir);
+    }
+
+    #[test]
+    fn rejects_traversal_and_external_paths() {
+        let exe_dir = make_temp_dir("reject");
+        let outside = make_temp_dir("outside");
+        let outside_icon = outside.join("icon.png");
+
+        assert!(resolve_tray_icon_path(&exe_dir, "../outside/icon.png").is_err());
+        assert!(resolve_tray_icon_path(&exe_dir, &outside_icon.to_string_lossy()).is_err());
+
+        let _ = fs::remove_dir_all(&exe_dir);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn allows_symlinked_resource_dir_inside_exe_dir() {
+        let exe_dir = make_temp_dir("symlink_exe");
+        let target_res = make_temp_dir("symlink_target");
+        let target_icon = target_res.join("icon.png");
+        fs::write(&target_icon, b"png").unwrap();
+
+        std::os::unix::fs::symlink(&target_res, exe_dir.join("resource")).unwrap();
+        let resolved =
+            resolve_tray_icon_path(&exe_dir, &exe_dir.join("resource/icon.png").to_string_lossy())
+                .unwrap();
+        assert_eq!(fs::read(&resolved).unwrap(), b"png");
+
+        let _ = fs::remove_dir_all(&exe_dir);
+        let _ = fs::remove_dir_all(&target_res);
     }
 }

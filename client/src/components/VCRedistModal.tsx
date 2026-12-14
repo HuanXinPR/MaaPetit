@@ -1,6 +1,6 @@
 import { useState, useCallback, useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
-import { X, AlertTriangle, Loader2, CheckCircle, XCircle } from 'lucide-react';
+import { AlertTriangle, Loader2, CheckCircle, XCircle } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCacheDir, joinPath } from '@/utils/paths';
@@ -8,24 +8,25 @@ import { loggers } from '@/utils/logger';
 import { formatSize, formatSpeed } from './UpdateInfoCard';
 
 const log = loggers.app;
+const VCREDIST_MANUAL_URL = 'https://aka.ms/vc14/vc_redist.x64.exe';
 
-// 根据架构获取 VC++ 运行库下载地址和文件名
+// 根据架构获取最新 v14 VC++ 运行库下载地址和文件名（对应 MSVC 2015–2026）
 function getVCRedistInfo(architecture: string): { url: string; filename: string } {
   switch (architecture) {
     case 'x86':
       return {
-        url: 'https://aka.ms/vs/17/release/vc_redist.x86.exe',
+        url: 'https://aka.ms/vc14/vc_redist.x86.exe',
         filename: 'vc_redist.x86.exe',
       };
     case 'aarch64':
       return {
-        url: 'https://aka.ms/vs/17/release/vc_redist.arm64.exe',
+        url: 'https://aka.ms/vc14/vc_redist.arm64.exe',
         filename: 'vc_redist.arm64.exe',
       };
     case 'x86_64':
     default:
       return {
-        url: 'https://aka.ms/vs/17/release/vc_redist.x64.exe',
+        url: 'https://aka.ms/vc14/vc_redist.x64.exe',
         filename: 'vc_redist.x64.exe',
       };
   }
@@ -50,13 +51,18 @@ export function VCRedistModal({ show, onClose }: VCRedistModalProps) {
   const { t } = useTranslation();
   const [status, setStatus] = useState<Status>('downloading');
   const [downloadProgress, setDownloadProgress] = useState<DownloadProgress | null>(null);
+  const [filename, setFilename] = useState('vc_redist.x64.exe');
+  const [manualUrl, setManualUrl] = useState(VCREDIST_MANUAL_URL);
   const [error, setError] = useState<string | null>(null);
 
   const currentSessionId = useRef<number | null>(null);
   const hasStarted = useRef(false);
+  const isRunningRef = useRef(false);
 
   // 自动执行流程
   const runAutoProcess = useCallback(async () => {
+    if (isRunningRef.current) return;
+    isRunningRef.current = true;
     try {
       // 1. 下载
       setStatus('downloading');
@@ -66,6 +72,8 @@ export function VCRedistModal({ show, onClose }: VCRedistModalProps) {
       // 获取系统架构并选择对应的下载地址
       const architecture = await invoke<string>('get_arch');
       const { url: vcredistUrl, filename: vcredistFilename } = getVCRedistInfo(architecture);
+      setFilename(vcredistFilename);
+      setManualUrl(vcredistUrl);
       log.info(`系统架构: ${architecture}, 下载: ${vcredistFilename}`);
 
       const cacheDir = await getCacheDir();
@@ -106,44 +114,65 @@ export function VCRedistModal({ show, onClose }: VCRedistModalProps) {
       log.error('VC++ 运行库安装流程失败:', err);
       setStatus('download_failed');
       setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      isRunningRef.current = false;
     }
   }, [t]);
+
+  const statusRef = useRef(status);
+  statusRef.current = status;
 
   // 监听下载进度
   useEffect(() => {
     if (!show) return;
 
+    let disposed = false;
     let unlisten: (() => void) | null = null;
 
     const setupListener = async () => {
-      unlisten = await listen<DownloadProgress>('download-progress', (event) => {
-        if (
-          currentSessionId.current !== null &&
-          event.payload.session_id !== currentSessionId.current
-        ) {
-          return;
+      try {
+        const fn = await listen<DownloadProgress>('download-progress', (event) => {
+          if (disposed) return;
+          if (
+            currentSessionId.current !== null &&
+            event.payload.session_id !== currentSessionId.current
+          ) {
+            return;
+          }
+          if (currentSessionId.current === null && statusRef.current === 'downloading') {
+            currentSessionId.current = event.payload.session_id;
+          }
+          setDownloadProgress(event.payload);
+        });
+        if (disposed) {
+          fn();
+        } else {
+          unlisten = fn;
         }
-        if (currentSessionId.current === null && status === 'downloading') {
-          currentSessionId.current = event.payload.session_id;
-        }
-        setDownloadProgress(event.payload);
-      });
-    };
-
-    setupListener();
-
-    return () => {
-      if (unlisten) {
-        unlisten();
+      } catch {
+        // Ignore in non-Tauri preview
       }
     };
-  }, [show, status]);
+
+    void setupListener();
+
+    return () => {
+      disposed = true;
+      if (unlisten) {
+        try {
+          unlisten();
+        } catch {
+          // Ignore unlisten errors in mock/non-Tauri environments
+        }
+      }
+    };
+  }, [show]);
 
   // 弹窗显示时自动开始流程
   useEffect(() => {
     if (show && !hasStarted.current) {
       hasStarted.current = true;
-      runAutoProcess();
+      void runAutoProcess();
     }
   }, [show, runAutoProcess]);
 
@@ -159,153 +188,141 @@ export function VCRedistModal({ show, onClose }: VCRedistModalProps) {
 
   const isProcessing = status === 'downloading' || status === 'installing' || status === 'retrying';
   const canClose = !isProcessing;
+  const pct = downloadProgress ? Math.max(0, Math.min(100, Math.round(downloadProgress.progress))) : null;
+
+  const handleManualDownload = () => {
+    void import('@tauri-apps/plugin-opener')
+      .then(({ openUrl }) => openUrl(manualUrl))
+      .catch(() => {
+        window.open(manualUrl, '_blank', 'noopener,noreferrer');
+      });
+  };
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm animate-in fade-in duration-200"
-      onClick={canClose ? onClose : undefined}
+      data-mp-blocking-modal="true"
+      className="fixed inset-x-0 bottom-0 top-[var(--mp-titlebar-height,0px)] z-50 flex items-center justify-center bg-bg-panel p-6 sm:p-10"
     >
-      <div
-        className="mxu-overlay-surface w-full max-w-md mx-4 bg-bg-secondary rounded-xl shadow-2xl border border-border overflow-hidden animate-in zoom-in-95 duration-200"
-        onClick={(e) => e.stopPropagation()}
-      >
-        {/* 标题栏 */}
-        <div className="flex items-center justify-between px-4 py-3 bg-bg-tertiary border-b border-border">
-          <div className="flex items-center gap-2">
-            <AlertTriangle className="w-5 h-5 text-warning" />
-            <span className="text-sm font-medium text-text-primary">
-              {t('vcredist.title', '缺少运行库')}
-            </span>
-          </div>
-          {canClose && (
-            <button
-              onClick={onClose}
-              className="p-1.5 rounded-lg hover:bg-bg-hover transition-colors"
-            >
-              <X className="w-4 h-4 text-text-muted" />
-            </button>
+      <div className="w-full max-w-[480px] flex flex-col gap-4">
+        <span className="text-xs font-semibold text-error">缺少运行库</span>
+        <h1 className="text-2xl font-semibold leading-8 text-text-primary">
+          {t('vcredist.title', '缺少运行库或版本过旧')}
+        </h1>
+        <p className="text-sm leading-[22px] text-text-secondary">
+          {t(
+            'vcredist.description',
+            'MaaFramework 需要最新版本的 Microsoft Visual C++ 运行库才能正常工作。',
           )}
-        </div>
+        </p>
 
-        {/* 内容区 */}
-        <div className="p-4 space-y-4">
-          {/* 说明文字 */}
-          <div className="text-sm text-text-secondary">
-            <p>
-              {t(
-                'vcredist.description',
-                'MaaFramework 需要 Microsoft Visual C++ 运行库才能正常工作。',
-              )}
+        {/* 下载中 / 安装中 / 重试加载 */}
+        {status === 'downloading' && (
+          <div className="space-y-2 max-w-[460px]">
+            <div className="flex items-center justify-between gap-2 text-xs text-text-secondary tabular-nums">
+              <span className="inline-flex items-center gap-1.5">
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-accent shrink-0" />
+                <span>
+                  正在下载 {filename}
+                  {downloadProgress
+                    ? ` · ${formatSize(downloadProgress.downloaded_size)} / ${formatSize(downloadProgress.total_size)} (${formatSpeed(downloadProgress.speed)})`
+                    : ''}
+                </span>
+              </span>
+              {pct !== null && <span className="font-semibold text-text-primary">{pct}%</span>}
+            </div>
+            <div className="h-1.5 rounded-full bg-bg-secondary border border-border overflow-hidden">
+              <div
+                className="h-full bg-accent rounded-full transition-all duration-300"
+                style={{ width: `${pct ?? 18}%` }}
+              />
+            </div>
+            <p className="text-xs text-text-muted">
+              若下载受阻，可点击下方按钮手动重试或前往微软官方页面获取。
             </p>
           </div>
+        )}
 
-          {/* 下载中 */}
-          {status === 'downloading' && (
-            <div className="space-y-3">
-              <div className="flex items-center gap-2 text-sm text-text-primary">
-                <Loader2 className="w-4 h-4 animate-spin text-accent" />
-                <span>{t('vcredist.downloading', '正在下载运行库...')}</span>
-              </div>
-              {downloadProgress && (
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between text-xs text-text-muted">
-                    <span>
-                      {formatSize(downloadProgress.downloaded_size)} /{' '}
-                      {formatSize(downloadProgress.total_size)}
-                    </span>
-                    <span>{formatSpeed(downloadProgress.speed)}</span>
-                  </div>
-                  <div className="h-2 bg-bg-tertiary rounded-full overflow-hidden">
-                    <div
-                      className="h-full bg-accent transition-all duration-300"
-                      style={{ width: `${downloadProgress.progress}%` }}
-                    />
-                  </div>
-                </div>
-              )}
+        {status === 'installing' && (
+          <div className="flex items-center gap-2 text-sm text-text-primary">
+            <Loader2 className="w-4 h-4 animate-spin text-accent shrink-0" />
+            <span>
+              {t('vcredist.waitingInstall', '正在等待安装完成，请在弹出的安装程序中完成安装...')}
+            </span>
+          </div>
+        )}
+
+        {status === 'retrying' && (
+          <div className="flex items-center gap-2 text-sm text-text-primary">
+            <Loader2 className="w-4 h-4 animate-spin text-accent shrink-0" />
+            <span>{t('vcredist.retrying', '正在重新加载...')}</span>
+          </div>
+        )}
+
+        {/* 下载失败 */}
+        {status === 'download_failed' && (
+          <div className="space-y-2 max-w-[460px]">
+            <div className="flex items-center gap-2 rounded-[8px] border border-error/25 bg-error/10 px-3 py-2.5 text-error text-sm">
+              <XCircle className="w-4 h-4 shrink-0" />
+              <span>{t('vcredist.downloadFailed', '下载失败')}</span>
             </div>
-          )}
+            {error && <p className="text-xs text-text-muted break-all">{error}</p>}
+            <p className="text-xs text-text-muted">
+              若下载受阻，可点击下方按钮手动重试或前往微软官方页面获取。
+            </p>
+          </div>
+        )}
 
-          {/* 下载失败 */}
-          {status === 'download_failed' && error && (
-            <div className="space-y-3">
-              <div className="flex items-center gap-2 p-3 bg-error/10 text-error rounded-lg">
-                <XCircle className="w-5 h-5 shrink-0" />
-                <span className="text-sm">{t('vcredist.downloadFailed', '下载失败')}</span>
-              </div>
-              <p className="text-xs text-text-muted">{error}</p>
+        {/* 成功 */}
+        {status === 'success' && (
+          <div className="flex items-center gap-2 rounded-[8px] border border-success/25 bg-success/10 px-3 py-2.5 text-success text-sm">
+            <CheckCircle className="w-4 h-4 shrink-0" />
+            <span>{t('vcredist.success', '运行库安装成功！')}</span>
+          </div>
+        )}
+
+        {/* 最终失败 */}
+        {status === 'failed' && (
+          <div className="space-y-2 max-w-[460px]">
+            <div className="flex items-center gap-2 rounded-[8px] border border-warning/30 bg-warning/10 px-3 py-2.5 text-warning text-sm">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>{error}</span>
             </div>
-          )}
+            <p className="text-xs text-text-muted">
+              {t('vcredist.restartHint', '如果问题仍然存在，请重启电脑后再试。')}
+            </p>
+          </div>
+        )}
 
-          {/* 等待安装 */}
-          {status === 'installing' && (
-            <div className="flex items-center gap-2 text-sm text-text-primary">
-              <Loader2 className="w-4 h-4 animate-spin text-accent" />
-              <span>
-                {t('vcredist.waitingInstall', '正在等待安装完成，请在弹出的安装程序中完成安装...')}
-              </span>
-            </div>
-          )}
-
-          {/* 重试加载 */}
-          {status === 'retrying' && (
-            <div className="flex items-center gap-2 text-sm text-text-primary">
-              <Loader2 className="w-4 h-4 animate-spin text-accent" />
-              <span>{t('vcredist.retrying', '正在重新加载...')}</span>
-            </div>
-          )}
-
-          {/* 成功 */}
-          {status === 'success' && (
-            <div className="flex items-center gap-2 p-3 bg-success/10 text-success rounded-lg">
-              <CheckCircle className="w-5 h-5" />
-              <span className="text-sm">{t('vcredist.success', '运行库安装成功！')}</span>
-            </div>
-          )}
-
-          {/* 最终失败 */}
-          {status === 'failed' && (
-            <div className="space-y-3">
-              <div className="flex items-center gap-2 p-3 bg-warning/10 text-warning rounded-lg">
-                <AlertTriangle className="w-5 h-5 shrink-0" />
-                <span className="text-sm">{error}</span>
-              </div>
-              <p className="text-xs text-text-muted">
-                {t('vcredist.restartHint', '如果问题仍然存在，请重启电脑后再试。')}
-              </p>
-            </div>
-          )}
-        </div>
-
-        {/* 底部按钮 */}
-        <div className="flex items-center justify-end gap-2 px-4 py-3 bg-bg-tertiary border-t border-border">
-          {/* 下载失败 - 重试按钮 */}
+        {/* 操作按钮 */}
+        <div className="flex flex-wrap items-center gap-3 pt-2">
           {status === 'download_failed' && (
-            <>
-              <button
-                onClick={onClose}
-                className="px-4 py-2 text-sm text-text-secondary hover:bg-bg-hover rounded-lg transition-colors"
-              >
-                {t('common.close', '关闭')}
-              </button>
-              <button
-                onClick={() => {
-                  hasStarted.current = false;
-                  runAutoProcess();
-                }}
-                className="px-4 py-2 text-sm bg-accent text-on-accent hover:bg-accent-hover rounded-lg transition-colors"
-              >
-                {t('vcredist.retry', '重试')}
-              </button>
-            </>
-          )}
-
-          {/* 成功或最终失败 - 关闭按钮 */}
-          {(status === 'success' || status === 'failed') && (
             <button
-              onClick={onClose}
-              className="px-4 py-2 text-sm bg-accent text-on-accent hover:bg-accent-hover rounded-lg transition-colors"
+              type="button"
+              onClick={() => {
+                hasStarted.current = false;
+                void runAutoProcess();
+              }}
+              className="mp-btn"
             >
+              {t('vcredist.retry', '重试')}
+            </button>
+          )}
+          {(status === 'downloading' || status === 'download_failed') && (
+            <button
+              type="button"
+              onClick={handleManualDownload}
+              className="mp-btn mp-btn-ghost"
+            >
+              {t('vcredist.manualDownload', '手动下载')}
+            </button>
+          )}
+          {canClose && status === 'download_failed' && (
+            <button type="button" onClick={onClose} className="mp-btn mp-btn-ghost">
+              {t('common.close', '关闭')}
+            </button>
+          )}
+          {(status === 'success' || status === 'failed') && (
+            <button type="button" onClick={onClose} className="mp-btn mp-btn-primary">
               {t('common.confirm', '确定')}
             </button>
           )}

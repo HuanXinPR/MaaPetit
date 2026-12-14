@@ -1,6 +1,6 @@
 import { useTranslation } from 'react-i18next';
-import { ShieldAlert, Loader2 } from 'lucide-react';
-import clsx from 'clsx';
+import { ShieldAlert, Loader2, Info } from 'lucide-react';
+import { DialogFrame } from '@/components/ui/DialogFrame';
 
 interface PermissionModalProps {
   isOpen: boolean;
@@ -17,56 +17,57 @@ export function PermissionModal({
 }: PermissionModalProps) {
   const { t } = useTranslation();
 
-  if (!isOpen) return null;
-
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm">
-      <div className="mxu-overlay-surface bg-bg-primary rounded-xl shadow-xl max-w-md w-full mx-4 overflow-hidden">
-        {/* 标题栏 */}
-        <div className="flex items-center gap-3 px-5 py-4 border-b border-border bg-bg-secondary">
-          <ShieldAlert className="w-5 h-5 text-warning" />
-          <h3 className="font-medium text-text-primary">{t('permission.title')}</h3>
-        </div>
-
-        {/* 内容 */}
-        <div className="px-5 py-4">
-          <p className="text-text-secondary text-sm leading-relaxed">{t('permission.message')}</p>
-          <p className="text-text-muted text-xs mt-3">{t('permission.hint')}</p>
-        </div>
-
-        {/* 按钮 */}
-        <div className="flex justify-end gap-2 px-5 py-4 border-t border-border bg-bg-secondary">
+    <DialogFrame
+      open={isOpen}
+      onClose={onCancel}
+      busy={isRestarting}
+      width={460}
+      closeLabel={t('common.close')}
+      title={
+        <span className="inline-flex items-center gap-2.5">
+          <span className="w-7 h-7 rounded-[8px] border border-warning/35 bg-warning/10 text-warning inline-flex items-center justify-center shrink-0">
+            <ShieldAlert className="w-4 h-4" />
+          </span>
+          <span>{t('permission.title')}</span>
+        </span>
+      }
+      description="所选控制器需管理员权限以截图及发送键鼠输入"
+      footer={
+        <>
           <button
+            type="button"
             onClick={onCancel}
             disabled={isRestarting}
-            className="px-4 py-2 rounded-lg text-sm text-text-secondary hover:bg-bg-hover transition-colors"
+            className="mp-btn mp-btn-sm"
           >
             {t('common.cancel')}
           </button>
           <button
+            type="button"
             onClick={onRestart}
             disabled={isRestarting}
-            className={clsx(
-              'flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium transition-colors',
-              isRestarting
-                ? 'bg-accent/70 text-white cursor-wait'
-                : 'bg-accent hover:bg-accent-hover text-on-accent',
-            )}
+            className="mp-btn mp-btn-sm mp-btn-primary"
           >
             {isRestarting ? (
               <>
-                <Loader2 className="w-4 h-4 animate-spin" />
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
                 <span>{t('permission.restarting')}</span>
               </>
             ) : (
-              <>
-                <ShieldAlert className="w-4 h-4" />
-                <span>{t('permission.restart')}</span>
-              </>
+              <span>{t('permission.restart')}</span>
             )}
           </button>
+        </>
+      }
+    >
+      <div className="space-y-3.5">
+        <p className="text-text-primary text-sm leading-relaxed">{t('permission.message')}</p>
+        <div className="flex items-start gap-2 rounded-[8px] border border-[var(--mp-selected-border)] bg-[var(--mp-accent-soft)] px-3 py-2.5 text-xs leading-5 text-text-primary">
+          <Info className="w-4 h-4 text-accent shrink-0 mt-0.5" />
+          <span>{t('permission.hint')}</span>
         </div>
       </div>
-    </div>
+    </DialogFrame>
   );
 }

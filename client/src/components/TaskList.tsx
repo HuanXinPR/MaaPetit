@@ -1,10 +1,12 @@
+import { migrateSharedTab } from '@/utils/spotFishingMigration';
 import { useCallback, useRef, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   DndContext,
   closestCenter,
   KeyboardSensor,
-  PointerSensor,
+  MouseSensor,
+  TouchSensor,
   useSensor,
   useSensors,
   DragEndEvent,
@@ -54,8 +56,43 @@ import { toast } from 'sonner';
 import clsx from 'clsx';
 import { getAllMxuSpecialTasks, getAllMxuSpecialTasksOptions } from '@/types/specialTasks.ts';
 
+const DEFAULT_INSTANCE_PREFIXES = ['配置', '設定', 'Config', '구성'] as const;
+
+/**
+ * 仅当实例仍为系统默认编号名（如「配置 1」「Config 2」）且目标预设名未与其他实例冲突时，
+ * 才在套用预设时自动重命名，避免覆盖用户自定义名称或产生重名标签页。
+ */
+export function shouldAutoRenameInstanceOnPreset(params: {
+  currentName: string;
+  targetName: string;
+  defaultPrefixes: readonly string[];
+  otherInstanceNames: readonly string[];
+}): boolean {
+  const { currentName, targetName, defaultPrefixes, otherInstanceNames } = params;
+  const trimmedCurrent = currentName.trim();
+  const trimmedTarget = targetName.trim();
+  if (!trimmedCurrent || !trimmedTarget || trimmedCurrent === trimmedTarget) return false;
+
+  const isDefaultName = defaultPrefixes.some((prefix) => {
+    const escaped = prefix.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (!escaped) return false;
+    return new RegExp(`^${escaped}\\s+\\d+$`).test(trimmedCurrent);
+  });
+  if (!isDefaultName) return false;
+
+  return !otherInstanceNames.some((name) => name.trim() === trimmedTarget);
+}
+
 /** 单个预设卡片 */
-function PresetCard({ preset, onApply }: { preset: PresetItem; onApply: () => void }) {
+function PresetCard({
+  preset,
+  disabled = false,
+  onApply,
+}: {
+  preset: PresetItem;
+  disabled?: boolean;
+  onApply: () => void;
+}) {
   const { resolveI18nText, language, basePath, interfaceTranslations } = useAppStore(
     useShallow((state) => ({
       resolveI18nText: state.resolveI18nText,
@@ -80,23 +117,27 @@ function PresetCard({ preset, onApply }: { preset: PresetItem; onApply: () => vo
 
   return (
     <button
+      type="button"
+      disabled={disabled}
       onClick={onApply}
       className={clsx(
-        'w-full text-left p-4 rounded-lg border border-border',
-        'bg-bg-secondary hover:bg-bg-hover hover:border-accent',
-        'transition-colors group',
+        'w-full h-full text-left p-3.5 rounded-[10px] border border-border flex flex-col justify-start',
+        'bg-bg-elevated transition-colors group',
+        disabled
+          ? 'opacity-50 cursor-not-allowed'
+          : 'hover:bg-bg-hover hover:border-accent/60 cursor-pointer',
       )}
     >
-      <div className="flex items-center gap-2 mb-1.5">
-        <Sparkles className="w-4 h-4 text-accent flex-shrink-0" />
-        <span className="text-sm font-medium text-text-primary truncate">{label}</span>
-        <span className="text-xs text-text-muted ml-auto flex-shrink-0">
+      <div className="w-full flex items-center gap-2 mb-1.5">
+        <Sparkles className="w-3.5 h-3.5 text-accent shrink-0" />
+        <span className="text-[13.5px] font-medium text-text-primary truncate">{label}</span>
+        <span className="text-[11.5px] text-text-muted ml-auto shrink-0 tabular-nums">
           {enabledCount}/{totalCount} {t('preset.taskCount')}
         </span>
       </div>
       {resolvedDescription.html ? (
         <div
-          className="text-xs text-text-secondary line-clamp-2 [&_p]:my-0"
+          className="text-xs leading-5 text-text-secondary line-clamp-2 [&_p]:my-0"
           dangerouslySetInnerHTML={{ __html: resolvedDescription.html }}
         />
       ) : resolvedDescription.loading ? (
@@ -138,7 +179,9 @@ function useImportConfigActions(instanceId: string) {
           : await importTabConfigFromClipboard(projectName);
       if (!result) return;
 
-      const { tabName, payload } = result;
+      const { tabName } = result;
+      const migration = migrateSharedTab(result.payload, useAppStore.getState(), instanceId);
+      const { payload } = migration;
 
       const specialTaskDefs = getAllMxuSpecialTasks().map((t) => t.taskDef);
       const specialTaskOptions = getAllMxuSpecialTasksOptions();
@@ -155,10 +198,6 @@ function useImportConfigActions(instanceId: string) {
             return null;
           }
 
-          const defaultValues =
-            taskDef.option && mergedOptions
-              ? initializeAllOptionValues(taskDef.option, mergedOptions)
-              : {};
           const cleanedValues = mergedOptions
             ? decryptPasswordOptionValues(
                 sanitizeOptionValues(task.optionValues, mergedOptions),
@@ -166,14 +205,15 @@ function useImportConfigActions(instanceId: string) {
                 projectName,
               )
             : {};
+          const mergedValues =
+            taskDef.option && mergedOptions
+              ? initializeAllOptionValues(taskDef.option, mergedOptions, { ...cleanedValues })
+              : cleanedValues;
 
           return {
             ...task,
             id: generateId(),
-            optionValues: {
-              ...defaultValues,
-              ...cleanedValues,
-            },
+            optionValues: mergedValues,
             expanded: true,
           };
         })
@@ -189,6 +229,7 @@ function useImportConfigActions(instanceId: string) {
           resourceName: payload.resourceName,
         }),
         preActions: payload.preActions,
+        ...(migration.migrated && { schedulePolicies: migration.schedulePolicies }),
       });
 
       if (payload.controllerName) {
@@ -198,8 +239,13 @@ function useImportConfigActions(instanceId: string) {
         setSelectedResource(instanceId, payload.resourceName);
       }
 
+      const displayName = tabName || t('instance.defaultName');
       renameInstance(instanceId, tabName);
-      toast.success(t('preset.importSuccess'));
+      if (migration.migrated) {
+        toast.warning(t('config.spotFishingRetired', { names: displayName }));
+      } else {
+        toast.success(t('preset.importSuccess'));
+      }
     } catch (err) {
       const errorType = getImportErrorType(err);
       if (errorType === 'project_mismatch') {
@@ -218,85 +264,189 @@ function useImportConfigActions(instanceId: string) {
   };
 }
 
-/** 瀵煎叆鎸夐挳 */
-function ImportConfigButton({ instanceId }: { instanceId: string }) {
+/** 轻量导入配置按钮组（用于窄队列栏或无预设兜底） */
+function ImportConfigButton({
+  instanceId,
+  disabled = false,
+}: {
+  instanceId: string;
+  disabled?: boolean;
+}) {
   const { t } = useTranslation();
   const { importFromClipboard, importFromFile } = useImportConfigActions(instanceId);
 
   return (
-    <div className="inline-flex items-center gap-3">
+    <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-2">
       <button
+        type="button"
+        disabled={disabled}
         onClick={importFromClipboard}
-        className="inline-flex items-center gap-1.5 text-xs text-text-muted hover:text-accent transition-colors"
+        className="inline-flex items-center gap-1.5 text-xs text-text-muted hover:text-accent disabled:opacity-50 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
       >
-        <ClipboardPaste className="w-3.5 h-3.5" />
-        {t('preset.importConfig')}
+        <ClipboardPaste className="w-3.5 h-3.5 shrink-0" />
+        <span>{t('preset.importConfig')}</span>
       </button>
       <button
+        type="button"
+        disabled={disabled}
         onClick={importFromFile}
-        className="inline-flex items-center gap-1.5 text-xs text-text-muted hover:text-accent transition-colors"
+        className="inline-flex items-center gap-1.5 text-xs text-text-muted hover:text-accent disabled:opacity-50 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
       >
-        <FileText className="w-3.5 h-3.5" />
-        {t('preset.importConfigFromFile')}
+        <FileText className="w-3.5 h-3.5 shrink-0" />
+        <span>{t('preset.importConfigFromFile')}</span>
       </button>
     </div>
   );
 }
 
-/** 预设选择器 - 任务列表为空时显示 */
-function PresetSelector({ instanceId }: { instanceId: string }) {
-  const { projectInterface, applyPreset, skipPreset, renameInstance, resolveI18nText, language } =
+/** 空白实例引导页：桌面端渲染于右侧宽画布，移动端单列内联渲染 */
+export function EmptyInstanceGuide({
+  instanceId,
+  variant = 'pane',
+  disabled = false,
+  onAddTask,
+}: {
+  instanceId: string;
+  variant?: 'pane' | 'inline';
+  disabled?: boolean;
+  onAddTask: () => void;
+}) {
+  const { projectInterface, instances, applyPreset, renameInstance, resolveI18nText, language } =
     useAppStore(
       useShallow((state) => ({
         projectInterface: state.projectInterface,
+        instances: state.instances,
         applyPreset: state.applyPreset,
-        skipPreset: state.skipPreset,
         renameInstance: state.renameInstance,
         resolveI18nText: state.resolveI18nText,
         language: state.language,
       })),
     );
   const { t } = useTranslation();
+  const { importFromClipboard, importFromFile } = useImportConfigActions(instanceId);
   const langKey = getInterfaceLangKey(language);
 
-  const presets = projectInterface?.preset;
-  if (!presets || presets.length === 0) return null;
+  const presets = projectInterface?.preset ?? [];
+  const hasPresets = presets.length > 0;
+  const currentInstance = instances.find((i) => i.id === instanceId);
 
-  return (
-    <div className="flex flex-col items-center gap-4 p-6">
-      <div className="text-center space-y-1">
-        <Sparkles className="w-8 h-8 text-accent mx-auto opacity-60" />
-        <p className="text-sm text-text-secondary">{t('preset.title')}</p>
-        <p className="text-xs text-text-muted">{t('preset.hint')}</p>
+  const handleApplyPreset = (preset: PresetItem) => {
+    if (disabled) return;
+    applyPreset(instanceId, preset.name);
+    const presetDisplayName = resolveI18nText(preset.label, langKey) || preset.name;
+    if (
+      currentInstance &&
+      shouldAutoRenameInstanceOnPreset({
+        currentName: currentInstance.name,
+        targetName: presetDisplayName,
+        defaultPrefixes: [t('instance.defaultName'), ...DEFAULT_INSTANCE_PREFIXES],
+        otherInstanceNames: instances
+          .filter((i) => i.id !== instanceId)
+          .map((i) => i.name),
+      })
+    ) {
+      renameInstance(instanceId, presetDisplayName);
+    }
+  };
+
+  const innerContent = (
+    <div
+      className={clsx(
+        'w-full flex flex-col items-center gap-5',
+        variant === 'pane' ? 'my-auto mx-auto max-w-[600px]' : 'max-w-md mx-auto',
+      )}
+    >
+      <div className="flex flex-col items-center text-center gap-1.5">
+        <div className="w-11 h-11 rounded-[12px] bg-[var(--mp-accent-soft)] text-accent inline-flex items-center justify-center mb-1">
+          <ListTodo className="w-5 h-5" />
+        </div>
+        <h2 className="text-[16px] font-semibold text-text-primary">{t('preset.emptyTitle')}</h2>
+        <p className="text-[13px] text-text-secondary max-w-[42ch] leading-5">
+          {hasPresets ? t('preset.emptySubtitle') : t('preset.emptySubtitleNoPreset')}
+        </p>
       </div>
-      <div className="w-full max-w-md space-y-2">
-        {presets.map((preset) => (
-          <PresetCard
-            key={preset.name}
-            preset={preset}
-            onApply={() => {
-              applyPreset(instanceId, preset.name);
-              const presetDisplayName = resolveI18nText(preset.label, langKey) || preset.name;
-              renameInstance(instanceId, presetDisplayName);
-            }}
-          />
-        ))}
-      </div>
-      <div className="flex items-center gap-4">
-        <ImportConfigButton instanceId={instanceId} />
-        <span className="text-text-muted/30 text-xs">|</span>
+
+      <div className="flex flex-wrap items-center justify-center gap-2.5">
         <button
-          onClick={() => skipPreset(instanceId)}
-          className="text-xs text-text-muted hover:text-accent transition-colors"
+          type="button"
+          disabled={disabled}
+          onClick={onAddTask}
+          className="mp-btn mp-btn-primary whitespace-nowrap shrink-0"
         >
-          {t('preset.skipToManual')}
+          <Plus className="w-4 h-4 shrink-0" />
+          <span>{t('taskList.addTask')}</span>
+        </button>
+        <button
+          type="button"
+          disabled={disabled}
+          onClick={importFromClipboard}
+          className="mp-btn whitespace-nowrap shrink-0"
+        >
+          <ClipboardPaste className="w-3.5 h-3.5 shrink-0 text-text-secondary" />
+          <span>{t('preset.importConfig')}</span>
+        </button>
+        <button
+          type="button"
+          disabled={disabled}
+          onClick={importFromFile}
+          className="mp-btn whitespace-nowrap shrink-0"
+        >
+          <FileText className="w-3.5 h-3.5 shrink-0 text-text-secondary" />
+          <span>{t('preset.importConfigFromFile')}</span>
         </button>
       </div>
+
+      {hasPresets && (
+        <div className="w-full space-y-3 pt-1">
+          <div className="flex items-center gap-3">
+            <div className="h-px flex-1 bg-border" />
+            <span className="text-[12px] font-medium text-text-muted whitespace-nowrap">
+              {t('preset.applyPresetDivider')}
+            </span>
+            <div className="h-px flex-1 bg-border" />
+          </div>
+          <div
+            className={clsx(
+              'grid gap-2.5',
+              variant === 'pane' ? 'grid-cols-1 lg:grid-cols-2' : 'grid-cols-1',
+            )}
+          >
+            {presets.map((preset) => (
+              <PresetCard
+                key={preset.name}
+                preset={preset}
+                disabled={disabled}
+                onApply={() => handleApplyPreset(preset)}
+              />
+            ))}
+          </div>
+        </div>
+      )}
     </div>
   );
+
+  if (variant === 'pane') {
+    return (
+      <div className="flex-1 min-h-0 overflow-y-auto px-6 py-6 flex flex-col">
+        {innerContent}
+      </div>
+    );
+  }
+
+  return <div className="w-full px-3 py-5 flex flex-col">{innerContent}</div>;
 }
 
-export function TaskList() {
+export interface TaskListProps {
+  desktopMode?: boolean;
+  selectedTaskId?: string | null;
+  onSelectTask?: (taskId: string) => void;
+}
+
+export function TaskList({
+  desktopMode = false,
+  selectedTaskId = null,
+  onSelectTask,
+}: TaskListProps = {}) {
   const { t } = useTranslation();
   const {
     instance,
@@ -309,7 +459,6 @@ export function TaskList() {
     lastAddedTaskId,
     clearLastAddedTaskId,
     projectInterface,
-    skippedPresetInstanceIds,
     devMode,
   } = useAppStore(
     useShallow((state) => ({
@@ -324,7 +473,6 @@ export function TaskList() {
       lastAddedTaskId: state.lastAddedTaskId,
       clearLastAddedTaskId: state.clearLastAddedTaskId,
       projectInterface: state.projectInterface,
-      skippedPresetInstanceIds: state.skippedPresetInstanceIds,
       devMode: state.devMode,
     })),
   );
@@ -353,9 +501,15 @@ export function TaskList() {
   }, [lastAddedTaskId, clearLastAddedTaskId]);
 
   const sensors = useSensors(
-    useSensor(PointerSensor, {
+    useSensor(MouseSensor, {
       activationConstraint: {
         distance: 8,
+      },
+    }),
+    useSensor(TouchSensor, {
+      activationConstraint: {
+        delay: 250,
+        tolerance: 6,
       },
     }),
     useSensor(KeyboardSensor, {
@@ -426,14 +580,18 @@ export function TaskList() {
                 icon: hasEnabledTasks ? Square : CheckSquare,
                 onClick: () => selectAllTasks(instance.id, !hasEnabledTasks),
               },
-              {
-                id: 'collapse-all',
-                label: hasExpandedTasks
-                  ? t('contextMenu.collapseAllTasks')
-                  : t('contextMenu.expandAllTasks'),
-                icon: hasExpandedTasks ? ChevronUp : ChevronDown,
-                onClick: () => collapseAllTasks(instance.id, !hasExpandedTasks),
-              },
+              ...(!desktopMode
+                ? [
+                    {
+                      id: 'collapse-all',
+                      label: hasExpandedTasks
+                        ? t('contextMenu.collapseAllTasks')
+                        : t('contextMenu.expandAllTasks'),
+                      icon: hasExpandedTasks ? ChevronUp : ChevronDown,
+                      onClick: () => collapseAllTasks(instance.id, !hasExpandedTasks),
+                    },
+                  ]
+                : []),
             ]
           : []),
         { id: 'divider-export', label: '', divider: true },
@@ -541,36 +699,37 @@ export function TaskList() {
   const preActions = instance.preActions ?? [];
   const showPreActions = preActions.length > 0;
   const canReorderPreActions = !isInstanceRunning && preActions.length > 1;
-  const hasPresets =
-    (projectInterface?.preset?.length ?? 0) > 0 && !skippedPresetInstanceIds.has(instance.id);
-
-  if (tasks.length === 0 && !showPreActions) {
-    return (
-      <>
-        <div className="flex-1 overflow-y-auto" onContextMenu={handleListContextMenu}>
-          {hasPresets ? (
-            <PresetSelector instanceId={instance.id} />
-          ) : (
-            <div className="h-full flex flex-col items-center justify-center text-text-muted gap-3">
-              <ListTodo className="w-12 h-12 opacity-30" />
-              <p className="text-sm">{t('taskList.noTasks')}</p>
-              <p className="text-xs">{t('taskList.dragToReorder')}</p>
-              <ImportConfigButton instanceId={instance.id} />
-            </div>
-          )}
-        </div>
-        {menuState.isOpen && (
-          <ContextMenu items={menuState.items} position={menuState.position} onClose={hideMenu} />
-        )}
-      </>
-    );
-  }
 
   if (tasks.length === 0) {
+    const emptyBody = desktopMode ? (
+      <div className="flex-1 flex flex-col items-center justify-center text-center px-5 py-8 gap-2.5 min-h-[140px]">
+        <ListTodo className="w-8 h-8 text-text-muted opacity-30" />
+        <p className="text-[13px] font-medium text-text-secondary">{t('taskList.noTasks')}</p>
+        <p className="text-[12px] text-text-muted leading-5 max-w-[26ch]">
+          {showAddTaskPanel ? t('preset.queueAddingHint') : t('preset.queueEmptyHint')}
+        </p>
+        {showAddTaskPanel && (
+          <div className="pt-2">
+            <ImportConfigButton instanceId={instance.id} disabled={isInstanceRunning} />
+          </div>
+        )}
+      </div>
+    ) : (
+      <EmptyInstanceGuide
+        instanceId={instance.id}
+        variant="inline"
+        disabled={isInstanceRunning}
+        onAddTask={() => setShowAddTaskPanel(true)}
+      />
+    );
+
     return (
       <>
         <div
-          className="flex-1 flex flex-col overflow-y-auto p-3 gap-2"
+          className={clsx(
+            'flex-1 flex flex-col overflow-y-auto',
+            showPreActions && 'p-3 gap-2',
+          )}
           onContextMenu={handleListContextMenu}
         >
           {showPreActions && (
@@ -600,17 +759,7 @@ export function TaskList() {
               </SortableContext>
             </DndContext>
           )}
-
-          {hasPresets ? (
-            <PresetSelector instanceId={instance.id} />
-          ) : (
-            <div className="flex-1 flex flex-col items-center justify-center text-text-muted gap-3 min-h-[120px]">
-              <ListTodo className="w-12 h-12 opacity-30" />
-              <p className="text-sm">{t('taskList.noTasks')}</p>
-              <p className="text-xs">{t('taskList.dragToReorder')}</p>
-              <ImportConfigButton instanceId={instance.id} />
-            </div>
-          )}
+          {emptyBody}
         </div>
         {menuState.isOpen && (
           <ContextMenu items={menuState.items} position={menuState.position} onClose={hideMenu} />
@@ -623,11 +772,14 @@ export function TaskList() {
     <>
       <div
         ref={scrollContainerRef}
-        className="flex-1 overflow-y-auto overflow-x-hidden p-3"
-        onClick={() => showAddTaskPanel && setShowAddTaskPanel(false)}
+        className={clsx(
+          'flex-1 overflow-y-auto overflow-x-hidden',
+          desktopMode ? 'p-2.5' : 'p-3',
+        )}
+        onClick={() => !desktopMode && showAddTaskPanel && setShowAddTaskPanel(false)}
         onContextMenu={handleListContextMenu}
       >
-        <div className="space-y-2">
+        <div className={desktopMode ? 'space-y-1' : 'space-y-2'}>
           {/* 前置任务（pretask）卡片：位于前置程序之上 */}
           {pretaskTasks.length > 0 && (
             <DndContext
@@ -640,9 +792,16 @@ export function TaskList() {
                 items={pretaskTasks.map((t) => t.id)}
                 strategy={verticalListSortingStrategy}
               >
-                <div className="space-y-2">
+                <div className={desktopMode ? 'space-y-1' : 'space-y-2'}>
                   {pretaskTasks.map((task) => (
-                    <TaskItem key={task.id} instanceId={instance.id} task={task} />
+                    <TaskItem
+                      key={task.id}
+                      instanceId={instance.id}
+                      task={task}
+                      desktopMode={desktopMode}
+                      isSelected={desktopMode && selectedTaskId === task.id}
+                      onSelect={desktopMode ? () => onSelectTask?.(task.id) : undefined}
+                    />
                   ))}
                 </div>
               </SortableContext>
@@ -687,9 +846,16 @@ export function TaskList() {
               items={normalTasks.map((t) => t.id)}
               strategy={verticalListSortingStrategy}
             >
-              <div className="space-y-2">
+              <div className={desktopMode ? 'space-y-1' : 'space-y-2'}>
                 {normalTasks.map((task) => (
-                  <TaskItem key={task.id} instanceId={instance.id} task={task} />
+                  <TaskItem
+                    key={task.id}
+                    instanceId={instance.id}
+                    task={task}
+                    desktopMode={desktopMode}
+                    isSelected={desktopMode && selectedTaskId === task.id}
+                    onSelect={desktopMode ? () => onSelectTask?.(task.id) : undefined}
+                  />
                 ))}
               </div>
             </SortableContext>

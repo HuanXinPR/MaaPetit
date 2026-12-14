@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Info, Mail, FileText, Loader2, Sparkles, Star, ExternalLink } from 'lucide-react';
+import { Loader2, ExternalLink, ScrollText } from 'lucide-react';
 import clsx from 'clsx';
 import { openUrl } from '@tauri-apps/plugin-opener';
 
 import { useAppStore } from '@/stores/appStore';
+import { useShallow } from 'zustand/react/shallow';
+import { ChangelogModal } from '../ChangelogModal';
 import { ManualWelcomeDialog } from '@/components/WelcomeDialog';
 import { getInterfaceLangKey } from '@/i18n';
 import { isTauri, loggers } from '@/utils';
@@ -24,7 +26,14 @@ interface ResolvedContent {
 
 export function AboutSection() {
   const { t } = useTranslation();
-  const { projectInterface, interfaceTranslations, basePath, language } = useAppStore();
+  const { projectInterface, interfaceTranslations, basePath, language } = useAppStore(
+    useShallow((state) => ({
+      projectInterface: state.projectInterface,
+      interfaceTranslations: state.interfaceTranslations,
+      basePath: state.basePath,
+      language: state.language,
+    })),
+  );
 
   const [resolvedContent, setResolvedContent] = useState<ResolvedContent>({
     description: '',
@@ -33,6 +42,8 @@ export function AboutSection() {
     iconPath: undefined,
   });
   const [isLoading, setIsLoading] = useState(true);
+  const [showChangelogModal, setShowChangelogModal] = useState(false);
+  const closeChangelogModal = useCallback(() => setShowChangelogModal(false), []);
   const [showWelcomeDialog, setShowWelcomeDialog] = useState(false);
   const closeWelcomeDialog = useCallback(() => setShowWelcomeDialog(false), []);
 
@@ -41,13 +52,18 @@ export function AboutSection() {
 
   const projectName =
     resolveI18nText(projectInterface?.label, translations) || projectInterface?.name || 'MXU';
-  const repositoryUrl = projectInterface?.github || 'https://github.com/architect9331/MaaPetit';
+  const officialRepositoryUrl = 'https://github.com/architect9331/MaaPetit';
+  const repositoryUrl = projectInterface?.github || officialRepositoryUrl;
   //   const version = projectInterface?.version || '0.1.0';
 
   // 解析内容（支持文件路径、URL、国际化）
   useEffect(() => {
-    if (!projectInterface) return;
+    if (!projectInterface) {
+      setIsLoading(false);
+      return;
+    }
 
+    let cancelled = false;
     const loadContent = async () => {
       setIsLoading(true);
 
@@ -60,12 +76,27 @@ export function AboutSection() {
         loadIconAsDataUrl(projectInterface.icon, basePath, translations),
       ]);
 
+      if (cancelled) return;
       setResolvedContent({ description, license, contact, iconPath });
       setIsLoading(false);
     };
 
-    loadContent();
+    void loadContent();
+    return () => {
+      cancelled = true;
+    };
   }, [projectInterface, langKey, basePath, translations]);
+
+  const handleOpenExternalLink = useCallback(
+    (e: React.MouseEvent<HTMLAnchorElement>, url: string) => {
+      if (!isTauri()) return;
+      e.preventDefault();
+      openUrl(url).catch((err) => {
+        loggers.ui.error('Failed to open external URL in AboutSection:', err);
+      });
+    },
+    [],
+  );
 
   // 渲染 Markdown 内容
   const renderMarkdown = (content: string) => {
@@ -78,146 +109,178 @@ export function AboutSection() {
     );
   };
 
+  const version = projectInterface?.version;
+
   return (
-    <section id="section-about" className="space-y-4 scroll-mt-4">
-      <h2 className="text-sm font-semibold text-text-primary uppercase tracking-wider flex items-center gap-2">
-        <Info className="w-4 h-4" />
-        {t('about.title')}
-      </h2>
+    <section id="section-about" className="flex-1 flex flex-col gap-4">
+      <h2 className="text-base font-bold text-text-primary">{t('about.title')}</h2>
 
-      <div className="bg-bg-secondary rounded-xl p-6 border border-border">
-        {/* Logo 和名称 */}
-        <div className="text-center mb-6">
-          {resolvedContent.iconPath ? (
-            <img
-              src={resolvedContent.iconPath}
-              alt={projectName}
-              className="w-20 h-20 mx-auto mb-4 rounded-2xl shadow-lg object-contain"
-              onError={(e) => {
-                e.currentTarget.style.display = 'none';
-                e.currentTarget.nextElementSibling?.classList.remove('hidden');
-              }}
-            />
-          ) : null}
-          <div
-            className={clsx(
-              'w-20 h-20 mx-auto mb-4 rounded-2xl bg-gradient-to-br from-accent to-accent-hover flex items-center justify-center shadow-lg',
-              resolvedContent.iconPath && 'hidden',
-            )}
-          >
-            <span className="text-3xl font-bold text-white">
-              {projectName.charAt(0).toUpperCase()}
-            </span>
-          </div>
-          <h3 className="text-xl font-bold text-text-primary">{projectName}</h3>
-          {/* <p className="text-sm text-text-secondary mt-1">
-            {t('about.version')}: {version}
-          </p> */}
-        </div>
-
-        {/* 内容加载中 */}
-        {isLoading ? (
-          <div className="flex items-center justify-center py-4">
-            <Loader2 className="w-5 h-5 animate-spin text-accent" />
-          </div>
-        ) : (
-          <>
-            {/* 描述 */}
-            {resolvedContent.description && (
-              <div className="mb-6 text-center">{renderMarkdown(resolvedContent.description)}</div>
-            )}
-
-            {/* 信息列表 */}
-            <div className="space-y-2">
-              <a
-                href={repositoryUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                title={t('about.supportProjectHint', { projectName })}
-                onClick={(event) => {
-                  if (isTauri()) {
-                    event.preventDefault();
-                    void openUrl(repositoryUrl).catch((error) => {
-                      loggers.ui.error('打开项目仓库失败:', error);
-                    });
-                  }
+      {/* 项目标识与快捷动作 */}
+      <div className="mp-card">
+        <div className="px-6 py-5 flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-4 min-w-0">
+            {resolvedContent.iconPath ? (
+              <img
+                src={resolvedContent.iconPath}
+                alt={projectName}
+                className="w-14 h-14 rounded-[8px] object-contain shrink-0"
+                onError={(e) => {
+                  e.currentTarget.style.display = 'none';
+                  e.currentTarget.nextElementSibling?.classList.remove('hidden');
                 }}
-                className="w-full px-4 py-3 rounded-lg bg-bg-tertiary hover:bg-bg-hover text-sm font-medium text-text-primary transition-colors flex items-center justify-center gap-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
-              >
-                <Star className="w-5 h-5 text-amber-500 fill-amber-500/15" aria-hidden="true" />
-                {t('about.supportProject')}
-                <ExternalLink className="w-3.5 h-3.5 text-text-muted" aria-hidden="true" />
-              </a>
-
-              {/* 欢迎信息 */}
-              {projectInterface?.welcome && (
-                <button
-                  type="button"
-                  onClick={() => setShowWelcomeDialog(true)}
-                  className="w-full px-4 py-3 rounded-lg bg-bg-tertiary hover:bg-bg-hover text-sm font-medium text-text-primary transition-colors flex items-center justify-center gap-2"
-                >
-                  <Sparkles className="w-5 h-5 text-accent" />
-                  {t('welcome.viewAgain')}
-                </button>
+              />
+            ) : null}
+            <div
+              className={clsx(
+                'w-14 h-14 rounded-[8px] bg-accent flex items-center justify-center shrink-0',
+                resolvedContent.iconPath && 'hidden',
               )}
-
-              {/* 联系方式 */}
-              {resolvedContent.contact && (
-                <div className="px-4 py-3 rounded-lg bg-bg-tertiary">
-                  <div className="flex items-center gap-3 mb-2">
-                    <Mail className="w-5 h-5 text-text-muted flex-shrink-0" />
-                    <span className="text-sm font-medium text-text-primary">
-                      {t('about.contact')}
-                    </span>
-                  </div>
-                  <div className="ml-8">{renderMarkdown(resolvedContent.contact)}</div>
-                </div>
-              )}
-
-              {/* 许可证 */}
-              {resolvedContent.license && (
-                <div className="px-4 py-3 rounded-lg bg-bg-tertiary">
-                  <div className="flex items-center gap-3 mb-2">
-                    <FileText className="w-5 h-5 text-text-muted flex-shrink-0" />
-                    <span className="text-sm font-medium text-text-primary">
-                      {t('about.license')}
-                    </span>
-                  </div>
-                  <div className="ml-8">{renderMarkdown(resolvedContent.license)}</div>
+            >
+              <span className="text-2xl font-extrabold text-on-accent">
+                {projectName.charAt(0).toUpperCase()}
+              </span>
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <h3 className="text-xl font-bold text-text-primary leading-6">{projectName}</h3>
+                {version && (
+                  <span className="mp-pill mp-pill-accent font-mono">
+                    {version.startsWith('v') ? version : `v${version}`}
+                  </span>
+                )}
+              </div>
+              {resolvedContent.description && (
+                <div className="mt-1 text-[13px] text-text-secondary">
+                  {renderMarkdown(resolvedContent.description)}
                 </div>
               )}
             </div>
-          </>
-        )}
+          </div>
 
-        {/* 底部信息 */}
-        <div className="text-center pt-4 mt-4 border-t border-border">
-          <p className="text-xs text-text-muted">
-            Powered by{' '}
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              data-testid="open-changelog-from-about"
+              onClick={() => setShowChangelogModal(true)}
+              className="mp-btn mp-btn-sm"
+            >
+              <ScrollText className="w-3.5 h-3.5" aria-hidden="true" />
+              {t('changelog.viewButton')}
+            </button>
+            {projectInterface?.welcome && (
+              <button
+                type="button"
+                onClick={() => setShowWelcomeDialog(true)}
+                className="mp-btn mp-btn-sm"
+              >
+                {t('welcome.viewAgain')}
+              </button>
+            )}
             <a
-              href="https://maafw.xyz"
+              href={repositoryUrl}
               target="_blank"
               rel="noopener noreferrer"
-              className="text-accent hover:underline"
+              title={t('about.supportProjectHint', { projectName })}
+              onClick={(event) => {
+                if (isTauri()) {
+                  event.preventDefault();
+                  void openUrl(repositoryUrl).catch((error) => {
+                    loggers.ui.error('打开项目仓库失败:', error);
+                  });
+                }
+              }}
+              className="mp-btn mp-btn-sm mp-btn-primary"
             >
-              MaaFramework
+              <span>{t('about.supportProject')}</span>
+              <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
             </a>
-            {' & '}
-            <a
-              href="https://github.com/MistEO/MXU"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="text-accent hover:underline"
-            >
-              MXU
-            </a>
-          </p>
+          </div>
         </div>
       </div>
+
+      {/* 免费开源防骗声明（统一 1px 细边框，禁左侧 4px 粗彩条） */}
+      <div className="rounded-[8px] border border-error/25 bg-error/6 px-4 py-3.5 space-y-1.5">
+        <div className="text-sm font-bold text-error">{t('about.freeNoticeTitle')}</div>
+        <p className="text-[13px] leading-5 text-text-primary">{t('about.freeNoticeBody')}</p>
+        <p className="text-xs leading-5 text-text-secondary">
+          {t('about.freeNoticeChannels')}{' '}
+          <a
+            href={officialRepositoryUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={(event) => {
+              if (isTauri()) {
+                event.preventDefault();
+                void openUrl(officialRepositoryUrl).catch((error) => {
+                  loggers.ui.error('打开项目仓库失败:', error);
+                });
+              }
+            }}
+            className="font-mono text-accent hover:underline break-all"
+          >
+            {officialRepositoryUrl}
+          </a>
+        </p>
+        <p className="text-xs leading-5 text-text-muted">{t('about.freeNoticeMirrorNote')}</p>
+      </div>
+
+      {/* 联系方式与许可证（上下两行左对齐） */}
+      {isLoading ? (
+        <div className="mp-card py-6 flex items-center justify-center">
+          <Loader2 className="w-5 h-5 animate-spin text-accent" />
+        </div>
+      ) : (
+        (resolvedContent.contact || resolvedContent.license) && (
+          <div className="mp-card divide-y divide-border">
+            {resolvedContent.contact && (
+              <div className="px-4 py-3 space-y-1">
+                <div className="mp-set-row-label">{t('about.contact')}</div>
+                <div className="text-xs leading-5 text-text-secondary">
+                  {renderMarkdown(resolvedContent.contact)}
+                </div>
+              </div>
+            )}
+
+            {resolvedContent.license && (
+              <div className="px-4 py-3 space-y-1">
+                <div className="mp-set-row-label">{t('about.license')}</div>
+                <div className="font-mono text-xs leading-5 text-text-secondary">
+                  {renderMarkdown(resolvedContent.license)}
+                </div>
+              </div>
+            )}
+          </div>
+        )
+      )}
+
+      {/* 底部居中声明（固定贴底） */}
+      <footer className="mt-auto pt-4 border-t border-border text-center text-xs text-text-muted">
+        Powered by{' '}
+        <a
+          href="https://maafw.xyz"
+          target="_blank"
+          rel="noopener noreferrer"
+          onClick={(e) => handleOpenExternalLink(e, 'https://maafw.xyz')}
+          className="text-accent font-medium hover:underline"
+        >
+          MaaFramework
+        </a>
+        {' & '}
+        <a
+          href="https://github.com/MistEO/MXU"
+          target="_blank"
+          rel="noopener noreferrer"
+          onClick={(e) => handleOpenExternalLink(e, 'https://github.com/MistEO/MXU')}
+          className="text-accent font-medium hover:underline"
+        >
+          MXU
+        </a>
+      </footer>
 
       {showWelcomeDialog && projectInterface?.welcome && (
         <ManualWelcomeDialog onClose={closeWelcomeDialog} />
       )}
+      {showChangelogModal && <ChangelogModal onClose={closeChangelogModal} />}
     </section>
   );
 }

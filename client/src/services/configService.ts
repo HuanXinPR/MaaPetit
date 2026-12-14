@@ -1,7 +1,7 @@
 import type { MxuConfig } from '@/types/config';
 import { defaultConfig, isValidMxuConfig } from '@/types/config';
 import { loggers } from '@/utils/logger';
-import { parseJsonc } from '@/utils/jsonc';
+import { parseJsonc, parseJsoncStrict } from '@/utils/jsonc';
 import { joinPath, isTauri, getCacheDir } from '@/utils/paths';
 import { apiGet, apiPut } from '@/utils/backendApi';
 
@@ -29,8 +29,8 @@ export function consumeSelfSave(): boolean {
 // 配置文件子目录
 const CONFIG_DIR = 'config';
 const BACKUP_SUBDIR = 'config_backup';
-/** 滚动备份最小间隔：距上一份备份不足 1 天则跳过本次备份 */
-const BACKUP_MIN_INTERVAL_MS = 24 * 60 * 60 * 1000;
+/** 同一目标配置路径的串行写入队列，防止并发保存互踩临时文件或旧快照反盖新配置 */
+const _saveQueues = new Map<string, Promise<unknown>>();
 /**
  * 备份池保留份数。
  *
@@ -39,20 +39,129 @@ const BACKUP_MIN_INTERVAL_MS = 24 * 60 * 60 * 1000;
  */
 const BACKUP_KEEP_COUNT = 10;
 
+/**
+ * 配置备份里不能保留 MirrorChyan CDK / GitHub Token（明文、可逆密文或末四位），
+ * 否则用户清空凭据后仍可能从历史备份里恢复出来。
+ * 完整凭据由 Rust `CredentialService` 存入操作系统凭据库，备份只保留普通设置。
+ */
+const CREDENTIAL_BACKUP_KEYS = new Set([
+  'cdk',
+  'cdkEncrypted',
+  'cdkLast4',
+  'cdkConfigured',
+  'githubPat',
+  'githubPatEncrypted',
+  'githubPatLast4',
+  'githubPatConfigured',
+]);
+
+function stripCredentialFields(value: unknown, parent = ''): boolean {
+  if (Array.isArray(value)) {
+    let changed = false;
+    for (const item of value) {
+      if (stripCredentialFields(item, parent)) changed = true;
+    }
+    return changed;
+  }
+  if (!value || typeof value !== 'object') return false;
+
+  let changed = false;
+  const record = value as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    const field = record[key];
+    const emptyString = field === '';
+    const protectedValue = typeof field === 'string' && field.startsWith('enc:v2:');
+    const sensitive =
+      parent === 'encryptedValues' ||
+      ['appSecret', 'headers', 'body', 'args'].includes(key) ||
+      (key === 'url' && (parent !== 'proxy' || String(field).includes('@')));
+    if (key === 'externalNotification' && field && typeof field === 'object') {
+      const notification = field as Record<string, unknown>;
+      if (Array.isArray(notification.configs)) {
+        const kept = notification.configs.filter((channel) => channel?.type !== 'legacyWebhook');
+        if (kept.length !== notification.configs.length) {
+          notification.configs = kept;
+          if (!kept.length && notification.delivery && typeof notification.delivery === 'object') {
+            Object.assign(notification.delivery, { enable: false });
+          }
+          changed = true;
+        }
+      }
+    }
+    if (
+      key === 'runResultWebhook'
+      || CREDENTIAL_BACKUP_KEYS.has(key)
+      || (sensitive && !emptyString && !protectedValue)
+    ) {
+      delete record[key];
+      changed = true;
+    } else if (stripCredentialFields(record[key], key)) {
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+/**
+ * 返回脱敏后的备份 JSON；无法解析（包括 JSONC 解析失败）时返回 null。
+ *
+ * 调用方必须把 null 视为“不能安全脱敏”，跳过该备份的写入/保留，而不是把
+ * 原始内容写回备份池——否则含注释的旧配置可能把 CDK/PAT 原样带进备份。
+ */
+export function sanitizeCredentialBackup(content: string): string | null {
+  let parsed: unknown;
+  try {
+    parsed = parseJsoncStrict(content, 'config backup');
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+
+  stripCredentialFields(parsed);
+  // 重新序列化而不是返回原文：原文里的 JSONC 注释同样可能夹带 CDK/PAT，
+  // 备份只需要配置值，不需要注释。
+  return JSON.stringify(parsed, null, 2);
+}
+
+/**
+ * 清理备份池中已有的凭据字段。启动时和保存配置后各执行一次，
+ * 覆盖旧版本留下的明文/密文备份，以及用户刚清空凭据的场景。
+ */
+export async function scrubCredentialFieldsFromBackups(projectName?: string): Promise<void> {
+  if (!isTauri()) return;
+
+  try {
+    const backups = await listBackupsNewestFirst(projectName);
+    if (backups.length === 0) return;
+
+    const { readTextFile, writeTextFile } = await import('@tauri-apps/plugin-fs');
+    for (const backup of backups) {
+      try {
+        const content = await readTextFile(backup.path);
+        const sanitized = sanitizeCredentialBackup(content);
+        if (sanitized === null) {
+          log.warn(`备份配置无法安全脱敏，跳过清理: ${backup.name}`);
+          continue;
+        }
+        if (sanitized !== content) {
+          await writeTextFile(backup.path, sanitized);
+          log.info(`已清理备份中的凭据字段: ${backup.name}`);
+        }
+      } catch (err) {
+        log.warn(`清理备份失败（忽略）: ${backup.path}`, err);
+      }
+    }
+  } catch (err) {
+    // 清理失败不能阻止配置加载或保存
+    log.warn('清理配置备份中的凭据字段失败（忽略）:', err);
+  }
+}
+
 /** 配置损坏后的自愈结果，供 UI 提示用户 */
 export interface ConfigRecoveryNotice {
   kind: 'restored' | 'reset';
   /** kind 为 restored 时，被采用的那份备份的时间（用于展示） */
   backupTime?: string;
-}
-
-let _recoveryNotice: ConfigRecoveryNotice | null = null;
-
-/** 取走并清空自愈通知（与 markSelfSave / consumeSelfSave 同一模式） */
-export function consumeConfigRecoveryNotice(): ConfigRecoveryNotice | null {
-  const notice = _recoveryNotice;
-  _recoveryNotice = null;
-  return notice;
 }
 
 /**
@@ -71,11 +180,6 @@ function getConfigFileName(projectName?: string): string {
   return projectName ? `mxu-${projectName}.json` : 'mxu.json';
 }
 
-/** 获取配置目录路径（同步版本，用于已知 dataPath 的场景） */
-function getConfigDirSync(dataPath: string): string {
-  return joinPath(dataPath || '.', CONFIG_DIR);
-}
-
 /** 获取配置文件完整路径（同步版本，用于已知 dataPath 的场景） */
 function getConfigPathSync(dataPath: string, projectName?: string): string {
   return joinPath(dataPath || '.', CONFIG_DIR, getConfigFileName(projectName));
@@ -89,6 +193,9 @@ function getConfigPathSync(dataPath: string, projectName?: string): string {
 export async function loadConfig(basePath: string, projectName?: string): Promise<MxuConfig> {
   if (isTauri()) {
     const configPath = getConfigPathSync(basePath, projectName);
+
+    // 旧版本备份可能含明文或可逆的 CDK / GitHub Token；启动时先清理，避免恢复时带回来。
+    await scrubCredentialFieldsFromBackups(projectName);
 
     log.debug('加载配置, 路径:', configPath);
 
@@ -111,17 +218,14 @@ export async function loadConfig(basePath: string, projectName?: string): Promis
           const parsed = parseJsonc<MxuConfig>(content, configPath);
           if (isValidMxuConfig(parsed)) {
             log.info('配置加载成功');
-            return parsed;
+            return openConfigSecrets(parsed);
           }
           log.error('配置文件结构无效');
         }
       }
 
-      // 文件存在但不可用：尝试从备份自愈。
-      // 文件不存在时不做恢复，那是全新安装或用户主动移走了配置。
-      const recovered = await tryRecoverConfig(basePath, projectName);
-      if (recovered) return recovered;
-      return defaultConfig;
+      // Rust 已在启动时验证备份并尝试恢复。仍不可读时禁止用默认配置覆盖。
+      throw new Error('配置读取失败，请检查原文件、备份和系统凭据库');
     } else {
       log.info('配置文件不存在，使用默认配置');
     }
@@ -163,18 +267,35 @@ export async function loadConfig(basePath: string, projectName?: string): Promis
 }
 
 /**
- * 保存配置到文件
+ * 保存配置到文件（同一目标路径自动串行化，避免并发保存互踩临时文件或旧快照反盖新配置）
  * @param basePath 基础路径（exe 所在目录）
  * @param config 配置对象
  * @param projectName 项目名称（来自 interface.json 的 name 字段）
  */
-export async function saveConfig(
+export function saveConfig(
   basePath: string,
   config: MxuConfig,
   projectName?: string,
 ): Promise<boolean> {
+  const queueKey = isTauri()
+    ? `tauri:${getConfigPathSync(basePath, projectName)}`
+    : `web:${projectName ?? ''}`;
+  const prev = _saveQueues.get(queueKey) ?? Promise.resolve();
+  const current = prev
+    .catch(() => undefined)
+    .then(() => saveConfigInternal(config));
+  const settled = current.finally(() => {
+    if (_saveQueues.get(queueKey) === settled) {
+      _saveQueues.delete(queueKey);
+    }
+  });
+  _saveQueues.set(queueKey, settled);
+  return current;
+}
+
+async function saveConfigInternal(config: MxuConfig): Promise<boolean> {
   if (!isTauri()) {
-    // 浏览器环境：优先通过后端 HTTP API 持久化（多端一致性）
+    // WebUI 只向后端保存，失败后保留脏状态。
     try {
       markSelfSave();
       await apiPut<{ ok: boolean }>('/config', config);
@@ -182,114 +303,31 @@ export async function saveConfig(
       return true;
     } catch {
       consumeSelfSave();
-      // API 不可用，回退到 localStorage（离线/开发预览模式）
-    }
-
-    try {
-      const storageKey = projectName ? `mxu-config-${projectName}` : 'mxu-config';
-      localStorage.setItem(storageKey, JSON.stringify(config));
-      log.debug('配置已保存到 localStorage（API 不可用时的回退）');
-      return true;
-    } catch {
+      log.warn('配置保存失败，后端 API 不可用');
       return false;
     }
   }
 
-  const configDir = getConfigDirSync(basePath);
-  const configPath = getConfigPathSync(basePath, projectName);
-
-  log.debug('保存配置, 路径:', configPath);
-
+  markSelfSave();
   try {
-    const { writeTextFile, mkdir, exists, readTextFile, rename, remove } =
-      await import('@tauri-apps/plugin-fs');
-
-    // 确保 config 目录存在
-    if (!(await exists(configDir))) {
-      log.debug('创建配置目录:', configDir);
-      await mkdir(configDir, { recursive: true });
-    }
-
-    // 保护：拒绝用空实例覆盖已有的非空配置，避免“配置被清空”
-    if (config.instances.length === 0 && (await exists(configPath))) {
-      try {
-        const existingContent = await readTextFile(configPath);
-        const existingConfig = parseJsonc<Partial<MxuConfig>>(existingContent, configPath);
-        const existingInstances = Array.isArray(existingConfig.instances)
-          ? existingConfig.instances
-          : [];
-        if (existingInstances.length > 0) {
-          log.error('检测到空实例覆盖风险，已拒绝保存:', configPath);
-          return false;
-        }
-      } catch (err) {
-        // 读取旧配置失败时，保持保守策略：拒绝覆盖，避免误清空
-        log.error('读取现有配置失败，已拒绝覆盖保存:', err);
-        return false;
-      }
-    }
-
-    // 滚动备份：把磁盘上的上一代配置存进备份池。
-    // 内含 1 天间隔判定，绝大多数保存会在这里直接返回。
-    await rollingBackup(basePath, projectName);
-
-    const content = JSON.stringify(config, null, 2);
-    // 原子写：先写到 .tmp，再 rename 覆盖正式文件。
-    // 这样即使进程在写入中途被杀（典型场景：自动更新后 Tauri relaunch
-    // 触发 beforeunload，writeTextFile 已经把目标文件截断为 0 字节但内容还没
-    // 落盘），目标文件也只会停留在上一份完整内容，不会出现空 / 损坏的
-    // mxu-{projectName}.json。
-    const tempPath = configPath + '.tmp';
-    try {
-      await writeTextFile(tempPath, content);
-      await rename(tempPath, configPath);
-    } catch (err) {
-      // 写入或重命名失败时清理半成品 .tmp，避免遗留垃圾
-      try {
-        if (await exists(tempPath)) {
-          await remove(tempPath);
-        }
-      } catch (cleanupErr) {
-        log.debug('清理临时配置文件失败（忽略）:', cleanupErr);
-      }
-      throw err;
-    }
-    log.info('配置保存成功');
-
-    // 通知 Rust 后端更新内存缓存并广播 config-changed 给所有其他客户端
-    try {
-      markSelfSave();
-      const { invoke } = await import('@tauri-apps/api/core');
-      await invoke('notify_config_changed', { config });
-    } catch (err) {
-      consumeSelfSave();
-      log.debug('notify_config_changed 调用失败（不影响保存）:', err);
-    }
-
+    const { invoke } = await import('@tauri-apps/api/core');
+    await invoke('save_desktop_config', { config });
     return true;
   } catch (err) {
+    consumeSelfSave();
     log.error('保存配置文件失败:', err);
     return false;
   }
 }
 
-/**
- * 浏览器环境下从 localStorage 加载配置
- * @param projectName 项目名称（来自 interface.json 的 name 字段）
- */
-export function loadConfigFromStorage(projectName?: string): MxuConfig | null {
-  if (isTauri()) return null;
-
+// 只向桌面 IPC 提交明文，凭据库错误必须中止本次读写。
+async function openConfigSecrets(config: MxuConfig): Promise<MxuConfig> {
+  const { invoke } = await import('@tauri-apps/api/core');
   try {
-    const storageKey = projectName ? `mxu-config-${projectName}` : 'mxu-config';
-    const stored = localStorage.getItem(storageKey);
-    if (stored) {
-      return JSON.parse(stored) as MxuConfig;
-    }
-  } catch {
-    // ignore
+    return await invoke<MxuConfig>('open_config_secrets', { config });
+  } catch (error) {
+    throw new Error(String(error));
   }
-  return null;
 }
 
 function formatTimestamp(date: Date): string {
@@ -308,12 +346,6 @@ function parseTimestampFromFilename(filename: string): Date | null {
     Number(match[5]),
     Number(match[6]),
   );
-}
-
-/** 供 toast 展示的备份时间 */
-function formatBackupDisplayTime(date: Date): string {
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
 interface BackupEntry {
@@ -354,9 +386,15 @@ async function listBackupsNewestFirst(projectName?: string): Promise<BackupEntry
   return backups;
 }
 
-/** 把内容写入备份池，返回备份文件名 */
-async function writeBackup(content: string, projectName?: string): Promise<string> {
+/** 把内容写入备份池，返回备份文件名；无法安全脱敏时返回 null 并跳过。 */
+async function writeBackup(content: string, projectName?: string): Promise<string | null> {
   const { exists, writeTextFile, mkdir } = await import('@tauri-apps/plugin-fs');
+
+  const sanitized = sanitizeCredentialBackup(content);
+  if (sanitized === null) {
+    log.warn('旧配置无法按 JSONC 安全脱敏，跳过本次备份');
+    return null;
+  }
 
   const backupDir = await getBackupDir();
   if (!(await exists(backupDir))) {
@@ -364,7 +402,7 @@ async function writeBackup(content: string, projectName?: string): Promise<strin
   }
 
   const backupFileName = `${getBackupPrefix(projectName)}${formatTimestamp(new Date())}.json`;
-  await writeTextFile(joinPath(backupDir, backupFileName), content);
+  await writeTextFile(joinPath(backupDir, backupFileName), sanitized);
   return backupFileName;
 }
 
@@ -382,123 +420,6 @@ async function pruneBackups(projectName?: string): Promise<void> {
       log.warn(`删除旧备份失败: ${stale.path}`, err);
     }
   }
-}
-
-/**
- * 下一次允许尝试滚动备份的时刻，纯粹作为廉价的提前返回缓存。
- *
- * 间隔的权威来源始终是备份目录里最新那份的文件名时间戳——只靠内存变量的话，
- * 每次启动都会归零，用户一天开关几次程序就会各备份一次，1 天的间隔约束等于失效。
- */
-let nextBackupAllowedAt: number | null = null;
-
-/**
- * 滚动备份：把磁盘上的当前配置（即上一代内容）复制进备份池。
- *
- * 备份旧文件而不是即将写入的新内容——旧文件写入更早，数据大概率已经落盘，
- * 拿来当备份更可靠。当前文件本身已损坏时跳过，避免把损坏内容灌进备份池。
- */
-async function rollingBackup(basePath: string, projectName?: string): Promise<void> {
-  try {
-    const now = Date.now();
-    if (nextBackupAllowedAt !== null && now < nextBackupAllowedAt) return;
-
-    const backups = await listBackupsNewestFirst(projectName);
-    const newest = backups[0];
-    if (newest && now - newest.time.getTime() < BACKUP_MIN_INTERVAL_MS) {
-      nextBackupAllowedAt = newest.time.getTime() + BACKUP_MIN_INTERVAL_MS;
-      return;
-    }
-
-    const { exists, readTextFile } = await import('@tauri-apps/plugin-fs');
-    const configPath = getConfigPathSync(basePath, projectName);
-    if (!(await exists(configPath))) return;
-
-    const content = await readTextFile(configPath);
-    if (
-      isCorruptContent(content) ||
-      !isValidMxuConfig(parseJsonc<MxuConfig>(content, configPath))
-    ) {
-      log.warn('当前配置文件不可用，跳过滚动备份');
-      return;
-    }
-
-    // 与最新一份备份内容完全相同时没有备份价值；推迟下次尝试，避免每次保存都重复读盘
-    if (newest) {
-      try {
-        if ((await readTextFile(newest.path)) === content) {
-          nextBackupAllowedAt = now + BACKUP_MIN_INTERVAL_MS;
-          return;
-        }
-      } catch {
-        // 最新备份读不出来，当作需要重新备份
-      }
-    }
-
-    const backupFileName = await writeBackup(content, projectName);
-    nextBackupAllowedAt = Date.now() + BACKUP_MIN_INTERVAL_MS;
-    log.info(`配置已滚动备份: ${backupFileName}`);
-
-    await pruneBackups(projectName);
-  } catch (err) {
-    // 备份失败不能影响配置保存本身
-    log.warn('滚动备份失败（不影响配置保存）:', err);
-  }
-}
-
-/**
- * 配置损坏时尝试从备份池恢复，成功返回恢复出的配置。
- *
- * 按时间从新到旧逐个校验，取第一份有效的。必须能继续往前退——同一次崩溃很可能
- * 把最新那份备份也一起打成全零。
- */
-async function tryRecoverConfig(basePath: string, projectName?: string): Promise<MxuConfig | null> {
-  const { exists, readTextFile, writeTextFile, rename } = await import('@tauri-apps/plugin-fs');
-  const configPath = getConfigPathSync(basePath, projectName);
-
-  // 保留损坏文件，便于事后排查与提 issue
-  try {
-    if (await exists(configPath)) {
-      const corruptPath = `${configPath}.corrupt-${formatTimestamp(new Date())}`;
-      await rename(configPath, corruptPath);
-      log.warn(`已保留损坏的配置文件: ${corruptPath}`);
-    }
-  } catch (err) {
-    log.warn('保留损坏配置文件失败（继续尝试恢复）:', err);
-  }
-
-  let backups: BackupEntry[] = [];
-  try {
-    backups = await listBackupsNewestFirst(projectName);
-  } catch (err) {
-    log.error('读取备份目录失败:', err);
-  }
-
-  for (const backup of backups) {
-    try {
-      const content = await readTextFile(backup.path);
-      if (isCorruptContent(content)) {
-        log.warn(`备份已损坏，尝试更早的一份: ${backup.name}`);
-        continue;
-      }
-      const parsed = parseJsonc<MxuConfig>(content, backup.path);
-      if (!isValidMxuConfig(parsed)) {
-        log.warn(`备份结构无效，尝试更早的一份: ${backup.name}`);
-        continue;
-      }
-
-      await writeTextFile(configPath, content);
-      _recoveryNotice = { kind: 'restored', backupTime: formatBackupDisplayTime(backup.time) };
-      log.info(`配置已从备份恢复: ${backup.name}`);
-      return parsed;
-    } catch (err) {
-      log.warn(`备份不可用，尝试更早的一份: ${backup.name}`, err);
-    }
-  }
-
-  _recoveryNotice = { kind: 'reset' };
-  log.error('没有可用备份，配置将重置为默认值');
-  return null;
 }
 
 /**
@@ -530,7 +451,7 @@ export async function backupConfigBeforeUpdate(
     }
 
     const backupFileName = await writeBackup(content, projectName);
-    nextBackupAllowedAt = Date.now() + BACKUP_MIN_INTERVAL_MS;
+    if (!backupFileName) return;
     log.info(`配置文件已备份: ${backupFileName}`);
 
     await pruneBackups(projectName);

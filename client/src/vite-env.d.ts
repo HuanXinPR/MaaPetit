@@ -8,6 +8,7 @@ declare module 'driver.js' {
     destroy: () => void;
     isActive: () => boolean;
     moveNext: () => void;
+    movePrevious: () => void;
   }
 
   export interface PopoverDOM {
@@ -30,8 +31,16 @@ declare module 'driver.js' {
       side: 'left' | 'right' | 'top' | 'bottom';
       align: 'start' | 'center' | 'end';
       showButtons: Array<'next' | 'previous' | 'close'>;
+      prevBtnText?: string;
       nextBtnText?: string;
       doneBtnText?: string;
+      onPrevClick?: (
+        _el: unknown,
+        _step: unknown,
+        context: {
+          driver: Driver;
+        },
+      ) => void;
       onNextClick?: (
         _el: unknown,
         _step: unknown,
@@ -45,6 +54,8 @@ declare module 'driver.js' {
   export interface DriverConfig {
     steps: DriverStep[];
     animate: boolean;
+    showProgress?: boolean;
+    progressText?: string;
     overlayColor: string;
     overlayOpacity: number;
     stagePadding: number;

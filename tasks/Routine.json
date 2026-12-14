@@ -491,7 +491,9 @@
       "default_check": true,
       "entry": "MaaPetit_ClaimMail",
       "controller": [
-        "petit_windows"
+        "petit_windows",
+        "petit_linux_gamescope",
+        "petit_linux_portal"
       ],
       "option": [
         "Mail_DeleteRead"
@@ -507,7 +509,9 @@
       "default_check": true,
       "entry": "MaaPetit_ClaimEvents",
       "controller": [
-        "petit_windows"
+        "petit_windows",
+        "petit_linux_gamescope",
+        "petit_linux_portal"
       ]
     },
     {
@@ -520,7 +524,9 @@
       "default_check": true,
       "entry": "MaaPetit_ClaimFootprints",
       "controller": [
-        "petit_windows"
+        "petit_windows",
+        "petit_linux_gamescope",
+        "petit_linux_portal"
       ]
     },
     {
@@ -533,7 +539,9 @@
       "default_check": true,
       "entry": "MaaPetit_ClaimEncyclopedia",
       "controller": [
-        "petit_windows"
+        "petit_windows",
+        "petit_linux_gamescope",
+        "petit_linux_portal"
       ]
     },
     {
@@ -546,7 +554,9 @@
       "default_check": false,
       "entry": "MaaPetit_ClaimBazaarDaily",
       "controller": [
-        "petit_windows"
+        "petit_windows",
+        "petit_linux_gamescope",
+        "petit_linux_portal"
       ]
     },
     {
@@ -559,7 +569,9 @@
       "default_check": false,
       "entry": "MaaPetit_AutoNavigate",
       "controller": [
-        "petit_windows"
+        "petit_windows",
+        "petit_linux_gamescope",
+        "petit_linux_portal"
       ],
       "option": [
         "Nav_Mode",
@@ -576,7 +588,9 @@
       "default_check": false,
       "entry": "MaaPetit_NpcChat",
       "controller": [
-        "petit_windows"
+        "petit_windows",
+        "petit_linux_gamescope",
+        "petit_linux_portal"
       ],
       "option": [
         "NpcChat_Target",
@@ -595,7 +609,9 @@
       "default_check": false,
       "entry": "MaaPetit_RedeemCodes",
       "controller": [
-        "petit_windows"
+        "petit_windows",
+        "petit_linux_gamescope",
+        "petit_linux_portal"
       ],
       "option": [
         "Redeem_UseBuiltin",

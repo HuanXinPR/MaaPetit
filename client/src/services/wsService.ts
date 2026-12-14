@@ -28,6 +28,7 @@ export interface WsAgentOutputPayload {
 export type WsMessage =
   | { type: 'maa-callback'; payload: WsMaaCallbackPayload }
   | { type: 'maa-agent-output'; payload: WsAgentOutputPayload }
+  | { type: 'maa-agent-event'; payload: unknown }
   | { type: 'config-changed'; payload: undefined }
   | { type: 'state-changed'; payload: { instance_id: string; kind: string } };
 
@@ -37,6 +38,7 @@ export type WsMessage =
 
 type MaaCallbackHandler = (message: string, details: string) => void;
 type AgentOutputHandler = (instanceId: string, stream: string, line: string) => void;
+type AgentEventHandler = (payload: unknown) => void;
 type ConfigChangedHandler = () => void;
 type StateChangedHandler = (instanceId: string, kind: string) => void;
 type ConnectionStatusHandler = (connected: boolean) => void;
@@ -54,6 +56,7 @@ let serverPort: number | null = null;
 
 const maaCallbackHandlers = new Set<MaaCallbackHandler>();
 const agentOutputHandlers = new Set<AgentOutputHandler>();
+const agentEventHandlers = new Set<AgentEventHandler>();
 const configChangedHandlers = new Set<ConfigChangedHandler>();
 const stateChangedHandlers = new Set<StateChangedHandler>();
 const connectionStatusHandlers = new Set<ConnectionStatusHandler>();
@@ -65,6 +68,27 @@ let hasEverConnected = false;
 /** 是否发生过一次意外断连（供晚注册的订阅者恢复当前断连态） */
 let hasUnexpectedDisconnect = false;
 
+function safeInvoke<T extends unknown[]>(
+  handlers: Set<(...args: T) => void>,
+  label: string,
+  ...args: T
+) {
+  for (const handler of [...handlers]) {
+    try {
+      handler(...args);
+    } catch (error) {
+      log.warn(`WebSocket ${label} 订阅者执行异常:`, error);
+    }
+  }
+}
+
+function unbindSocket(socket: WebSocket) {
+  socket.removeEventListener('open', onOpen);
+  socket.removeEventListener('close', onClose);
+  socket.removeEventListener('error', onError);
+  socket.removeEventListener('message', onMessage);
+}
+
 function notifyConnectionStatus(connected: boolean, force = false) {
   const changed = connected !== currentlyConnected;
   currentlyConnected = connected;
@@ -73,7 +97,7 @@ function notifyConnectionStatus(connected: boolean, force = false) {
     hasUnexpectedDisconnect = false;
   }
   if (!changed && !force) return;
-  connectionStatusHandlers.forEach((h) => h(connected));
+  safeInvoke(connectionStatusHandlers, 'connection-status', connected);
 }
 
 // ============================================================================
@@ -127,7 +151,9 @@ function scheduleReconnect() {
   reconnectDelay = Math.min(reconnectDelay * 2, 30000);
 }
 
-function onOpen() {
+function onOpen(event: Event) {
+  if (event.currentTarget !== ws) return;
+
   log.info('WebSocket 已连接');
   reconnectDelay = 1000;
 
@@ -141,6 +167,10 @@ function onOpen() {
 }
 
 function onClose(event: CloseEvent) {
+  const socket = event.currentTarget as WebSocket | null;
+  if (!socket || socket !== ws) return;
+
+  unbindSocket(socket);
   ws = null;
   currentlyConnected = false;
   if (!stopped) {
@@ -152,12 +182,15 @@ function onClose(event: CloseEvent) {
   }
 }
 
-function onError() {
+function onError(event: Event) {
+  if (event.currentTarget !== ws) return;
   // 错误通常紧接着 onClose，不需要额外处理
   log.debug('WebSocket 发生错误');
 }
 
 function onMessage(event: MessageEvent) {
+  if (event.currentTarget !== ws) return;
+
   let msg: WsMessage;
   try {
     msg = JSON.parse(event.data as string) as WsMessage;
@@ -168,18 +201,25 @@ function onMessage(event: MessageEvent) {
 
   switch (msg.type) {
     case 'maa-callback':
-      maaCallbackHandlers.forEach((h) => h(msg.payload.message, msg.payload.details));
+      safeInvoke(maaCallbackHandlers, 'maa-callback', msg.payload.message, msg.payload.details);
       break;
     case 'maa-agent-output':
-      agentOutputHandlers.forEach((h) =>
-        h(msg.payload.instance_id, msg.payload.stream, msg.payload.line),
+      safeInvoke(
+        agentOutputHandlers,
+        'maa-agent-output',
+        msg.payload.instance_id,
+        msg.payload.stream,
+        msg.payload.line,
       );
       break;
+    case 'maa-agent-event':
+      safeInvoke(agentEventHandlers, 'maa-agent-event', msg.payload);
+      break;
     case 'config-changed':
-      configChangedHandlers.forEach((h) => h());
+      safeInvoke(configChangedHandlers, 'config-changed');
       break;
     case 'state-changed':
-      stateChangedHandlers.forEach((h) => h(msg.payload.instance_id, msg.payload.kind));
+      safeInvoke(stateChangedHandlers, 'state-changed', msg.payload.instance_id, msg.payload.kind);
       break;
     default:
       log.debug('收到未知 WS 消息类型:', (msg as { type: string }).type);
@@ -194,6 +234,16 @@ function onMessage(event: MessageEvent) {
 export function connect(): void {
   if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
     return;
+  }
+
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+
+  if (ws) {
+    unbindSocket(ws);
+    ws = null;
   }
 
   stopped = false;
@@ -211,14 +261,18 @@ export function connect(): void {
 export function disconnect(): void {
   stopped = true;
   currentlyConnected = false;
+  hasEverConnected = false;
   hasUnexpectedDisconnect = false;
+  reconnectDelay = 1000;
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
   }
   if (ws) {
-    ws.close();
+    const socket = ws;
     ws = null;
+    unbindSocket(socket);
+    socket.close();
   }
 }
 
@@ -243,6 +297,12 @@ export function onAgentOutput(handler: AgentOutputHandler): () => void {
   return () => agentOutputHandlers.delete(handler);
 }
 
+/** 订阅 Agent 结构化业务事件，返回取消订阅函数 */
+export function onAgentEvent(handler: AgentEventHandler): () => void {
+  agentEventHandlers.add(handler);
+  return () => agentEventHandlers.delete(handler);
+}
+
 /** 订阅 config-changed 事件，返回取消订阅函数 */
 export function onConfigChanged(handler: ConfigChangedHandler): () => void {
   configChangedHandlers.add(handler);
@@ -259,8 +319,11 @@ export function onStateChanged(handler: StateChangedHandler): () => void {
 export function onConnectionStatus(handler: ConnectionStatusHandler): () => void {
   connectionStatusHandlers.add(handler);
   if (currentlyConnected || hasUnexpectedDisconnect) {
-    handler(currentlyConnected);
+    try {
+      handler(currentlyConnected);
+    } catch (error) {
+      log.warn('WebSocket connection-status 初始回放异常:', error);
+    }
   }
   return () => connectionStatusHandlers.delete(handler);
 }
-

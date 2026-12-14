@@ -12,10 +12,12 @@ import type {
   TaskConfig,
   ControllerTelemetryInfo,
   InstanceRuntimeInfo,
+  ReleaseControllerOutcome,
 } from '@/types/maa';
 import { loggers } from '@/utils/logger';
 import { redactSecretsInText } from '@/utils/passwordOptionValues';
 import { isTauri } from '@/utils/paths';
+import { randomUUID } from '@/utils/randomUUID';
 import i18n from '@/i18n';
 import { apiDelete, apiGet, apiPost, apiPut, getApiBase } from '@/utils/backendApi';
 import * as wsService from '@/services/wsService';
@@ -240,35 +242,56 @@ export const maaService = {
     }
   },
 
+  /** 窗口匹配失败后单独查询原因，保留正常搜索的连接缓存。 */
+  async diagnoseWin32WindowSearch(classRegex?: string, windowRegex?: string): Promise<string> {
+    if (!classRegex || !windowRegex) return 'controller.noWindowsHint';
+    try {
+      const reason = isTauri()
+        ? await invoke<string>('maa_diagnose_win32_windows', { classRegex, windowRegex })
+        : await apiGet<string>('/maa/windows?' + new URLSearchParams({
+            class_regex: classRegex,
+            window_regex: windowRegex,
+            diagnostics: 'true',
+          }).toString());
+      return 'controller.' + reason;
+    } catch {
+      return 'controller.noWindowsHint';
+    }
+  },
+
   /**
    * 查找 WlRoots 可用的 Wayland socket
    */
-  async findWlrootsSockets(): Promise<string[]> {
-    log.info('搜索 WlRoots socket...');
+  async findWlrootsSockets(quiet = false): Promise<string[]> {
+    if (!quiet) log.info('搜索 WlRoots socket...');
     const sockets = isTauri()
       ? await invoke<string[]>('maa_find_wlroots_sockets')
       : await apiGet<string[]>('/maa/wlroots-sockets');
-    log.info('找到 WlRoots socket:', sockets.length, '个');
-    sockets.forEach((socket, i) => {
-      log.debug(`  socket[${i}]: ${socket}`);
-    });
+    if (!quiet) {
+      log.info('找到 WlRoots socket:', sockets.length, '个');
+      sockets.forEach((socket, i) => {
+        log.debug(`  socket[${i}]: ${socket}`);
+      });
+    }
     return sockets;
   },
 
   /**
    * 查找 gamescope 实例（同一 display 上的截图节点 + libei 输入 socket）
    */
-  async findGamescopeInstances(): Promise<GamescopeInstance[]> {
-    log.info('搜索 gamescope 实例...');
+  async findGamescopeInstances(quiet = false): Promise<GamescopeInstance[]> {
+    if (!quiet) log.info('搜索 gamescope 实例...');
     const instances = isTauri()
       ? await invoke<GamescopeInstance[]>('maa_find_gamescope_instances')
       : await apiGet<GamescopeInstance[]>('/maa/gamescope-instances');
-    log.info('找到 gamescope 实例:', instances.length, '个');
-    instances.forEach((inst, i) => {
-      log.debug(
-        `  实例[${i}]: display_no=${inst.display_no}, pipewire_node_id=${inst.pipewire_node_id}, eis_socket_path=${inst.eis_socket_path}`,
-      );
-    });
+    if (!quiet) {
+      log.info('找到 gamescope 实例:', instances.length, '个');
+      instances.forEach((inst, i) => {
+        log.debug(
+          `  实例[${i}]: display_no=${inst.display_no}, pipewire_node_id=${inst.pipewire_node_id}, eis_socket_path=${inst.eis_socket_path}`,
+        );
+      });
+    }
     return instances;
   },
 
@@ -300,6 +323,45 @@ export const maaService = {
     }
     await invoke('maa_destroy_instance', { instanceId });
     log.info('销毁实例成功:', instanceId);
+  },
+
+  /**
+   * 只断开游戏窗口，保留实例、已加载的资源、运行日志和任务结果
+   * @param instanceId 实例 ID
+   */
+  async releaseController(instanceId: string): Promise<ReleaseControllerOutcome> {
+    const outcome = isTauri()
+      ? await invoke<ReleaseControllerOutcome>('maa_release_controller', { instanceId })
+      : (
+          await apiPost<{ outcome: ReleaseControllerOutcome }>(
+            `/maa/instances/${instanceId}/disconnect`,
+            {},
+          )
+        ).outcome;
+    if (outcome === 'released') log.info('已断开游戏窗口:', instanceId);
+    return outcome;
+  },
+
+  /**
+   * 开始任务期间占用游戏窗口，避免桌面端在中途空闲断开
+   * @param instanceId 实例 ID
+   * @returns 释放占用的函数（可重复调用）
+   */
+  async holdWindow(instanceId: string): Promise<() => Promise<void>> {
+    const holdId = isTauri()
+      ? await invoke<number>('maa_acquire_window_hold', { instanceId })
+      : (await apiPost<{ holdId: number }>(`/maa/instances/${instanceId}/window-hold`, {}))
+          .holdId;
+    let released = false;
+    return async () => {
+      if (released) return;
+      released = true;
+      if (isTauri()) {
+        await invoke('maa_release_window_hold', { holdId });
+      } else {
+        await apiDelete(`/maa/instances/${instanceId}/window-hold/${holdId}`);
+      }
+    };
   },
 
   /**
@@ -393,8 +455,8 @@ export const maaService = {
       instanceId,
       ', 入口:',
       entry,
-      ', pipelineOverride:',
-      pipelineOverride,
+      ', override length:',
+      pipelineOverride.length,
     );
     if (!isTauri()) {
       const result = await apiPost<{ taskIds: number[] }>(
@@ -419,15 +481,28 @@ export const maaService = {
    * 停止任务
    * @param instanceId 实例 ID
    */
-  async stopTask(instanceId: string): Promise<void> {
-    log.info('停止任务, 实例:', instanceId);
-    if (!isTauri()) {
-      await apiPost(`/maa/instances/${instanceId}/tasks/stop`);
-      log.info('停止任务请求已发送 (HTTP)');
-      return;
+  async stopTask(instanceId: string, stopToken?: string): Promise<string | null> {
+    if (isTauri()) return invoke<string | null>('maa_stop_task', { instanceId, stopToken });
+    const query = stopToken ? '?stop_token=' + encodeURIComponent(stopToken) : '';
+    const result = await apiPost<{ ok: boolean; stopToken?: string }>(
+      '/maa/instances/' + instanceId + '/tasks/stop' + query,
+    );
+    return result.ok ? result.stopToken ?? null : null;
+  },
+
+  /**
+   * 取走「用户主动停止」标记。
+   * 标记由后端在 stop_task_impl 里统一记录，桌面端与 Web UI 的停止都会留下它，
+   * 通知结算据此判断本轮是否被用户取消。
+   */
+  async takeStopRequest(instanceId: string): Promise<boolean> {
+    if (!isTauri()) return false;
+    try {
+      return await invoke<boolean>('maa_take_stop_request', { instanceId });
+    } catch (error) {
+      log.warn('读取停止标记失败:', error);
+      return false;
     }
-    await invoke('maa_stop_task', { instanceId });
-    log.info('停止任务请求已发送');
   },
 
   /**
@@ -447,8 +522,8 @@ export const maaService = {
       instanceId,
       ', taskId:',
       taskId,
-      ', override:',
-      pipelineOverride,
+      ', override length:',
+      pipelineOverride.length,
     );
     const success = isTauri()
       ? await invoke<boolean>('maa_override_pipeline', {
@@ -474,8 +549,10 @@ export const maaService = {
    */
   async isRunning(instanceId: string): Promise<boolean> {
     if (!isTauri()) {
-      const state = await this.getInstanceState(instanceId);
-      return state?.isRunning ?? false;
+      const states = await apiGet<{
+        instances?: Record<string, { is_running?: boolean }>;
+      }>('/maa/state');
+      return Boolean(states.instances?.[instanceId]?.is_running);
     }
     const running = await invoke<boolean>('maa_is_running', { instanceId });
     return running;
@@ -492,6 +569,31 @@ export const maaService = {
       return fetchScreenshotDataUrl(instanceId).catch(() => '');
     }
     return await invoke<string>('maa_get_cached_image', { instanceId });
+  },
+
+  /**
+   * 抓取一帧并返回原始画面宽高，用于自动识别游戏画面比例。
+   */
+  async captureFrameSize(instanceId: string): Promise<{ width: number; height: number } | null> {
+    try {
+      if (isTauri()) {
+        const [width, height] = await invoke<[number, number]>('maa_capture_frame_size', { instanceId });
+        return { width, height };
+      }
+      // 浏览器模式：后端截图循环已维护缓存，直接读取 PNG 头。
+      const resp = await fetch(`${getApiBase()}/maa/instances/${instanceId}/screenshot`);
+      if (!resp.ok) return null;
+      const buffer = await resp.arrayBuffer();
+      const bytes = new Uint8Array(buffer);
+      if (bytes.length < 24) return null;
+      const signature = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+      if (!signature.every((value, index) => bytes[index] === value)) return null;
+      const view = new DataView(buffer);
+      return { width: view.getUint32(16), height: view.getUint32(20) };
+    } catch (error) {
+      log.warn('读取游戏画面尺寸失败:', error);
+      return null;
+    }
   },
 
   /**
@@ -518,9 +620,8 @@ export const maaService = {
     const {
       devMode,
       projectInterface,
-      helpImproveRouteTelemetry,
+      helpImproveUsageTelemetry,
       helpImproveCoastalSamples,
-      helpImproveBlessingStats,
     } = useAppStore.getState();
     const hasDeveloperTask = tasks.some((task) => task.entry === ROUTE_TEST_ENTRY ||
       isDeveloperTask(projectInterface?.task.find((def) => def.entry === task.entry)));
@@ -537,26 +638,32 @@ export const maaService = {
       // 是否还在执行以 MaaTaskerRunning 的实时结果为准。
       if (Object.values(state.instances).some(item => item.isRunning))
         throw new Error('请先停止正在运行的任务组，再启动日常或辅助功能。');
-    const coastalSamplesEnabled =
-      !isTelemetryBlockedByBuild(projectInterface) && helpImproveCoastalSamples;
+    const telemetryAllowed = !isTelemetryBlockedByBuild(projectInterface);
+    const usageTelemetryEnabled = telemetryAllowed && helpImproveUsageTelemetry;
+    const coastalSamplesEnabled = telemetryAllowed && helpImproveCoastalSamples;
     piEnvs = {
       ...piEnvs,
       PI_MAAPETIT_DEV_MODE: devMode ? '1' : '0',
-      PI_MAAPETIT_ROUTE_TELEMETRY: helpImproveRouteTelemetry ? '1' : '0',
+      PI_MAAPETIT_USAGE_TELEMETRY: usageTelemetryEnabled ? '1' : '0',
       PI_MAAPETIT_COASTAL_SAMPLES: coastalSamplesEnabled ? '1' : '0',
       PI_MAAPETIT_COASTAL_UPLOAD_URL:
         projectInterface?.telemetry?.sentry?.coastal_sample_endpoint ?? '',
       PI_MAAPETIT_APP_VERSION: projectInterface?.version ?? '',
-      PI_MAAPETIT_BLESSING_STATS: helpImproveBlessingStats ? '1' : '0',
       PI_MAAPETIT_RUN_PLAN: JSON.stringify({
         schema_version: 1,
-        id: crypto.randomUUID(),
+        id: randomUUID(),
         instance: instanceId,
         entries: tasks.map(task => task.entry),
       }),
     };
+    const powerOption = useAppStore.getState().globalOptionValues?.TaskKeepAwake;
+    const keepAwake = powerOption?.type === 'select' ? powerOption.caseName : 'System';
     log.info('启动任务, 实例:', instanceId, ', 任务数:', tasks.length, ', cwd:', cwd || '.');
     tasks.forEach((task, i) => {
+      if (task.entry === 'MXU_LAUNCH' || task.entry === 'MXU_WEBHOOK') {
+        log.debug(`  任务[${i}]: entry=${task.entry}`);
+        return;
+      }
       const override =
         logRedactSecrets && logRedactSecrets.length > 0
           ? redactSecretsInText(task.pipeline_override, logRedactSecrets)
@@ -583,6 +690,7 @@ export const maaService = {
           tcp_compat_mode: tcpCompatMode || false,
           pi_envs: agentConfigs && agentConfigs.length > 0 && piEnvs ? piEnvs : null,
           controller_info: controllerInfo ?? null,
+          keep_awake: keepAwake,
         },
       );
       log.info('任务已提交 (HTTP), taskIds:', result.taskIds);
@@ -597,6 +705,7 @@ export const maaService = {
       tcpCompatMode: tcpCompatMode || false,
       piEnvs: hasAgent && piEnvs ? piEnvs : null,
       controllerInfo: controllerInfo ?? null,
+      keepAwake,
     });
     log.info('任务已提交, taskIds:', taskIds);
     return taskIds;
@@ -607,15 +716,13 @@ export const maaService = {
    * 停止 Agent 并断开连接
    * @param instanceId 实例 ID
    */
-  async stopAgent(instanceId: string): Promise<void> {
-    log.info('停止 Agent, 实例:', instanceId);
-    if (!isTauri()) {
-      await apiPost(`/maa/instances/${instanceId}/agent/stop`, {});
-      log.info('停止 Agent 成功 (HTTP)');
-      return;
-    }
-    await invoke('maa_stop_agent', { instanceId });
-    log.info('停止 Agent 成功');
+  async stopAgent(instanceId: string, stopToken: string): Promise<boolean> {
+    if (isTauri()) return invoke<boolean>('maa_stop_agent', { instanceId, stopToken });
+    const result = await apiPost<{ ok: boolean }>(
+      '/maa/instances/' + instanceId + '/agent/stop?stop_token=' + encodeURIComponent(stopToken),
+      {},
+    );
+    return result.ok;
   },
 
   /**
@@ -891,7 +998,7 @@ export const maaService = {
     if (!isTauri()) {
       throw new Error('此功能仅在 Tauri 环境中可用');
     }
-    log.info('执行动作:', program, args, '等待:', waitForExit, '使用cmd:', useCmd);
+    log.info('执行动作:', program, '等待:', waitForExit, '使用cmd:', useCmd);
     try {
       const exitCode = await invoke<number>('run_action', {
         instanceId,

@@ -1,0 +1,483 @@
+{
+  "crops": {
+    "30212": {
+      "enName": "Wheat",
+      "twName": "小麥",
+      "ingredientId": "wheat",
+      "maxFruits": 3,
+      "seasonRaw": "1,12",
+      "seedName": "小麦种子",
+      "seedEnName": "Wheat Seeds",
+      "seedShop": [
+        {
+          "name": "格连商店",
+          "prices": [
+            2
+          ],
+          "currency": "碎钱"
+        }
+      ],
+      "fruits": {
+        "stunted": 30214,
+        "normal": 30215,
+        "odd": 30216,
+        "bountiful": 30217,
+        "dreamcrown": 30218
+      }
+    },
+    "30213": {
+      "enName": "Tomato",
+      "twName": "番茄",
+      "ingredientId": "tomato",
+      "maxFruits": 3,
+      "seasonRaw": "1,12",
+      "seedName": "番茄种子",
+      "seedEnName": "Tomato Seeds",
+      "seedShop": [
+        {
+          "name": "格连商店",
+          "prices": [
+            2
+          ],
+          "currency": "碎钱"
+        }
+      ],
+      "fruits": {
+        "stunted": 30219,
+        "normal": 30220,
+        "odd": 30221,
+        "bountiful": 30222,
+        "dreamcrown": 30223
+      }
+    },
+    "30259": {
+      "enName": "Passion Fruit",
+      "twName": "百香果",
+      "ingredientId": "passion-fruit",
+      "maxFruits": 3,
+      "seasonRaw": "1,12",
+      "seedName": "百香果种子",
+      "seedEnName": "Passion Fruit Seeds",
+      "seedShop": [],
+      "fruits": {
+        "stunted": 30260,
+        "normal": 30261,
+        "odd": 30262,
+        "bountiful": 30263,
+        "dreamcrown": 30264
+      }
+    },
+    "120006": {
+      "enName": "Melon",
+      "twName": "甜瓜",
+      "ingredientId": "melon",
+      "maxFruits": 3,
+      "seasonRaw": "1,12",
+      "seedName": "甜瓜种子",
+      "seedEnName": "Melon Seeds",
+      "seedShop": [
+        {
+          "name": "格连商店",
+          "prices": [
+            2
+          ],
+          "currency": "碎钱"
+        }
+      ],
+      "fruits": {
+        "stunted": 120007,
+        "normal": 120008,
+        "odd": 120009,
+        "bountiful": 120010,
+        "dreamcrown": 120011
+      }
+    },
+    "120025": {
+      "enName": "Rice",
+      "twName": "水稻",
+      "ingredientId": "rice",
+      "maxFruits": 3,
+      "seasonRaw": "1,12",
+      "seedName": "水稻种子",
+      "seedEnName": "Rice Seeds",
+      "seedShop": [
+        {
+          "name": "格连商店",
+          "prices": [
+            2
+          ],
+          "currency": "碎钱"
+        }
+      ],
+      "fruits": {
+        "stunted": 120026,
+        "normal": 120027,
+        "odd": 120028,
+        "bountiful": 120029,
+        "dreamcrown": 120030
+      }
+    },
+    "120038": {
+      "enName": "Potato",
+      "twName": "馬鈴薯",
+      "ingredientId": "potato",
+      "maxFruits": 3,
+      "seasonRaw": "1,12",
+      "seedName": "土豆种子",
+      "seedEnName": "Potato Seeds",
+      "seedShop": [
+        {
+          "name": "格连商店",
+          "prices": [
+            2
+          ],
+          "currency": "碎钱"
+        }
+      ],
+      "fruits": {
+        "stunted": 120039,
+        "normal": 120040,
+        "odd": 120041,
+        "bountiful": 120042,
+        "dreamcrown": 120043
+      }
+    },
+    "120052": {
+      "enName": "Pineapple",
+      "twName": "鳳梨",
+      "ingredientId": "pineapple",
+      "maxFruits": 3,
+      "seasonRaw": "1,12",
+      "seedName": "菠萝种子",
+      "seedEnName": "Pineapple Seeds",
+      "seedShop": [
+        {
+          "name": "格连商店",
+          "prices": [
+            2
+          ],
+          "currency": "碎钱"
+        }
+      ],
+      "fruits": {
+        "stunted": 120053,
+        "normal": 120054,
+        "odd": 120055,
+        "bountiful": 120056,
+        "dreamcrown": 120057
+      }
+    },
+    "120066": {
+      "enName": "Cabbage",
+      "twName": "高麗菜",
+      "ingredientId": "cabbage",
+      "maxFruits": 3,
+      "seasonRaw": "1,12",
+      "seedName": "卷心菜种子",
+      "seedEnName": "Cabbage Seeds",
+      "seedShop": [
+        {
+          "name": "格连商店",
+          "prices": [
+            2
+          ],
+          "currency": "碎钱"
+        }
+      ],
+      "fruits": {
+        "stunted": 120067,
+        "normal": 120068,
+        "odd": 120069,
+        "bountiful": 120070,
+        "dreamcrown": 120071
+      }
+    },
+    "120080": {
+      "enName": "Pepper",
+      "twName": "辣椒",
+      "ingredientId": "chili",
+      "maxFruits": 3,
+      "seasonRaw": "1,12",
+      "seedName": "辣椒种子",
+      "seedEnName": "Pepper Seeds",
+      "seedShop": [
+        {
+          "name": "格连商店",
+          "prices": [
+            2
+          ],
+          "currency": "碎钱"
+        }
+      ],
+      "fruits": {
+        "stunted": 120081,
+        "normal": 120082,
+        "odd": 120083,
+        "bountiful": 120084,
+        "dreamcrown": 120085
+      }
+    },
+    "120094": {
+      "enName": "Corn",
+      "twName": "玉米",
+      "ingredientId": "corn",
+      "maxFruits": 3,
+      "seasonRaw": "1,12",
+      "seedName": "玉米种子",
+      "seedEnName": "Corn Seeds",
+      "seedShop": [
+        {
+          "name": "格连商店",
+          "prices": [
+            2
+          ],
+          "currency": "碎钱"
+        }
+      ],
+      "fruits": {
+        "stunted": 120095,
+        "normal": 120096,
+        "odd": 120097,
+        "bountiful": 120098,
+        "dreamcrown": 120099
+      }
+    },
+    "120108": {
+      "enName": "Strawberry",
+      "twName": "草莓",
+      "ingredientId": "strawberry",
+      "maxFruits": 3,
+      "seasonRaw": "1,12",
+      "seedName": "草莓种子",
+      "seedEnName": "Strawberry Seeds",
+      "seedShop": [
+        {
+          "name": "格连商店",
+          "prices": [
+            2
+          ],
+          "currency": "碎钱"
+        }
+      ],
+      "fruits": {
+        "stunted": 120109,
+        "normal": 120110,
+        "odd": 120111,
+        "bountiful": 120112,
+        "dreamcrown": 120113
+      }
+    },
+    "120122": {
+      "enName": "Cucumber",
+      "twName": "小黃瓜",
+      "ingredientId": "cucumber",
+      "maxFruits": 3,
+      "seasonRaw": "1,12",
+      "seedName": "黄瓜种子",
+      "seedEnName": "Cucumber Seeds",
+      "seedShop": [
+        {
+          "name": "格连商店",
+          "prices": [
+            2
+          ],
+          "currency": "碎钱"
+        }
+      ],
+      "fruits": {
+        "stunted": 120123,
+        "normal": 120124,
+        "odd": 120125,
+        "bountiful": 120126,
+        "dreamcrown": 120127
+      }
+    },
+    "120136": {
+      "enName": "Carrot",
+      "twName": "胡蘿蔔",
+      "ingredientId": "carrot",
+      "maxFruits": 3,
+      "seasonRaw": "1,12",
+      "seedName": "胡萝卜种子",
+      "seedEnName": "Carrot Seeds",
+      "seedShop": [
+        {
+          "name": "格连商店",
+          "prices": [
+            2
+          ],
+          "currency": "碎钱"
+        }
+      ],
+      "fruits": {
+        "stunted": 120137,
+        "normal": 120138,
+        "odd": 120139,
+        "bountiful": 120140,
+        "dreamcrown": 120141
+      }
+    },
+    "120150": {
+      "enName": "Eggplant",
+      "twName": "茄子",
+      "ingredientId": "eggplant",
+      "maxFruits": 3,
+      "seasonRaw": "1,12",
+      "seedName": "茄子种子",
+      "seedEnName": "Eggplant Seeds",
+      "seedShop": [
+        {
+          "name": "格连商店",
+          "prices": [
+            2
+          ],
+          "currency": "碎钱"
+        }
+      ],
+      "fruits": {
+        "stunted": 120151,
+        "normal": 120152,
+        "odd": 120153,
+        "bountiful": 120154,
+        "dreamcrown": 120155
+      }
+    },
+    "120164": {
+      "enName": "Garlic",
+      "twName": "大蒜",
+      "ingredientId": "garlic",
+      "maxFruits": 3,
+      "seasonRaw": "1,12",
+      "seedName": "大蒜种子",
+      "seedEnName": "Garlic Seeds",
+      "seedShop": [],
+      "fruits": {
+        "stunted": 120165,
+        "normal": 120166,
+        "odd": 120167,
+        "bountiful": 120168,
+        "dreamcrown": 120169
+      }
+    },
+    "120178": {
+      "enName": "Dragon Fruit",
+      "twName": "火龍果",
+      "ingredientId": "dragon-fruit",
+      "maxFruits": 3,
+      "seasonRaw": "1,12",
+      "seedName": "火龙果种子",
+      "seedEnName": "Dragon Fruit Seeds",
+      "seedShop": [],
+      "fruits": {
+        "stunted": 120179,
+        "normal": 120180,
+        "odd": 120181,
+        "bountiful": 120182,
+        "dreamcrown": 120183
+      }
+    },
+    "120206": {
+      "enName": "Blueberry",
+      "twName": "藍莓",
+      "ingredientId": "blueberry",
+      "maxFruits": 3,
+      "seasonRaw": "1,12",
+      "seedName": "蓝莓种子",
+      "seedEnName": "Blueberry Seeds",
+      "seedShop": [],
+      "fruits": {
+        "stunted": 120207,
+        "normal": 120208,
+        "odd": 120209,
+        "bountiful": 120210,
+        "dreamcrown": 120211
+      }
+    }
+  },
+  "dreamcrownGuideNotes": [
+    {
+      "id": "bountiful",
+      "source": "game",
+      "title": "同种 → 丰硕",
+      "body": "通过作物同种，更容易收获丰硕作物。种植时，在周围种下相同品类的作物，就是“同种”。“同种”的田地，每天浇水，作物成熟后，可能生长出较为巨大的丰硕作物果实。"
+    },
+    {
+      "id": "odd",
+      "source": "game",
+      "title": "混种 → 奇异",
+      "body": "通过作物混种，更容易收获奇异作物。种植时，在周围种下其他品类的作物，就是“混种”。“混种”的田地，每天浇水，作物成熟后，可能生长出颜色或形状不一的奇异作物果实。"
+    },
+    {
+      "id": "dreamcrown",
+      "source": "game",
+      "title": "梦幻果王",
+      "body": "周围的田地，同时长着一种作物的丰硕果实、奇异果实，才有可能长出一个梦幻果王。"
+    },
+    {
+      "id": "garden",
+      "source": "game",
+      "title": "蔬果作物园",
+      "body": "蔬果作物园启用后，云果会在作物园中帮忙种植；在种子箱中放入种子，让云果协助种植；通过稻草人可以查看种植情况。"
+    },
+    {
+      "id": "community-layout",
+      "source": "community",
+      "title": "丰硕与奇异的布局",
+      "body": "丰硕：同一种作物按 3×3 九宫格种下，有攻略称中心株周围 8 格都不能有别的作物。奇异：不同作物混种，相邻的种类越多，出奇异的概率越大。两者都要每天浇水，且只是有概率，不保证。",
+      "sources": [
+        {
+          "name": "ACGN啦",
+          "url": "https://www.acgnla.com/zx/yx/18067.html"
+        },
+        {
+          "name": "桃心云",
+          "url": "http://www.taoxyun.com/information/detail-4183"
+        }
+      ]
+    },
+    {
+      "id": "community-dreamcrown",
+      "source": "community",
+      "title": "梦幻果王的种法",
+      "body": "把同一种作物的丰硕植株和奇异植株移栽到相邻地块，周围补种同种普通苗，每天浇水，有概率长出。成功后果王占 4 格，并消耗原来的丰硕、奇异植株（有攻略称还会消耗两株普通苗）。布局有 2×2 和 2×3 两种说法；需种植等级 Lv.6 的说法来自测试服资料。",
+      "sources": [
+        {
+          "name": "桃心云",
+          "url": "http://www.taoxyun.com/information/detail-4183"
+        },
+        {
+          "name": "ACGN啦",
+          "url": "https://www.acgnla.com/zx/yx/18067.html"
+        },
+        {
+          "name": "petitplanet.life",
+          "url": "https://petitplanet.life/plants/dreamcrown-crops/"
+        }
+      ]
+    },
+    {
+      "id": "community-dig",
+      "source": "community",
+      "title": "变异植株要用铲子挖",
+      "body": "丰硕、奇异植株要用铲子挖进背包再移栽；直接采摘只能得到果实，植株就没了。",
+      "sources": [
+        {
+          "name": "桃心云",
+          "url": "http://www.taoxyun.com/information/detail-4183"
+        }
+      ]
+    },
+    {
+      "id": "community-stunted",
+      "source": "community",
+      "title": "瘦小从何而来",
+      "body": "有攻略称浇水不足时作物会退化成瘦小，目前只有这一个来源。游戏里也提到“适当浇水，能让作物更有生机”。",
+      "sources": [
+        {
+          "name": "夜星手游网",
+          "url": "https://www.yxol.net/gl/1645.html"
+        }
+      ]
+    }
+  ]
+}

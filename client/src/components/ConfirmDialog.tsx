@@ -36,19 +36,19 @@ export function ConfirmDialog({
   const panelRef = useRef<HTMLDivElement>(null);
   const cancelBtnRef = useRef<HTMLButtonElement>(null);
 
-  useModalFocusTrap({
+  const isTopModal = useModalFocusTrap({
     active: open,
     containerRef: panelRef,
     initialFocusRef: cancelBtnRef,
     onEscape: onCancel,
   });
 
-  // ConfirmDialog 特有的 Enter 快捷确认；Escape 和 Tab 循环由通用模态 hook 处理。
+  // ConfirmDialog 特有的 Enter 快捷确认；Escape 和 Tab 循环由通用模态 hook 处理（仅栈顶响应）。
   useEffect(() => {
     if (!open) return;
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== 'Enter') return;
+      if (e.key !== 'Enter' || !isTopModal()) return;
 
       const active = document.activeElement as HTMLElement | null;
       const tag = active?.tagName;
@@ -70,6 +70,7 @@ export function ConfirmDialog({
     return () => document.removeEventListener('keydown', onKeyDown);
   }, [
     open,
+    isTopModal,
     onConfirm,
     confirmDisabled,
     secondaryConfirmText,
@@ -82,7 +83,9 @@ export function ConfirmDialog({
   return (
     <ModalPortal>
       <div
-        className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm"
+        data-mp-blocking-modal="true"
+        className="fixed inset-x-0 bottom-0 top-[var(--mp-titlebar-height,0px)] z-[155] flex items-center justify-center p-4"
+        style={{ backgroundColor: 'var(--color-backdrop, rgba(15, 23, 42, 0.36))' }}
         onMouseDown={(event) => {
           if (event.target === event.currentTarget) onCancel();
         }}
@@ -92,22 +95,23 @@ export function ConfirmDialog({
           role="dialog"
           aria-modal="true"
           aria-label={title}
-          className="w-full max-w-sm max-h-[85vh] bg-bg-secondary rounded-xl border border-border shadow-2xl overflow-hidden flex flex-col"
+          style={{ '--mp-dialog-width': '400px' } as React.CSSProperties}
+          className="mp-dialog-panel mxu-overlay-surface overflow-hidden flex flex-col"
           onMouseDown={(event) => event.stopPropagation()}
         >
-          <div className="px-5 py-4 border-b border-border flex-shrink-0">
-            <h3 className="text-sm font-semibold text-text-primary">{title}</h3>
-            {message && <p className="mt-2 text-sm text-text-secondary">{message}</p>}
+          <div className="px-5 pt-4 pb-3 border-b border-border flex-shrink-0">
+            <h3 className="text-[15px] font-semibold text-text-primary">{title}</h3>
+            {message && <p className="mt-1.5 text-sm text-text-secondary leading-5">{message}</p>}
           </div>
 
           {children && <div className="px-5 py-4 overflow-auto flex-1 min-h-0">{children}</div>}
 
-          <div className="px-5 py-4 flex justify-end gap-2 bg-bg-tertiary/30 flex-shrink-0">
+          <div className="px-5 py-3 flex justify-end gap-2 border-t border-border bg-bg-panel/60 flex-shrink-0">
             <button
               type="button"
               onClick={onCancel}
               ref={cancelBtnRef}
-              className="px-4 py-2 rounded-lg text-sm font-medium bg-bg-tertiary hover:bg-bg-hover text-text-secondary transition-colors"
+              className="mp-btn mp-btn-sm"
             >
               {cancelText}
             </button>
@@ -117,12 +121,8 @@ export function ConfirmDialog({
                 onClick={onSecondaryConfirm}
                 disabled={secondaryConfirmDisabled}
                 className={clsx(
-                  'px-4 py-2 rounded-lg text-sm font-medium text-white transition-colors shadow-sm',
-                  secondaryConfirmDisabled
-                    ? 'bg-bg-active text-text-muted cursor-not-allowed shadow-none'
-                    : secondaryDestructive
-                      ? 'bg-error hover:bg-error/90'
-                      : 'bg-accent hover:bg-accent-hover',
+                  'mp-btn mp-btn-sm',
+                  secondaryDestructive ? 'mp-btn-danger' : 'mp-btn-primary',
                 )}
               >
                 {secondaryConfirmText}
@@ -133,12 +133,8 @@ export function ConfirmDialog({
               onClick={onConfirm}
               disabled={confirmDisabled}
               className={clsx(
-                'px-4 py-2 rounded-lg text-sm font-medium text-white transition-colors shadow-sm',
-                confirmDisabled
-                  ? 'bg-bg-active text-text-muted cursor-not-allowed shadow-none'
-                  : destructive
-                    ? 'bg-error hover:bg-error/90'
-                    : 'bg-accent hover:bg-accent-hover',
+                'mp-btn mp-btn-sm',
+                destructive ? 'mp-btn-danger' : 'mp-btn-primary',
               )}
             >
               {confirmText}

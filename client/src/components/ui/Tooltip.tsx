@@ -1,6 +1,24 @@
 import * as TooltipPrimitive from '@radix-ui/react-tooltip';
 import clsx from 'clsx';
-import type { ReactNode } from 'react';
+import { createContext, useContext, type ReactNode } from 'react';
+
+const HasTooltipProviderContext = createContext(false);
+
+export function AppTooltipProvider({
+  children,
+  delayDuration = 300,
+}: {
+  children: ReactNode;
+  delayDuration?: number;
+}) {
+  return (
+    <HasTooltipProviderContext.Provider value={true}>
+      <TooltipPrimitive.Provider delayDuration={delayDuration}>
+        {children}
+      </TooltipPrimitive.Provider>
+    </HasTooltipProviderContext.Provider>
+  );
+}
 
 interface TooltipProps {
   /** 触发 Tooltip 的子元素 */
@@ -43,12 +61,14 @@ export function Tooltip({
   maxWidth = 'max-w-xs',
   collisionPadding = 10,
 }: TooltipProps) {
+  const hasProvider = useContext(HasTooltipProviderContext);
+
   // 如果没有内容，直接渲染子元素
   if (!content) {
     return <>{children}</>;
   }
 
-  return (
+  const root = (
     <TooltipPrimitive.Root delayDuration={delayDuration}>
       <TooltipPrimitive.Trigger asChild>{children}</TooltipPrimitive.Trigger>
       <TooltipPrimitive.Portal>
@@ -83,5 +103,11 @@ export function Tooltip({
         </TooltipPrimitive.Content>
       </TooltipPrimitive.Portal>
     </TooltipPrimitive.Root>
+  );
+
+  return hasProvider ? (
+    root
+  ) : (
+    <TooltipPrimitive.Provider delayDuration={delayDuration}>{root}</TooltipPrimitive.Provider>
   );
 }

@@ -4,11 +4,11 @@ from __future__ import annotations
 import unittest
 from types import SimpleNamespace
 
-from _support import ensure_runtime_stubs
+import cv2
+import numpy as np
 
-ensure_runtime_stubs()
-
-import rhythm_vision as rv  # noqa: E402
+from maapetit.agent import rhythm_vision as rv
+from maapetit.agent.game_view import DisplayProfile, require_game_frame
 
 
 def _make_samples(
@@ -20,6 +20,65 @@ def _make_samples(
         rv.HostSample(t=t0 + dt, pose=pose, score=score, motion=mot, margin=margin)
         for dt, pose, score, mot, margin in spec
     ]
+
+
+class TestRhythmDisplayProfiles(unittest.TestCase):
+    def test_fullscreen_banner_recognition_and_phase_switches(self) -> None:
+        vision = rv.RhythmVision()
+        for phase, template, roi in (
+            ("LISTEN", vision._listen_tpl, rv.LISTEN_BANNER_ROI),
+            ("PLAY", vision._play_tpl, rv.PLAY_BANNER_ROI),
+        ):
+            bgr, mask = template
+            x, y = roi[:2]
+            h, w = bgr.shape[:2]
+            reference = np.full((720, 1280, 3), 110, dtype=np.uint8)
+            patch = reference[y + 6:y + 6 + h, x + 5:x + 5 + w]
+            np.copyto(patch, bgr, where=(mask > 0))
+            self.assertEqual(vision.detect_banner(reference).phase, phase)
+            for anchor_y in (0, 180, 360):
+                with self.subTest(phase=phase, anchor_y=anchor_y):
+                    frame, scale = self._normalize_fullscreen(reference, anchor_y=anchor_y)
+                    fullscreen = rv.RhythmVision(vertical_scale_fn=lambda: scale)
+                    strict_hit = fullscreen.detect_banner(frame)
+                    self.assertIsNotNone(strict_hit)
+                    self.assertEqual(strict_hit.phase, phase)
+                    self.assertEqual(fullscreen.detect_banner_fast(frame), phase)
+                    self.assertIsNone(fullscreen.detect_banner(np.full_like(frame, 110)))
+
+    def test_host_crop_tolerates_wider_world_projection_and_camera_shift(self) -> None:
+        vision = rv.RhythmVision()
+        x, y, w, h = rv.HOST_POSE_ROI
+        for pose in ("IDLE", "A", "D", "W"):
+            for dx, dy in ((0, 0), (6, -7), (-6, 7)):
+                reference = np.full((720, 1280, 3), 110, dtype=np.uint8)
+                reference[y + dy:y + dy + h, x + dx:x + dx + w] = vision._host_tpls[pose][0]
+                # The stage keeps its vertical field of view; opening a narrower viewport crops its sides.
+                factor = 1600 / 720
+                native = cv2.warpAffine(
+                    reference,
+                    np.float32([[factor, 0, 1280 - 640 * factor], [0, factor, 0]]),
+                    (2560, 1600),
+                    borderMode=cv2.BORDER_REPLICATE,
+                )
+                viewport = require_game_frame(native, DisplayProfile.FULLSCREEN)
+                for frame, scale in ((reference, 1.0), (viewport.normalize(native), viewport.vertical_scale)):
+                    with self.subTest(pose=pose, dx=dx, dy=dy, scale=scale):
+                        detector = rv.RhythmVision(vertical_scale_fn=lambda: scale)
+                        observed, confidence, _ = detector.classify_host_crop_detail(detector.extract_host_crop(frame))
+                        self.assertEqual(observed, pose)
+                        self.assertGreater(confidence, 0.90)
+
+    @staticmethod
+    def _normalize_fullscreen(reference: np.ndarray, *, anchor_y: int) -> tuple[np.ndarray, float]:
+        capture = cv2.warpAffine(
+            reference,
+            np.float32([[2, 0, 0], [0, 2, anchor_y * 160 / 720]]),
+            (2560, 1600),
+            borderMode=cv2.BORDER_REPLICATE,
+        )
+        viewport = require_game_frame(capture, DisplayProfile.FULLSCREEN)
+        return viewport.normalize(capture), viewport.vertical_scale
 
 
 class TestRhythmNoteParsing(unittest.TestCase):
@@ -208,6 +267,58 @@ class TestRhythmNoteParsing(unittest.TestCase):
         self.assertEqual([n.key for n in notes], ["A"])
         self.assertAlmostEqual(notes[0].offset, 0.28, delta=0.01)
 
+    def test_idle_sway_low_confidence_flicker_does_not_emit_phantom_pose(self) -> None:
+        # Reproduces Hard Round 11: during IDLE sway before D-W-D-W, W briefly edges out IDLE
+        # at score ~0.60, margin ~0.02 for 3 frames without ever forming a real W pose.
+        t0 = 90.0
+        bar_dur = 2.19
+        spec = [
+            (0.45, "IDLE", 0.97, 6.0, 0.35),
+            (0.76, "IDLE", 0.67, 7.6, 0.05),
+            (0.79, "IDLE", 0.62, 8.3, 0.01),
+            (0.83, "W", 0.60, 8.5, 0.017),
+            (0.86, "W", 0.595, 7.1, 0.028),
+            (0.90, "W", 0.584, 6.2, 0.011),
+            (0.93, "IDLE", 0.584, 6.2, 0.003),
+            (1.03, "IDLE", 0.70, 8.0, 0.10),
+            (1.10, "D", 0.74, 15.9, 0.082),
+            (1.14, "D", 0.90, 15.2, 0.28),
+            (1.24, "D", 0.98, 5.5, 0.38),
+        ]
+        notes = rv.parse_listen_notes(_make_samples(spec, t0=t0), t0, t0 + bar_dur)
+        self.assertEqual([n.key for n in notes], ["D"])
+        self.assertAlmostEqual(notes[0].offset, 1.10, delta=0.02)
+
+    def test_smooth_same_key_retrigger_with_slow_rebound_and_beat_aligned_trough(self) -> None:
+        # Reproduces Hard Rounds 3/8/13: smooth A->A / D->D retrigger with moderate motion (~9.9)
+        # and ~0.22s rebound from trough to peak; must trigger once near trough (not late peak)
+        # and never double-fire while climbing out of the trough.
+        t0 = 110.0
+        bar_dur = 2.19
+        spec = [
+            (0.11, "IDLE", 0.88, 4.0, 0.25),
+            (1.34, "IDLE", 0.62, 22.4, 0.05),
+            # 1st A at +1.38s
+            (1.38, "A", 0.63, 21.7, 0.07),
+            (1.41, "A", 0.72, 21.7, 0.17),
+            (1.48, "A", 0.76, 5.8, 0.23),
+            (1.55, "A", 0.84, 5.4, 0.30),
+            (1.62, "A", 0.916, 5.8, 0.37),
+            # 2nd A wind-up dip (~9.96 motion, trough at +1.69s, full rebound by +1.93s)
+            (1.65, "A", 0.811, 9.96, 0.27),
+            (1.69, "A", 0.734, 9.41, 0.20),
+            (1.72, "A", 0.753, 5.78, 0.22),
+            (1.79, "A", 0.825, 6.64, 0.28),
+            (1.86, "A", 0.926, 13.2, 0.39),  # climbing motion spike must NOT double-trigger!
+            (1.93, "A", 0.973, 5.52, 0.43),
+            (2.00, "A", 0.937, 4.80, 0.40),
+        ]
+        notes = rv.parse_listen_notes(_make_samples(spec, t0=t0), t0, t0 + bar_dur)
+        self.assertEqual([n.key for n in notes], ["A", "A"])
+        self.assertEqual([n.kind for n in notes], ["POSE", "RETRIG"])
+        # Timestamp must anchor near wind-up trough (~1.69s), NOT the late rebound peak (~1.93s).
+        self.assertAlmostEqual(notes[1].offset, 1.69, delta=0.04)
+
 
 class TestRhythmSessionScheduler(unittest.TestCase):
     def test_initial_ts_and_fast_split_key_execution(self) -> None:
@@ -252,10 +363,11 @@ class TestRhythmSessionScheduler(unittest.TestCase):
                 return frame["phase"]
 
             def extract_host_crop(self, frame):
-                return frame["crop"]
+                self.sample = frame["crop"]
+                return np.zeros((198, 158, 3), dtype=np.uint8)
 
             def classify_host_crop_detail(self, crop):
-                return crop["pose"], crop["score"], crop["margin"]
+                return self.sample["pose"], self.sample["score"], self.sample["margin"]
 
         # Schedule:
         # LISTEN: 100.00 .. 101.60 (bar = 1.60s), notes W@+0.40s and D@+0.60s

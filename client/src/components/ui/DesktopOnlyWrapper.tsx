@@ -5,13 +5,15 @@ import { isTauri } from '@/utils/paths';
 
 interface DesktopOnlyWrapperProps {
   children: ReactNode;
+  /** 当组件本身放在 .mp-card 内部时，使用全宽顶栏样式避免遮挡右侧控件 */
+  embedded?: boolean;
 }
 
 /**
- * 在 WebUI 模式下为包裹的内容添加禁用遮罩和提示徽章。
+ * 在 WebUI 模式下为包裹的内容添加禁用遮罩和提示条（非绝对定位，避免遮挡右侧控件）。
  * Tauri 桌面端下透传子元素，无额外 DOM。
  */
-export function DesktopOnlyWrapper({ children }: DesktopOnlyWrapperProps) {
+export function DesktopOnlyWrapper({ children, embedded = false }: DesktopOnlyWrapperProps) {
   const { t } = useTranslation();
 
   if (isTauri()) {
@@ -19,11 +21,19 @@ export function DesktopOnlyWrapper({ children }: DesktopOnlyWrapperProps) {
   }
 
   return (
-    <div className="relative">
-      <div className="opacity-45 pointer-events-none select-none">{children}</div>
-      <div className="absolute top-3 right-3 flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-warning/15 border border-warning/30 text-[11px] text-warning backdrop-blur-sm">
-        <Monitor className="w-3 h-3" />
+    <div>
+      <div
+        className={
+          embedded
+            ? 'flex items-center gap-1.5 px-4 py-2 border-b border-border bg-warning/10 text-xs font-medium text-warning'
+            : 'flex items-center gap-1.5 px-3 py-2 mb-2 rounded-[8px] bg-warning/10 border border-warning/30 text-xs font-medium text-warning'
+        }
+      >
+        <Monitor className="w-3.5 h-3.5 shrink-0" />
         <span>{t('common.desktopOnly')}</span>
+      </div>
+      <div className="opacity-45 pointer-events-none select-none" inert>
+        {children}
       </div>
     </div>
   );

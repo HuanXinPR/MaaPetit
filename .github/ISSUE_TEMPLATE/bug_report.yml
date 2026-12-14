@@ -1,72 +1,38 @@
-name: Bug 反馈（Bug Report）
-description: 反馈程序崩溃、识别异常、窗口连接失败或任务卡住等问题
-title: "fix: "
+name: "Bug 反馈 / Bug Report"
+description: "反馈崩溃、识别异常、连接问题或界面缺陷 / Report a bug or unexpected behavior"
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        感谢反馈！提交前请先确认已升级到 [最新版本](https://github.com/architect9331/MaaPetit/releases)，并阅读过基本环境要求（16:9 窗口模式、关闭 HDR、管理员权限匹配）。
+        提交前建议先确认已升级至[最新版本](https://github.com/architect9331/MaaPetit/releases)并查阅[常见问题](https://github.com/architect9331/MaaPetit/blob/main/docs/zh-cn/manual/faq.md)。上传截图或日志前请遮挡右下角游戏 UID，并确认不含 Token 或 Webhook URL（客户端「设置 → 调试 → 导出日志」已自动脱敏）。
 
   - type: input
     id: version
     attributes:
-      label: MaaPetit 版本
-      placeholder: 例如 v0.1.8
-    validations:
-      required: true
-
-  - type: dropdown
-    id: region
-    attributes:
-      label: 游戏区服与客户端
-      options:
-        - 国服（《星布谷地》）
-        - 国际服（PetitPlanet）
-        - 其他 / 不确定
+      label: "版本 / Version"
+      description: "客户端关于页显示的版本号，或源码 commit SHA"
+      placeholder: "e.g. v0.2.6"
     validations:
       required: true
 
   - type: input
-    id: display
+    id: environment
     attributes:
-      label: 显示设置与权限
-      description: 分辨率、窗口/全屏模式、是否关闭 HDR、是否以管理员权限运行
-      placeholder: 例如 1920x1080 窗口模式，已关闭 HDR，管理员运行
-    validations:
-      required: true
-
-  - type: dropdown
-    id: module
-    attributes:
-      label: 涉及模块
-      options:
-        - 窗口连接 / 启动与关闭游戏
-        - 日常领奖（飞件箱 / 活动 / 足迹 / 万象收藏 / 街市 / 兑换码）
-        - 海岸巡逻自动钓鱼
-        - 定点自动钓鱼
-        - 常驻辅助（对话 / 拾取 / 提竿 / 吃食 / 跳跃 / 赶海 / 捕虫）
-        - 3D 自动寻路
-        - 花朵杂交工作台 / 客户端界面 / 更新
-        - 其他
-    validations:
-      required: true
+      label: "环境与显示设置（可选）/ Environment & Display (Optional)"
+      description: "如涉及识图、HDR 或窗口连接，可补充系统版本、区服、分辨率/比例、HDR 状态与管理员权限"
+      placeholder: "e.g. Win11 24H2，国服，1920x1080 窗口，HDR 关"
 
   - type: textarea
-    id: description
+    id: steps
     attributes:
-      label: 复现步骤与异常现象
-      description: 请简述如何触发、实际发生了什么、以及你期望的行为
-      placeholder: |
-        1. ...
-        2. ...
-        实际表现：...
-        预期表现：...
+      label: "复现步骤与现象 / Steps & Behavior"
+      description: "简述操作步骤、实际表现、预期表现及复现频率"
     validations:
       required: true
 
   - type: textarea
     id: evidence
     attributes:
-      label: 日志或脱敏截图（可选，但非常有助于定位）
-      description: 可粘贴软件「设置 → 导出日志」中的关键片段，或开发者模式「一键采图与 OCR 校准导出」生成的 `debug/calibration/` 截图（已自动遮罩 UID）
+      label: "脱敏日志或截图（可选）/ Logs or Screenshots (Optional)"
+      description: "可附「导出日志」诊断包或遮挡 UID 后的截图"

@@ -1,81 +1,73 @@
 import { useAccountStateStore } from '@/stores/accountStateStore';
+import { useFishingOverlaySync } from '@/hooks/useFishingOverlaySync';
+import { useWindowPinSync } from '@/hooks/useWindowPinSync';
 import {
-  explorationOwnsWindow,
   initializeExploration,
   monitorExploration,
   setExplorationEnabled,
   useExplorationStore,
 } from '@/services/explorationService';
+import { refreshBackendStates } from '@/services/taskRuntimeSync';
+import { monitorIdleRelease } from '@/services/idleReleaseService';
 import { explorationFeatures } from '@/types/exploration';
-import { fishingBusy } from '@/services/fishingService';
 import { useState, useEffect, useRef, useCallback, lazy, Suspense } from 'react';
 import {
   useAppStore,
-  flushConfig,
+  flushPendingConfig,
   flushSaveConfig,
-  type DownloadProgress,
+  hasPendingConfigSave,
 } from '@/stores/appStore';
-import {
-  TitleBar,
-  TabBar,
-  TaskList,
-  AddTaskPanel,
-  Toolbar,
-  LogsPanel,
-  ConnectionPanel,
-} from '@/components';
-import { BackgroundOverlay } from '@/components/BackgroundOverlay';
+import { ShellProvider } from '@/components/shell/ShellContext';
+import { DesktopAppShell } from '@/components/shell/DesktopAppShell';
+import { DesktopMainWorkspace } from '@/components/shell/DesktopMainWorkspace';
 import type { BadPathType } from '@/components';
 import {
   autoLoadInterface,
   loadConfig,
-  loadConfigFromStorage,
   consumeSelfSave,
-  consumeConfigRecoveryNotice,
   markSelfSave,
   resolveI18nText,
-  checkAndPrepareDownload,
   maaService,
-  proxySettingsForUpdateDownload,
   stopInstanceTasksAndExitApp,
 } from '@/services';
 import type { ConfigRecoveryNotice } from '@/services';
 import { clearIconDataUrlCache, loadIconAsDataUrl } from '@/services/contentResolver';
 import * as wsService from '@/services/wsService';
 import {
-  downloadUpdate,
-  getUpdateSavePath,
-  consumeUpdateCompleteInfo,
-  savePendingUpdateInfo,
+  peekUpdateCompleteInfo,
+  getLastSeenAppVersion,
+  setLastSeenAppVersion,
+  resolveUpdateCompletion,
   getPendingUpdateInfo,
   clearPendingUpdateInfo,
   isDebugVersion,
 } from '@/services/updateService';
+import {
+  checkForSilentUpdate,
+  MANDATORY_AUTO_UPDATE_INTERVAL_MINUTES,
+  scheduleAutoUpdateChecks,
+  setAutoTaskLaunchPending,
+  tryAutoInstallUpdate,
+} from '@/services/silentUpdater';
 import { initTelemetry, isTelemetryBlockedByBuild } from '@/services/telemetryService';
 import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
 import { useShallow } from 'zustand/react/shallow';
-// register/unregisterAll 在 useEffect 内动态导入，此处仅声明类型引用
-// （动态导入可避免浏览器环境加载失败）
-let _globalShortcutModule: typeof import('@tauri-apps/plugin-global-shortcut') | null = null;
-async function getGlobalShortcut() {
-  if (!_globalShortcutModule) {
-    _globalShortcutModule = await import('@tauri-apps/plugin-global-shortcut');
-  }
-  return _globalShortcutModule;
-}
-import { loggers } from '@/utils/logger';
+import { bindGlobalHotkeys, isGlobalHotkeyActive } from '@/services/globalHotkeys';
+import { flushFileLogs, logClientDiagnosticContext, loggers } from '@/utils/logger';
+import { collectRuntimeDiagnosticContext } from '@/utils/diagnosticContext';
 import { setBackendPort, getApiBase, apiGet } from '@/utils/backendApi';
 import { getAllLogsFromBackend, type LogEntryDto } from '@/utils/logStdout';
-import { cleanupExpiredLogs } from '@/utils/logRetention';
+import { cleanupExpiredLogs, cleanupOrphanCache, trimLogBudgets } from '@/utils/logRetention';
 import { useMaaCallbackLogger, useMaaAgentLogger } from '@/utils/useMaaCallbackLogger';
 import { subscribeBackendEvent } from '@/utils/backendEvent';
-import { getInterfaceLangKey } from '@/i18n';
+import i18n, { getInterfaceLangKey } from '@/i18n';
 import { applyTheme, resolveThemeMode, registerCustomAccent, clearCustomAccents } from '@/themes';
 import { Toaster, toast } from 'sonner';
 import { loadWebUIAppearance, loadWebUILayout } from '@/services/appearanceStorage';
 import {
   clearPersistedRuntimeLogs,
+  flushPersistedRuntimeLogs,
   loadPersistedRuntimeLogs,
   mergeRuntimeLogs,
   persistRuntimeLogs,
@@ -90,19 +82,17 @@ import {
   getWindowPosition,
   focusWindow,
   showWindow,
-  MIN_LEFT_PANEL_WIDTH,
 } from '@/utils/windowUtils';
 import { LoadingScreen } from './components/app';
-import { ConnectionLostOverlay } from './components/app/ConnectionLostOverlay';
-import { WebUIBetaBanner } from './components/app/WebUIBetaBanner';
-import { AccountStatusActions } from './components/AccountStatusActions';
 import { useRunResultNotifier } from '@/utils/useRunResultNotifier';
+import { useRadiantCatchNotifier } from '@/utils/useRadiantCatchNotifier';
+import { DebugOverlaySyncBridge } from '@/components/DebugOverlaySyncBridge';
+import { RadiantCatchAurora } from '@/components/RadiantCatchAurora';
 
 /** Keep in step with SETUP_VERSION in FirstRunSetup, which stays lazily loaded. */
 const SETUP_VERSION = 1;
+const STARTUP_FREE_NOTICE_LOG_ID = 'maapetit-startup-free-notice';
 import { startGlobalCallbackListener } from './components/connection/callbackCache';
-import { useIsMobile } from '@/hooks/useIsMobile';
-import { ScrollText } from 'lucide-react';
 import { defaultConfig, defaultWindowSize, isValidMxuConfig } from '@/types/config';
 
 const log = loggers.app;
@@ -116,6 +106,12 @@ const LazySettingsPage = lazy(async () => {
   const module = await import('@/components/SettingsPage');
   return { default: module.SettingsPage };
 });
+
+const LazyTaskStatsPage = lazy(async () => {
+  const module = await import('@/components/TaskStatsPage');
+  return { default: module.TaskStatsPage };
+});
+const LazyAggregatorPage = lazy(() => import('@/components/AggregatorPage'));
 
 const LazyAutoWelcomeDialog = lazy(async () => {
   const module = await import('@/components/WelcomeDialog');
@@ -154,6 +150,10 @@ const LazyVersionWarningModal = lazy(async () => {
 
 function App() {
   const logRetentionDays = useAppStore((state) => state.logRetentionDays);
+  const anyInstanceRunning = useAppStore((state) => state.instances.some((instance) => instance.isRunning));
+  const explorationEnabled = useExplorationStore((state) => state.enabled);
+  const anyAutomationActive = anyInstanceRunning || explorationEnabled;
+  const wasAutomationActiveRef = useRef(false);
   useEffect(() => {
     const refresh = () => void useAccountStateStore.getState().refresh().catch(() => {});
     refresh();
@@ -162,13 +162,27 @@ function App() {
     return () => { window.clearInterval(timer); window.removeEventListener("focus", refresh); };
   }, []);
   useEffect(() => monitorExploration(), []);
+  useEffect(() => monitorIdleRelease(), []);
   const [loadingState, setLoadingState] = useState<LoadingState>('loading');
+  useFishingOverlaySync(loadingState === 'success');
+  useWindowPinSync(loadingState === 'success');
   useEffect(() => {
-    if (loadingState !== 'success' || !isTauri() || !logRetentionDays) return;
-    void cleanupExpiredLogs();
-    const timer = window.setInterval(() => { void cleanupExpiredLogs(); }, 60 * 60 * 1000);
+    if (loadingState !== 'success' || !isTauri()) return;
+    const runLogMaintenance = async () => {
+      await cleanupExpiredLogs();
+      await trimLogBudgets();
+    };
+    void runLogMaintenance();
+    const timer = window.setInterval(() => { void runLogMaintenance(); }, 20 * 60 * 1000);
     return () => window.clearInterval(timer);
   }, [loadingState, logRetentionDays]);
+  useEffect(() => {
+    const wasActive = wasAutomationActiveRef.current;
+    wasAutomationActiveRef.current = anyAutomationActive;
+    if (wasActive && !anyAutomationActive && loadingState === 'success' && isTauri()) {
+      void trimLogBudgets();
+    }
+  }, [anyAutomationActive, loadingState]);
   const [errorMessage, setErrorMessage] = useState<string>('');
   const [versionWarning, setVersionWarning] = useState<{ current: string; minimum: string } | null>(
     null,
@@ -185,11 +199,11 @@ function App() {
   const [isSettingsExiting, setIsSettingsExiting] = useState(false);
 
   const { t } = useTranslation();
-  const isMobile = useIsMobile();
 
   // 启用 MAA 回调日志监听
   useMaaCallbackLogger();
   useRunResultNotifier();
+  useRadiantCatchNotifier();
   useMaaAgentLogger();
 
   useEffect(() => {
@@ -212,24 +226,21 @@ function App() {
     projectInterface,
     interfaceTranslations,
     language,
-    sidePanelExpanded,
+    sidePanelExpanded: _sidePanelExpanded,
     setWindowSize: setWindowSizeStore,
     setWindowPosition: setWindowPositionStore,
     setUpdateInfo,
     restoreBackendStates,
     setDownloadStatus,
-    setDownloadProgress,
     setDownloadSavePath,
     setJustUpdatedInfo,
     setShowInstallConfirmModal,
     showInstallConfirmModal,
-    updateInfo,
-    downloadStatus,
-    setShowUpdateDialog,
+    installStatus,
     showAddTaskPanel,
     setShowAddTaskPanel,
-    rightPanelWidth,
-    rightPanelCollapsed,
+    rightPanelWidth: _rightPanelWidth,
+    rightPanelCollapsed: _rightPanelCollapsed,
     setRightPanelWidth: _setRightPanelWidth,
     setRightPanelCollapsed: _setRightPanelCollapsed,
     onboardingCompleted,
@@ -259,14 +270,11 @@ function App() {
       setUpdateInfo: state.setUpdateInfo,
       restoreBackendStates: state.restoreBackendStates,
       setDownloadStatus: state.setDownloadStatus,
-      setDownloadProgress: state.setDownloadProgress,
       setDownloadSavePath: state.setDownloadSavePath,
       setJustUpdatedInfo: state.setJustUpdatedInfo,
       setShowInstallConfirmModal: state.setShowInstallConfirmModal,
       showInstallConfirmModal: state.showInstallConfirmModal,
-      updateInfo: state.updateInfo,
-      downloadStatus: state.downloadStatus,
-      setShowUpdateDialog: state.setShowUpdateDialog,
+      installStatus: state.installStatus,
       showAddTaskPanel: state.showAddTaskPanel,
       setShowAddTaskPanel: state.setShowAddTaskPanel,
       rightPanelWidth: state.rightPanelWidth,
@@ -364,239 +372,63 @@ function App() {
     }, PAGE_TRANSITION_DURATION);
   }, [setCurrentPage]);
 
-  const isResizingRef = useRef(false);
-
-  // 调整右侧面板宽度
-  useEffect(() => {
-    const handleMouseMove = (e: MouseEvent) => {
-      if (!isResizingRef.current) return;
-
-      const newWidth = document.body.clientWidth - e.clientX;
-      const store = useAppStore.getState();
-
-      if (newWidth < 160) {
-        // 如果宽度小于最小宽度的一半 (160px)，折叠
-        store.setRightPanelCollapsed(true);
-      } else {
-        // 否则展开，并更新宽度（限制在 320-最大可用宽度 之间）
-        // 最大宽度 = 窗口宽度 - 左侧最小宽度 - 分隔条宽度(约4px)
-        const maxWidth = Math.min(800, document.body.clientWidth - MIN_LEFT_PANEL_WIDTH - 4);
-        store.setRightPanelCollapsed(false);
-        const clampedWidth = Math.max(320, Math.min(maxWidth, newWidth));
-        store.setRightPanelWidth(clampedWidth);
-      }
-    };
-
-    const handleMouseUp = () => {
-      if (isResizingRef.current) {
-        isResizingRef.current = false;
-        document.body.style.cursor = '';
-        document.body.style.userSelect = '';
-      }
-    };
-
-    document.addEventListener('mousemove', handleMouseMove);
-    document.addEventListener('mouseup', handleMouseUp);
-
-    return () => {
-      document.removeEventListener('mousemove', handleMouseMove);
-      document.removeEventListener('mouseup', handleMouseUp);
-    };
-  }, []);
-
-  const handleResizeStart = useCallback((e: React.MouseEvent) => {
-    e.preventDefault(); // 防止选中文本
-    isResizingRef.current = true;
-    document.body.style.cursor = 'col-resize';
-    document.body.style.userSelect = 'none';
-  }, []);
-
-  // 允许其他组件触发同一套分隔条拖拽逻辑（例如 AddTaskPanel 顶部也可拖拽）
-  useEffect(() => {
-    const onExternalResizeStart = () => {
-      isResizingRef.current = true;
-      document.body.style.cursor = 'col-resize';
-      document.body.style.userSelect = 'none';
-    };
-    document.addEventListener('mxu-resize-start', onExternalResizeStart as EventListener);
-    return () =>
-      document.removeEventListener('mxu-resize-start', onExternalResizeStart as EventListener);
-  }, []);
-
   const initialized = useRef(false);
-  const downloadStartedRef = useRef(false);
-  const updateCheckRunningRef = useRef(false);
-  const lastAutoUpdateCheckRef = useRef(Date.now());
-  const pendingAutoTasksRef = useRef(false);
-  // 自动任务已分发但尚未完成启动时，也要阻止下载完成触发自动安装。
-  // 否则小体积更新可能在 500ms 的任务分发延迟或连接准备期间先完成下载。
-  const autoTaskLaunchPendingRef = useRef(false);
-  // 尝试自动安装更新（无任务运行中时触发）
-  const tryAutoInstallUpdate = useCallback(() => {
-    const state = useAppStore.getState();
-    if (state.downloadStatus !== 'completed') return;
-    if (state.installStatus !== 'idle') return;
-    if (state.autoInstallPending) return;
-    if (autoTaskLaunchPendingRef.current) return;
-    if (state.instances.some((i) => i.isRunning)) return;
-    if (explorationOwnsWindow() || fishingBusy()) return;
-
-    log.info('自动安装更新：条件满足，弹出安装');
-    state.setAutoInstallPending(true);
-    state.setShowInstallConfirmModal(true);
-  }, []);
-
-  // 监听任务结束 或 下载完成 后自动安装更新
+  const [updateStartupReady, setUpdateStartupReady] = useState(false);
   useEffect(() => {
-    return useAppStore.subscribe((state, prev) => {
+    if (
+      !updateStartupReady
+      || loadingState !== 'success'
+      || !isTauri()
+      || import.meta.env.DEV
+      || isDebugVersion(projectInterface?.version)
+    ) {
+      return;
+    }
+
+    return scheduleAutoUpdateChecks(
+      () => checkForSilentUpdate(),
+      MANDATORY_AUTO_UPDATE_INTERVAL_MINUTES,
+    );
+  }, [
+    updateStartupReady,
+    loadingState,
+    projectInterface?.version,
+  ]);
+
+  // 监听任务 / 常驻辅助空闲与更新下载完成，空闲后自动安装并重启
+  useEffect(() => {
+    if (!isTauri() || import.meta.env.DEV || isDebugVersion(projectInterface?.version)) {
+      return;
+    }
+    const unsubApp = useAppStore.subscribe((state, prev) => {
       const wasRunning = prev.instances.some((i) => i.isRunning);
       const nowRunning = state.instances.some((i) => i.isRunning);
       const downloadJustCompleted =
         prev.downloadStatus !== 'completed' && state.downloadStatus === 'completed';
       if ((wasRunning && !nowRunning) || downloadJustCompleted) {
-        tryAutoInstallUpdate();
+        void tryAutoInstallUpdate();
       }
     });
-  }, [tryAutoInstallUpdate]);
-
-  // 自动下载函数
-  const startAutoDownload = useCallback(
-    async (updateResult: NonNullable<Awaited<ReturnType<typeof checkAndPrepareDownload>>>) => {
-      if (!updateResult.downloadUrl || downloadStartedRef.current) return;
-
-      downloadStartedRef.current = true;
-      setDownloadStatus('downloading');
-      setDownloadProgress({
-        downloadedSize: 0,
-        totalSize: updateResult.fileSize || 0,
-        speed: 0,
-        progress: 0,
-      });
-
-      try {
-        const savePath = await getUpdateSavePath(updateResult.filename);
-        setDownloadSavePath(savePath);
-
-        const appState = useAppStore.getState();
-        const proxyForDownload = proxySettingsForUpdateDownload(
-          updateResult.downloadSource,
-          appState.proxySettings,
-          appState.mirrorChyanSettings.cdk,
-        );
-
-        const result = await downloadUpdate({
-          url: updateResult.downloadUrl,
-          savePath,
-          totalSize: updateResult.fileSize,
-          sha256: updateResult.sha256,
-          proxySettings: proxyForDownload,
-          onProgress: (progress: DownloadProgress) => {
-            setDownloadProgress(progress);
-          },
-        });
-
-        if (result.success) {
-          // 使用实际保存路径（可能与请求路径不同，如果从 302 重定向检测到正确文件名）
-          setDownloadSavePath(result.actualSavePath);
-          setDownloadStatus('completed');
-          log.info('更新下载完成');
-
-          // 保存待安装更新信息，以便下次启动时自动安装
-          savePendingUpdateInfo({
-            versionName: updateResult.versionName,
-            releaseNote: updateResult.releaseNote,
-            channel: updateResult.channel,
-            downloadSavePath: result.actualSavePath,
-            fileSize: updateResult.fileSize,
-            updateType: updateResult.updateType,
-            downloadSource: updateResult.downloadSource,
-            fullPackage: updateResult.fullPackage,
-            timestamp: Date.now(),
-          });
-
-          // 尝试自动安装更新
-          tryAutoInstallUpdate();
-        } else {
-          setDownloadStatus('failed');
-          // 下载失败时重置标志，允许后续重新下载（如填入 CDK 后切换下载源）
-          downloadStartedRef.current = false;
-          log.warn('更新下载失败');
-        }
-      } catch (error) {
-        log.error('更新下载出错:', error);
-        setDownloadStatus('failed');
-        // 下载出错时也重置标志
-        downloadStartedRef.current = false;
+    const unsubExploration = useExplorationStore.subscribe((state, prev) => {
+      const wasBusy = prev.status === 'running' || prev.status === 'starting' || prev.status === 'stopping';
+      const nowBusy = state.status === 'running' || state.status === 'starting' || state.status === 'stopping';
+      if (wasBusy && !nowBusy) {
+        void tryAutoInstallUpdate();
       }
-    },
-    [setDownloadStatus, setDownloadProgress, setDownloadSavePath, tryAutoInstallUpdate],
-  );
-
-  const checkAutomaticUpdate = useCallback(async (background = false) => {
-    const state = useAppStore.getState();
-    const project = state.projectInterface;
-    if (!project?.version || !(project.mirrorchyan_rid || project.github)) return;
-    if (import.meta.env.DEV || isDebugVersion(project.version)) return;
-    if (updateCheckRunningRef.current || downloadStartedRef.current) return;
-    if (['downloading', 'completed'].includes(state.downloadStatus)) return;
-    if (state.installStatus !== 'idle' || state.autoInstallPending) return;
-
-    updateCheckRunningRef.current = true;
-    lastAutoUpdateCheckRef.current = Date.now();
-    try {
-      const result = await checkAndPrepareDownload({
-        resourceId: project.mirrorchyan_rid || '',
-        currentVersion: project.version,
-        cdk: state.mirrorChyanSettings.cdk || undefined,
-        channel: state.mirrorChyanSettings.channel,
-        userAgent: 'MaaPetit',
-        githubUrl: project.github,
-        githubPat: state.mirrorChyanSettings.githubPat || undefined,
-        proxyUrl: state.proxySettings?.url,
-        projectName: project.name,
-      });
-      // 手动操作可能在检查期间开始下载或安装，沿用它的更新状态。
-      const current = useAppStore.getState();
-      if (downloadStartedRef.current || ['downloading', 'completed'].includes(current.downloadStatus)
-        || current.installStatus !== 'idle' || current.autoInstallPending) return;
-      if (!result) return;
-      current.setUpdateInfo(result);
-      if (result.hasUpdate) {
-        log.info(`发现新版本: ${result.versionName}`);
-        if (!background) current.setShowUpdateDialog(true);
-        if (result.downloadUrl) void startAutoDownload(result);
-      } else if (result.errorCode) {
-        log.warn(`更新检查返回错误: code=${result.errorCode}`);
-        if (!background) current.setShowUpdateDialog(true);
+    });
+    // 兜底覆盖钓鱼/窗口保留等非 Store 繁忙态释放后的自动安装
+    const idlePoll = window.setInterval(() => {
+      const state = useAppStore.getState();
+      if (state.downloadStatus === 'completed' && state.installStatus === 'idle') {
+        void tryAutoInstallUpdate();
       }
-    } catch (error) {
-      log.warn('自动检查更新失败:', error);
-    } finally {
-      updateCheckRunningRef.current = false;
-    }
-  }, [startAutoDownload]);
-
-  useEffect(() => {
-    if (loadingState !== 'success') return;
-    const interval = 6 * 60 * 60 * 1000;
-    const checkIfDue = () => {
-      const elapsed = Date.now() - lastAutoUpdateCheckRef.current;
-      if (elapsed < 0) lastAutoUpdateCheckRef.current = Date.now();
-      else if (elapsed >= interval) void checkAutomaticUpdate(true);
-    };
-    // 按实际经过时间判定，兼顾托盘运行、睡眠恢复和恢复网络。
-    const timer = window.setInterval(checkIfDue, 60 * 1000);
-    window.addEventListener('focus', checkIfDue);
-    window.addEventListener('online', checkIfDue);
-    document.addEventListener('visibilitychange', checkIfDue);
-    checkIfDue();
+    }, 3000);
     return () => {
-      window.clearInterval(timer);
-      window.removeEventListener('focus', checkIfDue);
-      window.removeEventListener('online', checkIfDue);
-      document.removeEventListener('visibilitychange', checkIfDue);
+      unsubApp();
+      unsubExploration();
+      window.clearInterval(idlePoll);
     };
-  }, [loadingState, checkAutomaticUpdate]);
+  }, [projectInterface?.version]);
 
   // 设置窗口标题（根据 ProjectInterface V2 协议）
   useEffect(() => {
@@ -719,38 +551,26 @@ function App() {
         config = defaultConfig;
       }
 
-      // 配置损坏自愈提示。Rust 侧在启动早期就会先尝试修复磁盘上的文件，
-      // 前端读盘时也可能自行触发，两侧的通知都取走后只提示一次。
-      const tsRecovery = consumeConfigRecoveryNotice();
-      let backendRecovery: ConfigRecoveryNotice | null = null;
+      let recovery: ConfigRecoveryNotice | null = null;
       if (isTauri()) {
         try {
-          backendRecovery = await invoke<ConfigRecoveryNotice | null>(
+          recovery = await invoke<ConfigRecoveryNotice | null>(
             'take_config_recovery_notice',
           );
         } catch (err) {
           log.debug('获取后端配置自愈通知失败:', err);
         }
       }
-      const recovery = tsRecovery ?? backendRecovery;
       if (recovery?.kind === 'restored') {
         toast.warning(t('config.recoveredFromBackup', { time: recovery.backupTime ?? '' }));
       } else if (recovery?.kind === 'reset') {
         toast.error(t('config.recoveryFailed'));
       }
 
-      // 浏览器环境下，如果没有从 public 目录加载到配置，尝试从 localStorage 加载
-      if (config.instances.length === 0) {
-        const storageConfig = loadConfigFromStorage(projectName);
-        if (storageConfig && storageConfig.instances.length > 0) {
-          config = storageConfig;
-        }
-      }
-
       // 应用配置
-      if (config.instances.length > 0) {
-        importConfig(config);
-      }
+      const migratedFlows = config.instances.length || config.recentlyClosed?.length
+        ? importConfig(config)
+        : [];
 
       // 初始化匿名遥测（仅当 interface 声明了 telemetry.sentry.dsn 且非调试 / 开发版本）
       // 即便用户当前关闭，也传入配置以便后端缓存，用户在设置中开启时无需重启
@@ -763,7 +583,7 @@ function App() {
         void initTelemetry({
           dsn: sentryCfg.dsn,
           enabled: config.settings.helpImproveSoftware ?? true,
-          routeTelemetryEnabled: config.settings.helpImproveRouteTelemetry ?? true,
+          routeTelemetryEnabled: false,
           release: `MXU@${mxuVersion}+${appName}@${appVersion}`,
           environment: sentryCfg.environment ?? channel,
           tracing: sentryCfg.tracing ?? true,
@@ -902,6 +722,36 @@ function App() {
         log.warn('恢复运行日志失败:', err);
       }
 
+      // 每次启动在运行日志首行展示免费开源防骗声明（按固定 ID 去重，避免跨会话堆积）
+      {
+        const latestStore = useAppStore.getState();
+        const instanceIds = latestStore.instances.map((item) => item.id);
+        if (instanceIds.length > 0) {
+          const noticeMessage = i18n.t('logs.freeOpenSourceNotice');
+          const noticeTimestamp = new Date();
+          const rawLimit = Number.isFinite(latestStore.maxLogsPerInstance)
+            ? latestStore.maxLogsPerInstance
+            : 500;
+          const limit = Math.min(10000, Math.max(100, Math.floor(rawLimit)));
+          const nextLogs = { ...latestStore.instanceLogs };
+          for (const instanceId of instanceIds) {
+            const existing = (nextLogs[instanceId] || []).filter(
+              (entry) => entry.id !== STARTUP_FREE_NOTICE_LOG_ID,
+            );
+            nextLogs[instanceId] = [
+              ...existing,
+              {
+                id: STARTUP_FREE_NOTICE_LOG_ID,
+                timestamp: noticeTimestamp,
+                type: 'warning' as const,
+                message: noticeMessage,
+              },
+            ].slice(-limit);
+          }
+          useAppStore.setState({ instanceLogs: nextLogs });
+        }
+      }
+
       // 检查 MaaFramework 版本兼容性
       try {
         await maaService.init();
@@ -960,6 +810,16 @@ function App() {
       setLoadingState('success');
       // 完成配置加载后，允许后续状态变更自动保存
       setConfigPersistenceReady(true);
+      if (migratedFlows.length > 0) {
+        if (isTauri()) flushSaveConfig();
+        toast.warning(t('config.spotFishingRetired', { names: migratedFlows.join(', ') }), {
+          duration: 12000,
+        });
+      }
+      // 白名单环境与客户端配置摘要：写入会话日志，导出时再由 Rust 写入清单。
+      void collectRuntimeDiagnosticContext()
+        .then((snapshot) => logClientDiagnosticContext(snapshot))
+        .catch((err) => log.warn('采集排障环境快照失败:', err));
       if (isTauri()) {
         initializeExploration(useAppStore.getState().explorationEnabled);
       }
@@ -976,12 +836,21 @@ function App() {
       // 检查是否缺少 VC++ 运行库
       checkVCRedistMissing();
 
-      // 预设初始化：首次启动（或老用户升级）时，自动为每个预设创建一个 tab
+      // 预设初始化：新用户由首次引导（FirstRunSetup）第 2 步自主选择要创建的预设实例；
+      // 老用户升级且尚未完成预设初始化时，自动为每个预设创建一个 tab
       setTimeout(() => {
         const storeState = useAppStore.getState();
         const currentInstances = storeState.instances;
         const pi = storeState.projectInterface;
         const presets = pi?.preset;
+        const waitingForFirstRunWizard =
+          storeState.setupVersion < SETUP_VERSION &&
+          !storeState.onboardingCompleted &&
+          currentInstances.length === 0;
+
+        if (waitingForFirstRunWizard) {
+          return;
+        }
 
         if (presets && presets.length > 0 && !storeState.presetInitialized) {
           // 有预设且尚未完成预设初始化 → 为每个预设创建一个 tab 并应用
@@ -989,7 +858,7 @@ function App() {
           let firstInstanceId: string | null = null;
           for (const preset of presets) {
             const label = storeState.resolveI18nText(preset.label, langKey) || preset.name;
-            const instanceId = storeState.createInstance(label, true);
+            const instanceId = storeState.createInstance(label, true, { blank: true });
             storeState.applyPreset(instanceId, preset.name);
             if (!firstInstanceId) firstInstanceId = instanceId;
           }
@@ -1004,10 +873,8 @@ function App() {
 
       // 检查是否为开机自启动，若配置了自动执行的实例则激活并启动任务
       // 或者手动启动时，如果勾选了"手动启动时也自动执行"，也自动执行
-      // 任务分发延迟到更新检查之后；仅检测到已下载待安装包时阻塞任务执行。
-      // 新版本下载在后台进行，不影响本次任务启动。
+      // 更新检查与下载不会阻塞本次自动任务启动。
       let autoStartTasksPending = false;
-      let isAutoRunOnLaunchMode = false;
       if (isTauri()) {
         try {
           // 复用启动早期已检测的自启动结果，避免重复调用 is_autostart
@@ -1044,9 +911,6 @@ function App() {
             if (targetInstance) {
               const source = isAutoStart ? '开机自启动' : '手动启动';
               log.info(`${source}：激活配置并启动任务:`, targetInstance.name);
-              if (!isAutoStart) {
-                isAutoRunOnLaunchMode = true;
-              }
               useAppStore.getState().setActiveInstance(targetInstanceId);
 
               // 检查 -q/--quit-after-run 参数：任务完成后关闭自身
@@ -1059,7 +923,9 @@ function App() {
                     if (prevIsRunning && !isRunning) {
                       log.info('自动执行任务完成，关闭自身');
                       unsub();
-                      import('@tauri-apps/plugin-process').then(({ exit }) => exit(0));
+                      void flushFileLogs(1500).then(() =>
+                        import('@tauri-apps/plugin-process').then(({ exit }) => exit(0)),
+                      );
                     }
                   },
                 );
@@ -1078,17 +944,14 @@ function App() {
       const dispatchPendingAutoStartTasks = () => {
         if (!autoStartTasksPending) return;
         autoStartTasksPending = false;
-        autoTaskLaunchPendingRef.current = true;
+        setAutoTaskLaunchPending(true);
         setTimeout(() => {
           document.dispatchEvent(
             new CustomEvent('mxu-start-tasks', {
               detail: {
                 source: 'autostart',
                 onSettled: () => {
-                  autoTaskLaunchPendingRef.current = false;
-                  // 启动失败时任务不会产生 running -> idle 状态变化，需要在这里补一次安装检查；
-                  // 启动成功时仍处于运行态，本次检查会直接返回，并在任务结束后再次触发。
-                  tryAutoInstallUpdate();
+                  setAutoTaskLaunchPending(false);
                 },
               },
             }),
@@ -1096,69 +959,42 @@ function App() {
         }, 500);
       };
 
-      // 检查是否刚更新完成（重启后）
-      const isAutoStartModeNow = useAppStore.getState().isAutoStartMode;
-      const updateCompleteInfo = consumeUpdateCompleteInfo();
-      if (updateCompleteInfo) {
-        const currentVersionNow = result.interface.version || '';
-
-        const showUpdateCompletedUI = () => {
-          focusWindow();
-          setJustUpdatedInfo({
-            previousVersion: updateCompleteInfo.previousVersion,
-            newVersion: updateCompleteInfo.newVersion,
-            releaseNote: updateCompleteInfo.releaseNote,
-            channel: updateCompleteInfo.channel,
-          });
+      // Interactive startup alone consumes update notes. Unattended startup preserves them.
+      const autoStart = useAppStore.getState().isAutoStartMode;
+      const currentVersionNow = result.interface.version || '';
+      if (!autoStart && currentVersionNow && !isDebugVersion(currentVersionNow)) {
+        const pending = peekUpdateCompleteInfo();
+        const lastSeen = getLastSeenAppVersion();
+        let changelog = '';
+        if (isTauri() && (!pending?.releaseNote || lastSeen !== currentVersionNow)) {
+          try {
+            changelog = await invoke<string>('read_local_file', { filename: 'CHANGELOG.md' });
+          } catch {
+            /* notes are optional */
+          }
+        }
+        const complete = resolveUpdateCompletion(currentVersionNow, lastSeen, pending, changelog, false);
+        if (complete) {
+          setJustUpdatedInfo(complete);
           setShowInstallConfirmModal(true);
-        };
-
-        // 如果需要验证版本（exe/dmg 安装场景）
-        if (updateCompleteInfo.requireVersionCheck) {
-          log.info(
-            `检测到待验证版本更新: 目标=${updateCompleteInfo.newVersion}, 当前=${currentVersionNow}`,
-          );
-
-          // 比较版本：如果当前版本已经是目标版本，视为安装完成
-          const normalizeVersion = (v: string) => v.replace(/^v/i, '').toLowerCase();
-          if (
-            normalizeVersion(currentVersionNow) === normalizeVersion(updateCompleteInfo.newVersion)
-          ) {
-            log.info('版本已更新到目标版本');
-            if (isAutoStartModeNow) {
-              // 无人值守：跳过弹窗，继续检查是否有更新版本
-              log.info('自启动模式，跳过更新完成弹窗');
-            } else {
-              showUpdateCompletedUI();
-              if (isAutoRunOnLaunchMode) {
-                dispatchPendingAutoStartTasks();
-              }
-              return;
-            }
-          } else {
-            log.info('版本未更新，继续正常流程');
-          }
-        } else {
-          // 直接显示更新完成弹窗（zip 等自动安装场景）
-          log.info('检测到刚更新完成:', updateCompleteInfo.newVersion);
           clearPendingUpdateInfo();
-          if (isAutoStartModeNow) {
-            log.info('自启动模式，跳过更新完成弹窗');
-          } else {
-            showUpdateCompletedUI();
-            if (isAutoRunOnLaunchMode) {
-              dispatchPendingAutoStartTasks();
-            }
-            return;
-          }
+        } else if (currentVersionNow && !isDebugVersion(currentVersionNow)) {
+          setLastSeenAppVersion(currentVersionNow);
         }
       }
 
       // 检查是否有待安装的更新（上次下载完成但未安装）
       // 调试版本跳过待安装更新检测
+      let pendingUpdatePath: string | null = null;
+      let hasPendingUpdate = false;
       if (!isDebugVersion(result.interface.version)) {
         const pendingUpdate = await getPendingUpdateInfo(result.interface.version);
         if (pendingUpdate) {
+          pendingUpdatePath = pendingUpdate.downloadSavePath ?? null;
+          hasPendingUpdate = true;
+          if (isTauri()) {
+            void cleanupOrphanCache(pendingUpdatePath);
+          }
           log.info('检测到待安装更新:', pendingUpdate.versionName);
           // 恢复更新状态
           setUpdateInfo({
@@ -1172,26 +1008,25 @@ function App() {
             fullPackage: pendingUpdate.fullPackage,
           });
           setDownloadSavePath(pendingUpdate.downloadSavePath);
-          // 先设置 installStatus，再设置 downloadStatus，
-          // 避免 subscribe 在 installStatus 还是 idle 时触发 tryAutoInstallUpdate 造成双发
-          useAppStore.getState().setInstallStatus('installing');
+          useAppStore.getState().resetInstallState();
           setDownloadStatus('completed');
-          setShowInstallConfirmModal(true);
-          // 安装后会重启，重启后任务在新版本上执行
-          // autoRunOnLaunch：弹窗关闭后如果用户取消安装，也需要分发任务
-          if (autoStartTasksPending) {
-            autoStartTasksPending = false;
-            pendingAutoTasksRef.current = true;
-          }
+        }
+      }
+
+      if (isTauri()) {
+        void cleanupOrphanCache(pendingUpdatePath);
+      }
+
+      // 启动时若已有下载好的待安装包，先自动安装并重启到新版本再执行任务；失败或外部安装程序时再继续启动任务。
+      if (hasPendingUpdate && isTauri() && !import.meta.env.DEV) {
+        const installed = await tryAutoInstallUpdate();
+        if (installed && useAppStore.getState().installStatus === 'completed') {
           return;
         }
       }
 
-      await checkAutomaticUpdate();
-
-      // 更新检查完毕，分发挂起的自动任务。
-      // 自动下载在后台进行，不阻塞本次任务；仅上面的待安装包分支会保留挂起状态。
       dispatchPendingAutoStartTasks();
+      setUpdateStartupReady(true);
     } catch (err) {
       log.error('加载 interface.json 失败:', err);
       setErrorMessage(err instanceof Error ? err.message : t('taskRuntime.loadFailed'));
@@ -1275,15 +1110,19 @@ function App() {
     initApp();
   }, []);
 
-  // beforeunload：刷新/关闭前强制保存一次配置，防止防抖窗口内的修改丢失
+  // beforeunload：刷新或关闭前刷盘，仅保存防抖窗口内尚未落盘的日志与脏配置
   useEffect(() => {
     const handleBeforeUnload = () => {
+      flushPersistedRuntimeLogs();
       if (isTauri()) {
-        // Tauri 环境：取消防抖、立即同步触发保存
-        flushSaveConfig();
+        // Tauri 环境：仅在存在防抖窗口内尚未落盘的修改时取消防抖并立即保存
+        if (hasPendingConfigSave()) {
+          flushSaveConfig();
+        }
       } else {
-        // 浏览器环境：优先用 sendBeacon，失败时回退 keepalive fetch
-        const config = flushConfig();
+        // 浏览器环境：仅在存在未落盘防抖修改时才用 sendBeacon / keepalive 刷盘，
+        // 避免单纯刷新或关闭网页用旧内存快照覆盖桌面端配置并触发全局广播
+        const config = flushPendingConfig();
         if (!config) return;
         const payload = JSON.stringify(config);
         const url = `${getApiBase()}/config`;
@@ -1306,24 +1145,6 @@ function App() {
     return () => window.removeEventListener('beforeunload', handleBeforeUnload);
   }, []);
 
-  // 从后端拉取运行时状态快照并恢复到 store。
-  // 多个刷新请求可能重叠（state-changed 防抖、config-changed），用递增序号丢弃
-  // 先发后至的旧快照，避免旧响应覆盖新状态；被丢弃的请求若需要同步 isRunning，
-  // 该需求会保留并由最新一次应用的快照一并同步。
-  const backendStatesSeqRef = useRef(0);
-  const pendingRunningSyncRef = useRef(false);
-  const refreshBackendStates = useCallback(async (syncRunning: boolean): Promise<boolean> => {
-    if (syncRunning) pendingRunningSyncRef.current = true;
-    const seq = ++backendStatesSeqRef.current;
-    const backendStates = await maaService.getAllStates();
-    if (seq !== backendStatesSeqRef.current || !backendStates) return false;
-    useAppStore.getState().restoreBackendStates(backendStates, {
-      skipRunningState: !pendingRunningSyncRef.current,
-    });
-    pendingRunningSyncRef.current = false;
-    return true;
-  }, []);
-
   // 监听 config-changed 事件（其他客户端修改配置后重新拉取）
   // Tauri 桌面端通过 Tauri 事件接收，浏览器 WebUI 通过 WebSocket 接收
   useEffect(() => {
@@ -1332,24 +1153,27 @@ function App() {
         log.debug('跳过本客户端自身触发的 config-changed');
         return;
       }
+      if (hasPendingConfigSave()) {
+        log.debug('本端存在防抖窗口内尚未落盘的修改，跳过在途旧配置快照');
+        return;
+      }
       log.info('收到 config-changed（来自其他客户端），重新拉取配置...');
       try {
-        if (isTauri()) {
-          const pi = useAppStore.getState().projectInterface;
-          const dataPath = useAppStore.getState().dataPath;
-          const config = await loadConfig(dataPath, pi?.name);
-          if (config) {
-            useAppStore.getState().importConfig(config);
-            log.info('配置已从磁盘重新同步');
-          }
-        } else {
-          const config = await apiGet<import('@/types/config').MxuConfig>('/config');
-          if (config) {
-            useAppStore.getState().importConfig(config);
-            log.info('配置已从后端重新同步');
-          }
+        const config = isTauri()
+          ? await loadConfig(
+              useAppStore.getState().dataPath,
+              useAppStore.getState().projectInterface?.name,
+            )
+          : await apiGet<import('@/types/config').MxuConfig>('/config');
+        if (hasPendingConfigSave()) {
+          log.debug('拉取配置期间本端产生新的未落盘修改，跳过旧快照导入');
+          return;
         }
-        // importConfig 会重置 isRunning，需立即从后端刷新真实状态
+        if (config) {
+          useAppStore.getState().importConfig(config, { preserveLocalState: true });
+          log.info(isTauri() ? '配置已从磁盘重新同步' : '配置已从后端重新同步');
+        }
+        // importConfig 后立即从后端刷新真实运行时状态
         await refreshBackendStates(true);
       } catch (err) {
         log.warn('重新拉取配置失败:', err);
@@ -1362,7 +1186,7 @@ function App() {
       () => wsService.onConfigChanged(handleConfigChanged),
       (err) => log.warn('注册 config-changed 监听失败:', err),
     );
-  }, [refreshBackendStates]);
+  }, []);
 
   // 监听 state-changed 事件（后端状态变更后通知刷新，包含任务进度更新）
   // Tauri 桌面端通过 Tauri 事件接收，浏览器 WebUI 通过 WebSocket 接收
@@ -1415,7 +1239,7 @@ function App() {
       if (debounceTimer) clearTimeout(debounceTimer);
       unsubscribe();
     };
-  }, [refreshBackendStates]);
+  }, []);
 
   // 检查 VC++ 运行库缺失（在加载完成后检查）
   const checkVCRedistMissing = useCallback(async () => {
@@ -1447,60 +1271,6 @@ function App() {
       mediaQuery.removeEventListener('change', handleSystemThemeChange);
     };
   }, [theme]);
-
-  // 回到主界面时，根据状态弹出相应的弹窗
-  useEffect(() => {
-    if (currentPage === 'main') {
-      // 下载完成：弹出安装模态框
-      if (downloadStatus === 'completed') {
-        setShowInstallConfirmModal(true);
-      }
-      // 有更新、有错误或正在下载：弹出更新气泡
-      else if (updateInfo?.hasUpdate || updateInfo?.errorCode || downloadStatus === 'downloading') {
-        setShowUpdateDialog(true);
-      }
-    }
-  }, [
-    currentPage,
-    updateInfo?.hasUpdate,
-    updateInfo?.errorCode,
-    downloadStatus,
-    setShowUpdateDialog,
-    setShowInstallConfirmModal,
-  ]);
-
-  // 下载完成时，强制弹出安装模态框
-  useEffect(() => {
-    if (downloadStatus === 'completed') {
-      setShowInstallConfirmModal(true);
-    }
-  }, [downloadStatus, setShowInstallConfirmModal]);
-
-  // 下载失败或取消时，如果有挂起的自动任务，立即分发
-  useEffect(() => {
-    if (pendingAutoTasksRef.current && (downloadStatus === 'failed' || downloadStatus === 'idle')) {
-      pendingAutoTasksRef.current = false;
-      log.info('下载失败或取消，分发挂起的自动任务');
-      setTimeout(() => {
-        document.dispatchEvent(
-          new CustomEvent('mxu-start-tasks', { detail: { source: 'autostart' } }),
-        );
-      }, 500);
-    }
-  }, [downloadStatus]);
-
-  // 弹窗关闭后，如果有挂起的自动任务（autoRunOnLaunch 场景），立即分发
-  useEffect(() => {
-    if (pendingAutoTasksRef.current && !showInstallConfirmModal) {
-      pendingAutoTasksRef.current = false;
-      log.info('弹窗关闭，分发挂起的自动任务');
-      setTimeout(() => {
-        document.dispatchEvent(
-          new CustomEvent('mxu-start-tasks', { detail: { source: 'autostart' } }),
-        );
-      }, 500);
-    }
-  }, [showInstallConfirmModal]);
 
   // 监听窗口大小和位置变化
   useEffect(() => {
@@ -1685,8 +1455,8 @@ function App() {
       }
 
       const { hotkeys } = useAppStore.getState();
-      // 全局快捷键开启时跳过本地监听，避免重复触发
-      if (hotkeys?.globalEnabled) return;
+      // 桌面端仅跳过已成功注册的按键。远程 Web 保持原有的全局模式行为。
+      if (hotkeys?.globalEnabled && (!isTauri() || isGlobalHotkeyActive(combo))) return;
 
       const startKey = hotkeys?.startTasks || 'F10';
       const stopKey = hotkeys?.stopTasks || 'F11';
@@ -1751,23 +1521,13 @@ function App() {
   const hotkeys = useAppStore((state) => state.hotkeys);
   useEffect(() => {
     const { setGlobalHotkeyError } = useAppStore.getState();
-    if (!hotkeys?.globalEnabled) {
-      setGlobalHotkeyError(null);
-      if (isTauri()) {
-        void invoke('set_mouse_hotkeys', { bindings: [] }).catch(() => {});
-      }
-      return;
-    }
-    if (!isTauri()) return; // 浏览器环境不支持全局快捷键
+    setGlobalHotkeyError(null);
+    if (!hotkeys?.globalEnabled || !isTauri()) return;
 
     const startKey = hotkeys.startTasks || 'F10';
     const stopKey = hotkeys.stopTasks || 'F11';
     const toggleDialogueKey = hotkeys.toggleDialogue || 'F9';
-    const mouseVkMap: Record<string, number> = {
-      MouseMiddle: 0x04,
-      MouseX1: 0x05,
-      MouseX2: 0x06,
-    };
+
     const formatHotkeyLabel = (k: string) =>
       k === 'MouseX1'
         ? t('mouseKey.x1')
@@ -1776,9 +1536,6 @@ function App() {
           : k === 'MouseMiddle'
             ? t('mouseKey.middle')
             : k;
-
-    // Ctrl -> CommandOrControl
-    const toTauriKey = (k: string) => k.replace(/^Ctrl\+/i, 'CommandOrControl+');
 
     const GLOBAL_HOTKEY_THROTTLE_MS = 1000;
     const DIALOGUE_TOGGLE_THROTTLE_MS = 400;
@@ -1833,70 +1590,11 @@ function App() {
       }
     };
 
-    let unlistenMouse: (() => void) | null = null;
-    const registerKeys = async () => {
-      let registeringKey = startKey;
-      try {
-        const entries: { action: 'start' | 'stop' | 'toggleDialogue'; key: string }[] = [
-          { action: 'start', key: startKey },
-        ];
-        if (stopKey !== startKey) entries.push({ action: 'stop', key: stopKey });
-        if (toggleDialogueKey !== startKey && toggleDialogueKey !== stopKey) {
-          entries.push({ action: 'toggleDialogue', key: toggleDialogueKey });
-        }
-
-        const mouseBindings: { action: string; vk: number }[] = [];
-        const keyboardEntries: typeof entries = [];
-        for (const item of entries) {
-          const vk = mouseVkMap[item.key];
-          if (vk) mouseBindings.push({ action: item.action, vk });
-          else keyboardEntries.push(item);
-        }
-
-        if (keyboardEntries.length > 0) {
-          const { register } = await getGlobalShortcut();
-          for (const item of keyboardEntries) {
-            registeringKey = item.key;
-            await register(toTauriKey(item.key), () => triggerAction(item.action));
-          }
-        }
-
-        await invoke('set_mouse_hotkeys', { bindings: mouseBindings });
-        if (mouseBindings.length > 0) {
-          const { listen } = await import('@tauri-apps/api/event');
-          unlistenMouse = await listen<string>('mxu-mouse-hotkey', (event) => {
-            const act = event.payload;
-            if (act === 'start' || act === 'stop' || act === 'toggleDialogue') {
-              triggerAction(act);
-            }
-          });
-        }
-
-        log.info('全局快捷键已注册:', startKey, stopKey, toggleDialogueKey);
-        setGlobalHotkeyError(null);
-      } catch (err) {
-        log.error('注册全局快捷键失败:', err);
-
-        const message = err instanceof Error ? err.message : String(err);
-        let conflict = /already registered/i.test(message);
-        if (!conflict) {
-          conflict = await getGlobalShortcut()
-            .then(({ isRegistered }) => isRegistered(toTauriKey(registeringKey)))
-            .catch(() => false);
-        }
-
-        setGlobalHotkeyError({ combo: registeringKey, conflict, message });
-      }
-    };
-
-    registerKeys();
-    return () => {
-      if (unlistenMouse) unlistenMouse();
-      void invoke('set_mouse_hotkeys', { bindings: [] }).catch(() => {});
-      getGlobalShortcut()
-        .then(({ unregisterAll }) => unregisterAll())
-        .catch(() => {});
-    };
+    return bindGlobalHotkeys(
+      { start: startKey, stop: stopKey, toggleDialogue: toggleDialogueKey },
+      triggerAction,
+      setGlobalHotkeyError,
+    );
   }, [hotkeys?.globalEnabled, hotkeys?.startTasks, hotkeys?.stopTasks, hotkeys?.toggleDialogue]);
 
   // 监听托盘菜单事件（开始/停止任务）
@@ -1976,48 +1674,6 @@ function App() {
     />
   );
 
-  // 设置页面
-  if (currentPage === 'settings') {
-    return (
-      <div
-        className={`h-full flex flex-col bg-bg-primary relative ${backgroundImageDataUrl ? 'has-background-image' : ''}`}
-      >
-        <BackgroundOverlay imageDataUrl={backgroundImageDataUrl} opacity={backgroundOpacity} />
-        <div className="relative z-10 h-full flex flex-col">
-          <ConnectionLostOverlay />
-          <TitleBar />
-          <WebUIBetaBanner />
-          {/* 安装确认模态框 - 在设置页面也需要能弹出 */}
-          {showInstallConfirmModal && (
-            <Suspense fallback={null}>
-              <LazyInstallConfirmModal />
-            </Suspense>
-          )}
-          <div
-            key="settings-page"
-            className={`flex-1 min-h-0 flex flex-col ${isSettingsExiting ? 'page-slide-right-exit' : 'page-slide-right-enter'}`}
-          >
-            <Suspense fallback={null}>
-              <LazySettingsPage onClose={closeSettingsWithAnimation} />
-            </Suspense>
-          </div>
-          {/*
-          让全局快捷键（开始/结束任务）在设置页也能触发：
-          Toolbar 内部监听 mxu-start-tasks / mxu-stop-tasks 并复用既有启动/停止逻辑。
-          这里不显示 Toolbar，仅用于挂载快捷键处理逻辑。
-        */}
-          <div className="hidden">
-            <Toolbar
-              showAddPanel={showAddTaskPanel}
-              onToggleAddPanel={() => setShowAddTaskPanel(!showAddTaskPanel)}
-            />
-          </div>
-        </div>
-        {toaster}
-      </div>
-    );
-  }
-
   // 计算显示标题（根据 ProjectInterface V2 协议）
   const getDisplayTitle = () => {
     if (!projectInterface) return { title: 'MXU', subtitle: 'MaaFramework 下一代通用 GUI' };
@@ -2043,8 +1699,12 @@ function App() {
     return { title, subtitle };
   };
 
-  // 加载中或错误状态
-  if (loadingState !== 'success' || !projectInterface) {
+  // 加载中或错误状态（设置/统计页仍允许直达，与原分支行为等价）
+  if (
+    (loadingState !== 'success' || !projectInterface) &&
+    currentPage !== 'settings' &&
+    currentPage !== 'statistics'
+  ) {
     const { title: displayTitle, subtitle: displaySubtitle } = getDisplayTitle();
 
     return (
@@ -2060,207 +1720,97 @@ function App() {
     );
   }
 
-  // 主页面
+  // 统一使用新版桌面壳层，不再切回旧版 UI。
+  // 窗口下限由 tauri.conf.json 的 minWidth/minHeight(850×525) 与 windowUtils 的
+  // MIN_WINDOW_WIDTH/HEIGHT(800×500) 约束；壳层内部没有横向滚动兜底，
+  // 侧边栏靠 maapetit.css 的 959px / 1179px 断点收窄（180px → 164px）。
+  // 已实测 850 / 1024 / 1280 三档无横向溢出。
+  const globalModals = (
+    <>
+      {projectInterface?.welcome && setupVersion >= SETUP_VERSION && (
+        <Suspense
+          fallback={<div className="fixed inset-0 z-50 pointer-events-none" aria-hidden />}
+        >
+          <LazyAutoWelcomeDialog />
+        </Suspense>
+      )}
+
+      {projectInterface && setupVersion < SETUP_VERSION && (
+        <Suspense fallback={<div className="fixed inset-0 z-50 pointer-events-none" aria-hidden />}>
+          <LazyFirstRunSetup />
+        </Suspense>
+      )}
+
+      {projectInterface && setupVersion >= SETUP_VERSION && !onboardingCompleted && (
+        <Suspense fallback={null}>
+          <LazyOnboardingOverlay />
+        </Suspense>
+      )}
+
+      {(showInstallConfirmModal || installStatus === 'installing') && (
+        <Suspense fallback={null}>
+          <LazyInstallConfirmModal />
+        </Suspense>
+      )}
+
+      {showVCRedistModal && (
+        <Suspense fallback={null}>
+          <LazyVCRedistModal
+            show={showVCRedistModal}
+            onClose={() => setShowVCRedistModal(false)}
+          />
+        </Suspense>
+      )}
+
+      {showBadPathModal && (
+        <Suspense fallback={null}>
+          <LazyBadPathModal show={showBadPathModal} type={badPathType} />
+        </Suspense>
+      )}
+
+      <RadiantCatchAurora />
+      <DebugOverlaySyncBridge ready={loadingState === 'success'} />
+    </>
+  );
+
+  const desktopTopBanner = versionWarning ? (
+    <Suspense fallback={null}>
+      <LazyVersionWarningModal
+        current={versionWarning.current}
+        minimum={versionWarning.minimum}
+        onClose={() => setVersionWarning(null)}
+      />
+    </Suspense>
+  ) : null;
+
   return (
-    <div
-      className={`h-full flex flex-col bg-bg-primary relative ${backgroundImageDataUrl ? 'has-background-image' : ''}`}
+    <ShellProvider
+      showAddTaskPanel={showAddTaskPanel}
+      setShowAddTaskPanel={setShowAddTaskPanel}
     >
-      <BackgroundOverlay imageDataUrl={backgroundImageDataUrl} opacity={backgroundOpacity} />
-      <div className="relative z-10 h-full flex flex-col">
-        {/* WebUI 模式下的连接断开覆盖层 */}
-        <ConnectionLostOverlay />
-
-        {/* 自定义标题栏 */}
-        <TitleBar />
-
-        {/* WebUI 测试版提示横幅 */}
-        <WebUIBetaBanner />
-
-        {/* 欢迎弹窗 */}
-        {projectInterface.welcome && (
-          <Suspense
-            fallback={<div className="fixed inset-0 z-50 pointer-events-none" aria-hidden />}
+      <DesktopAppShell
+        backgroundImageDataUrl={backgroundImageDataUrl}
+        backgroundOpacity={backgroundOpacity}
+        topBanner={desktopTopBanner}
+        globalModals={globalModals}
+        mainWorkspace={<DesktopMainWorkspace />}
+        aggregatorView={<LazyAggregatorPage />}
+        statisticsView={
+          <div key="statistics-page" className="flex-1 min-h-0 flex flex-col">
+            <LazyTaskStatsPage onClose={() => setCurrentPage('main')} />
+          </div>
+        }
+        settingsView={
+          <div
+            key="settings-page"
+            className={`flex-1 min-h-0 flex flex-col ${isSettingsExiting ? 'page-slide-right-exit' : ''}`}
           >
-            <LazyAutoWelcomeDialog />
-          </Suspense>
-        )}
-
-        {/* 首次设置与使用须知 */}
-        {setupVersion < SETUP_VERSION && (
-          <Suspense fallback={<div className="fixed inset-0 z-50 pointer-events-none" aria-hidden />}>
-            <LazyFirstRunSetup />
-          </Suspense>
-        )}
-
-        {/* 新用户引导覆盖层 - 仅在右侧面板可见时显示 */}
-        {setupVersion >= SETUP_VERSION && !onboardingCompleted && !rightPanelCollapsed && (
-          <Suspense fallback={null}>
-            <LazyOnboardingOverlay />
-          </Suspense>
-        )}
-
-        {/* 安装确认模态框 */}
-        {showInstallConfirmModal && (
-          <Suspense fallback={null}>
-            <LazyInstallConfirmModal />
-          </Suspense>
-        )}
-
-        {/* VC++ 运行库缺失提示模态框 */}
-        {showVCRedistModal && (
-          <Suspense fallback={null}>
-            <LazyVCRedistModal
-              show={showVCRedistModal}
-              onClose={() => setShowVCRedistModal(false)}
-            />
-          </Suspense>
-        )}
-
-        {/* 程序路径问题提示模态框 */}
-        {showBadPathModal && (
-          <Suspense fallback={null}>
-            <LazyBadPathModal show={showBadPathModal} type={badPathType} />
-          </Suspense>
-        )}
-
-        {/* MaaFramework 版本警告弹窗 */}
-        {versionWarning && (
-          <Suspense fallback={null}>
-            <LazyVersionWarningModal
-              current={versionWarning.current}
-              minimum={versionWarning.minimum}
-              onClose={() => setVersionWarning(null)}
-            />
-          </Suspense>
-        )}
-
-        {/* 顶部标签栏 */}
-        <TabBar />
-
-        {isMobile ? (
-          /* 移动端竖屏布局：单列纵向堆叠 */
-          <div key="main-view-mobile" className="flex-1 flex flex-col min-h-0 overflow-hidden">
-            {/* 可滚动主内容区 */}
-            <div className="flex-1 overflow-y-auto">
-              {/* 功能入口与连接设置 */}
-              <div className="p-2 space-y-2">
-                <AccountStatusActions />
-                <ConnectionPanel />
-              </div>
-
-              {/* 任务列表 */}
-              <TaskList />
-
-              {/* 添加任务面板 */}
-              <div
-                className="grid transition-[grid-template-rows] duration-150 ease-out"
-                style={{ gridTemplateRows: showAddTaskPanel ? '1fr' : '0fr' }}
-              >
-                <div className="overflow-hidden min-h-0">
-                  <AddTaskPanel />
-                </div>
-              </div>
-
-              {/* 工具栏（任务列表下方） */}
-              <Toolbar
-                showAddPanel={showAddTaskPanel}
-                onToggleAddPanel={() => setShowAddTaskPanel(!showAddTaskPanel)}
-              />
-
-              {/* 运行日志 */}
-              <div className="p-2">
-                <LogsPanel />
-              </div>
-            </div>
-
-            {/* 浮动按钮：定位到运行日志 */}
-            <button
-              type="button"
-              onClick={() =>
-                document.getElementById('logs-panel')?.scrollIntoView({ behavior: 'smooth' })
-              }
-              className="fixed bottom-4 right-4 z-50 p-3 rounded-full bg-accent text-on-accent shadow-lg active:bg-accent-hover transition-colors"
-              aria-label={t('logs.scrollToLogs')}
-              title={t('logs.scrollToLogs')}
-            >
-              <ScrollText className="w-5 h-5" />
-            </button>
+            <LazySettingsPage onClose={closeSettingsWithAnimation} />
           </div>
-        ) : (
-          /* 桌面端横向分栏布局 */
-          <div key="main-view" className="flex-1 flex overflow-hidden">
-            {/* 左侧任务列表区 */}
-            <div
-              className="flex-1 flex flex-col border-r border-border"
-              style={{ minWidth: MIN_LEFT_PANEL_WIDTH }}
-            >
-              {/* 任务列表 */}
-              <TaskList />
-
-              {/* 添加任务面板 - 使用 grid 动画实现平滑展开/折叠 */}
-              <div
-                className="grid transition-[grid-template-rows] duration-150 ease-out"
-                style={{ gridTemplateRows: showAddTaskPanel ? '1fr' : '0fr' }}
-              >
-                <div className="overflow-hidden min-h-0">
-                  <AddTaskPanel />
-                </div>
-              </div>
-
-              {/* 底部工具栏 */}
-              <Toolbar
-                showAddPanel={showAddTaskPanel}
-                onToggleAddPanel={() => setShowAddTaskPanel(!showAddTaskPanel)}
-              />
-            </div>
-
-            {/* 分隔条 Resizer */}
-            <div
-              className={`${rightPanelCollapsed ? 'w-4' : 'w-1'} hover:bg-accent/50 cursor-col-resize flex items-center justify-center group shrink-0 transition-all select-none bg-transparent`}
-              onMouseDown={handleResizeStart}
-              title={t('common.resizeOrCollapse', '拖动调整宽度，向右拖动到底可折叠')}
-            >
-              {/* 可视化把手 */}
-              <div className="w-[2px] h-8 rounded-full transition-colors bg-border group-hover:bg-accent" />
-            </div>
-
-            {/* 右侧信息面板 */}
-            {!rightPanelCollapsed && (
-              <div
-                className={`flex flex-col p-3 bg-bg-primary overflow-x-hidden border-l border-transparent ${sidePanelExpanded ? 'gap-3 overflow-y-auto' : 'overflow-hidden'}`}
-                style={{
-                  width: rightPanelWidth,
-                  minWidth: 240,
-                  // 允许收缩但保持最小宽度，确保窗口缩小时不被裁切
-                  flexShrink: 1,
-                }}
-              >
-                {/* 功能入口 */}
-                <div className={sidePanelExpanded ? '' : 'mb-3'}>
-                  <AccountStatusActions />
-                </div>
-
-                {/* 连接设置（可折叠）- 使用 grid 动画 */}
-                <div
-                  className="grid transition-[grid-template-rows] duration-150 ease-out"
-                  style={{ gridTemplateRows: sidePanelExpanded ? '1fr' : '0fr' }}
-                >
-                  <div className="overflow-hidden min-h-0 flex flex-col gap-3">
-                    {/* 连接设置（设备/资源选择） */}
-                    <ConnectionPanel />
-
-                  </div>
-                </div>
-
-                {/* 运行日志 */}
-                <LogsPanel />
-              </div>
-            )}
-          </div>
-        )}
-      </div>
-      {toaster}
-    </div>
+        }
+        toaster={toaster}
+      />
+    </ShellProvider>
   );
 }
 

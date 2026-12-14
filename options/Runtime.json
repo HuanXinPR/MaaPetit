@@ -1,13 +1,23 @@
 {
   "global_option": [
-    "FocusLostBehavior"
+    "FocusLostBehavior",
+    "TaskKeepAwake",
+    "GameDisplayProfile",
+    "MouseMotionSpeed",
+    "DirectMLAcceleration",
+    "NetworkReconnect"
   ],
   "setting": [
     {
       "name": "runtime_behavior",
       "label": "$setting.runtime_behavior.label",
       "option": [
-        "FocusLostBehavior"
+        "FocusLostBehavior",
+        "TaskKeepAwake",
+        "GameDisplayProfile",
+        "MouseMotionSpeed",
+        "DirectMLAcceleration",
+        "NetworkReconnect"
       ],
       "default_expand": true
     }
@@ -53,6 +63,200 @@
           }
         }
       ]
+    },
+    "TaskKeepAwake": {
+      "type": "select",
+      "label": "$option.TaskKeepAwake.label",
+      "description": "$option.TaskKeepAwake.description",
+      "default_case": "System",
+      "cases": [
+        { "name": "Off", "label": "$option.TaskKeepAwake.case.Off" },
+        { "name": "System", "label": "$option.TaskKeepAwake.case.System" },
+        { "name": "Display", "label": "$option.TaskKeepAwake.case.Display" }
+      ]
+    },
+    "GameDisplayProfile": {
+      "type": "select",
+      "label": "$option.GameDisplayProfile.label",
+      "description": "$option.GameDisplayProfile.description",
+      "default_case": "Windowed16x9",
+      "cases": [
+        {
+          "name": "Windowed16x9",
+          "label": "$option.GameDisplayProfile.case.Windowed16x9",
+          "pipeline_override": {
+            "MaaPetit_DisplayProfile": {
+              "custom_action_param": {
+                "profile": "Windowed16x9"
+              }
+            }
+          }
+        },
+        {
+          "name": "Fullscreen16x10",
+          "label": "$option.GameDisplayProfile.case.Fullscreen16x10",
+          "pipeline_override": {
+            "MaaPetit_DisplayProfile": {
+              "custom_action_param": {
+                "profile": "Fullscreen16x10"
+              }
+            }
+          }
+        },
+        {
+          "name": "Ultrawide",
+          "label": "$option.GameDisplayProfile.case.Ultrawide",
+          "pipeline_override": {
+            "MaaPetit_DisplayProfile": {
+              "custom_action_param": {
+                "profile": "Ultrawide"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "MouseMotionSpeed": {
+      "type": "select",
+      "label": "$option.MouseMotionSpeed.label",
+      "description": "$option.MouseMotionSpeed.description",
+      "default_case": "Instant",
+      "cases": [
+        {
+          "name": "Instant",
+          "label": "$option.MouseMotionSpeed.case.Instant",
+          "pipeline_override": {
+            "MaaPetit_MouseMotion": {
+              "custom_action_param": {
+                "speed": "instant"
+              }
+            }
+          }
+        },
+        {
+          "name": "Brisk",
+          "label": "$option.MouseMotionSpeed.case.Brisk",
+          "pipeline_override": {
+            "MaaPetit_MouseMotion": {
+              "custom_action_param": {
+                "speed": "brisk"
+              }
+            }
+          }
+        },
+        {
+          "name": "Natural",
+          "label": "$option.MouseMotionSpeed.case.Natural",
+          "pipeline_override": {
+            "MaaPetit_MouseMotion": {
+              "custom_action_param": {
+                "speed": "natural"
+              }
+            }
+          }
+        },
+        {
+          "name": "Relaxed",
+          "label": "$option.MouseMotionSpeed.case.Relaxed",
+          "pipeline_override": {
+            "MaaPetit_MouseMotion": {
+              "custom_action_param": {
+                "speed": "relaxed"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "DirectMLAcceleration": {
+      "type": "switch",
+      "label": "$option.DirectMLAcceleration.label",
+      "description": "$option.DirectMLAcceleration.description",
+      "default_case": "No",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "$option.common.on",
+          "pipeline_override": {
+            "MaaPetit_DirectMLAcceleration": { "custom_action_param": { "enabled": true } }
+          }
+        },
+        {
+          "name": "No",
+          "label": "$option.common.off",
+          "pipeline_override": {
+            "MaaPetit_DirectMLAcceleration": { "custom_action_param": { "enabled": false } }
+          }
+        }
+      ]
+    },
+    "NetworkReconnect": {
+      "type": "switch",
+      "label": "$option.NetworkReconnect.label",
+      "description": "$option.NetworkReconnect.description",
+      "default_case": "Yes",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "$option.common.on_recommended",
+          "option": [
+            "NetworkReconnectLimits"
+          ],
+          "pipeline_override": {
+            "MaaPetit_NetworkReconnect": {
+              "custom_action_param": {
+                "enabled": true
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "$option.common.off",
+          "pipeline_override": {
+            "MaaPetit_NetworkReconnect": {
+              "custom_action_param": {
+                "enabled": false
+              }
+            }
+          }
+        }
+      ]
+    },
+    "NetworkReconnectLimits": {
+      "type": "input",
+      "label": "$option.NetworkReconnectLimits.label",
+      "description": "$option.NetworkReconnectLimits.description",
+      "inputs": [
+        {
+          "name": "max_retries",
+          "label": "$option.NetworkReconnectLimits.input.max_retries.label",
+          "description": "$option.NetworkReconnectLimits.input.max_retries.description",
+          "default": "3",
+          "placeholder": "3",
+          "pipeline_type": "int",
+          "verify": "^(?:[1-9]|1[0-9]|20)$",
+          "pattern_msg": "$option.NetworkReconnectLimits.input.max_retries.pattern_msg"
+        },
+        {
+          "name": "max_wait_seconds",
+          "label": "$option.NetworkReconnectLimits.input.max_wait_seconds.label",
+          "description": "$option.NetworkReconnectLimits.input.max_wait_seconds.description",
+          "default": "90",
+          "placeholder": "90",
+          "pipeline_type": "int",
+          "verify": "^(?:[1-9][0-9]|[1-5][0-9]{2}|600)$",
+          "pattern_msg": "$option.NetworkReconnectLimits.input.max_wait_seconds.pattern_msg"
+        }
+      ],
+      "pipeline_override": {
+        "MaaPetit_NetworkReconnect": {
+          "custom_action_param": {
+            "max_retries": "{max_retries}",
+            "max_wait_seconds": "{max_wait_seconds}"
+          }
+        }
+      }
     }
   }
 }

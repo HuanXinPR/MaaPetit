@@ -7,7 +7,7 @@
       "group": ["game_control"],
       "controller": ["petit_windows"],
       "exec": "./python/python.exe",
-      "args": ["./agent/start_game.py"],
+      "args": ["-m", "maapetit.agent.start_game"],
       "option": ["StartGameProgram", "StartGameTimeout"],
       "entry": "MaaPetit_StartGame",
       "required": true,

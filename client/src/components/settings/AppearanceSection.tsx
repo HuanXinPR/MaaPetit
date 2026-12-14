@@ -1,6 +1,5 @@
 import { useMemo, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Globe, Palette, Image } from 'lucide-react';
 import clsx from 'clsx';
 import {
   DndContext,
@@ -13,6 +12,7 @@ import {
 import { SortableContext, rectSortingStrategy } from '@dnd-kit/sortable';
 
 import { useAppStore } from '@/stores/appStore';
+import { useShallow } from 'zustand/react/shallow';
 import { getAccentInfoList, type AccentColor, type CustomAccent } from '@/themes';
 import { SortableAccentTile } from './SortableAccentTile';
 import { isTauri } from '@/utils/windowUtils';
@@ -42,7 +42,22 @@ export function AppearanceSection({
     setBackgroundImage,
     backgroundOpacity,
     setBackgroundOpacity,
-  } = useAppStore();
+  } = useAppStore(
+    useShallow((state) => ({
+      theme: state.theme,
+      setTheme: state.setTheme,
+      accentColor: state.accentColor,
+      setAccentColor: state.setAccentColor,
+      customAccents: state.customAccents,
+      reorderCustomAccents: state.reorderCustomAccents,
+      language: state.language,
+      setLanguage: state.setLanguage,
+      backgroundImage: state.backgroundImage,
+      setBackgroundImage: state.setBackgroundImage,
+      backgroundOpacity: state.backgroundOpacity,
+      setBackgroundOpacity: state.setBackgroundOpacity,
+    })),
+  );
 
   // 获取强调色列表（包含自定义强调色）
   const accentColors = useMemo(
@@ -73,145 +88,155 @@ export function AppearanceSection({
   };
 
   return (
-    <section id="section-appearance" className="space-y-4 scroll-mt-4">
-      <h2 className="text-sm font-semibold text-text-primary uppercase tracking-wider flex items-center gap-2">
-        <Palette className="w-4 h-4" />
-        {t('settings.appearance')}
-      </h2>
+    <section id="section-appearance" className="space-y-4">
+      <h2 className="text-base font-bold text-text-primary">{t('settings.appearance')}</h2>
 
-      {/* 语言 */}
-      <div className="bg-bg-secondary rounded-xl p-4 border border-border">
-        <div className="flex items-center gap-3 mb-3">
-          <Globe className="w-5 h-5 text-accent" />
-          <span className="font-medium text-text-primary">{t('settings.language')}</span>
+      {/* 语言（3 列网格） */}
+      <div className="mp-card">
+        <div className="mp-card-head">
+          <h3 className="mp-card-title">{t('settings.language')}</h3>
         </div>
-        <div className="grid grid-cols-2 gap-2">
-          {(['system', 'zh-CN', 'zh-TW', 'en-US', 'ja-JP', 'ko-KR'] as const).map((lang) => (
-            <button
-              key={lang}
-              onClick={() => handleLanguageChange(lang)}
-              className={clsx(
-                'px-4 py-2.5 rounded-lg text-sm font-medium transition-colors',
-                language === lang
-                  ? 'bg-accent text-on-accent'
-                  : 'bg-bg-tertiary text-text-secondary hover:bg-bg-hover',
-              )}
-            >
-              {lang === 'system'
-                ? t('settings.languageSystem')
-                : lang === 'zh-CN'
-                  ? '简体中文'
-                  : lang === 'zh-TW'
-                    ? '繁體中文'
-                    : lang === 'en-US'
-                      ? 'English'
-                      : lang === 'ja-JP'
-                        ? '日本語'
-                        : '한국어'}
-            </button>
-          ))}
+        <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 p-4">
+          {(
+            [
+              { value: 'system', label: t('settings.languageSystem') },
+              { value: 'zh-CN', label: '简体中文' },
+              { value: 'zh-TW', label: '繁體中文' },
+              { value: 'en-US', label: 'English' },
+              { value: 'ja-JP', label: '日本語' },
+              { value: 'ko-KR', label: '한국어' },
+            ] as const
+          ).map((opt) => {
+            const active = language === opt.value;
+            return (
+              <button
+                key={opt.value}
+                type="button"
+                aria-pressed={active}
+                onClick={() => handleLanguageChange(opt.value)}
+                className={clsx(
+                  'h-9 px-3 rounded-[8px] border text-[13px] transition-colors flex items-center justify-center',
+                  active
+                    ? 'border-accent bg-[var(--mp-selected-bg)] text-accent font-semibold'
+                    : 'border-border bg-bg-canvas text-text-secondary hover:border-border-strong hover:text-text-primary font-medium',
+                )}
+              >
+                {opt.label}
+              </button>
+            );
+          })}
         </div>
       </div>
 
-      {/* 主题 */}
-      <div className="bg-bg-secondary rounded-xl p-4 border border-border">
-        <div className="flex items-center gap-3 mb-3">
-          <Palette className="w-5 h-5 text-accent" />
-          <span className="font-medium text-text-primary">{t('settings.theme')}</span>
-        </div>
-        <div className="flex gap-2">
-          {(['system', 'light', 'dark'] as const).map((t_) => (
-            <button
-              key={t_}
-              onClick={() => setTheme(t_)}
-              className={clsx(
-                'flex-1 px-4 py-2.5 rounded-lg text-sm font-medium transition-colors',
-                theme === t_
-                  ? 'bg-accent text-on-accent'
-                  : 'bg-bg-tertiary text-text-secondary hover:bg-bg-hover',
-              )}
-            >
-              {t(`settings.theme${t_.charAt(0).toUpperCase() + t_.slice(1)}`)}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      {/* 强调色 */}
-      <div className="bg-bg-secondary rounded-xl p-4 border border-border space-y-4">
-        <div className="flex items-center gap-3 mb-3">
-          <Palette className="w-5 h-5 text-accent" />
-          <span className="font-medium text-text-primary">{t('settings.accentColor')}</span>
-        </div>
-        <DndContext
-          sensors={sensors}
-          collisionDetection={closestCenter}
-          onDragEnd={handleAccentDragEnd}
-        >
-          <SortableContext items={customAccentIds} strategy={rectSortingStrategy}>
-            <div className="grid grid-cols-3 gap-2">
-              {accentColors.map((accent) => {
-                const isSelected = accentColor === accent.name;
-                if (accent.isCustom) {
-                  const customAccent = customAccents.find((a) => a.name === accent.name);
-                  if (!customAccent) return null;
-                  return (
-                    <SortableAccentTile
-                      key={customAccent.id}
-                      accent={accent}
-                      customAccent={customAccent}
-                      isSelected={isSelected}
-                      onSelect={() => setAccentColor(accent.name as AccentColor)}
-                      onEdit={() => onOpenEditAccentModal(customAccent)}
-                      onDelete={() => onDeleteAccent(customAccent.id)}
-                    />
-                  );
-                }
-
+      {/* 主题（三段式浅色/深色/系统） */}
+      <div className="mp-card">
+        <div className="mp-set-row">
+          <div className="mp-set-row-left">
+            <div className="mp-set-row-label">{t('settings.theme')}</div>
+          </div>
+          <div className="mp-set-row-right">
+            <div className="mp-segmented" role="group" aria-label={t('settings.theme')}>
+              {(['light', 'dark', 'system'] as const).map((t_) => {
+                const active = theme === t_;
                 return (
                   <button
-                    key={accent.name}
-                    onClick={() => setAccentColor(accent.name as AccentColor)}
-                    className={clsx(
-                      'relative flex items-center gap-2 px-3 py-2 rounded-lg text-sm font-medium transition-colors bg-bg-secondary border',
-                      isSelected
-                        ? 'border-accent bg-accent/10'
-                        : 'border-border hover:bg-bg-hover',
-                    )}
-                    aria-pressed={isSelected}
+                    key={t_}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setTheme(t_)}
+                    className={clsx('mp-segmented-item', active && 'is-active')}
                   >
-                    <span
-                      className="w-5 h-5 rounded-full flex-shrink-0 border border-border"
-                      style={{ background: `linear-gradient(135deg, ${accent.color} 50%, ${accent.secondary ?? accent.color} 50%)` }}
-                    />
-                    <span className="truncate text-text-secondary">{accent.label}</span>
+                    {t(`settings.theme${t_.charAt(0).toUpperCase() + t_.slice(1)}`)}
                   </button>
                 );
               })}
-
-              {/* + 新增自定义强调色 */}
-              <button
-                type="button"
-                onClick={onOpenCreateAccentModal}
-                className="flex items-center justify-center px-3 py-2 rounded-lg text-sm font-medium bg-bg-tertiary border-2 border-dashed border-border hover:bg-bg-hover text-text-muted transition-colors"
-                title={t('settings.addCustomAccent')}
-              >
-                <span className="text-sm">+</span>
-              </button>
             </div>
-          </SortableContext>
-        </DndContext>
+          </div>
+        </div>
       </div>
 
-      {/* 背景图片 */}
-      <div className="bg-bg-secondary rounded-xl p-4 border border-border space-y-4">
-        <div className="flex items-center gap-3 mb-3">
-          <Image className="w-5 h-5 text-accent" />
-          <span className="font-medium text-text-primary">{t('settings.backgroundImage')}</span>
+      {/* 强调色（3 列命名双色圆点网格 + 虚线添加位） */}
+      <div className="mp-card">
+        <div className="mp-card-head">
+          <h3 className="mp-card-title">{t('settings.accentColor')}</h3>
         </div>
-        <div className="space-y-3">
-          <div className="flex gap-2">
+        <div className="p-4">
+          <DndContext
+            sensors={sensors}
+            collisionDetection={closestCenter}
+            onDragEnd={handleAccentDragEnd}
+          >
+            <SortableContext items={customAccentIds} strategy={rectSortingStrategy}>
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                {accentColors.map((accent) => {
+                  const isSelected = accentColor === accent.name;
+                  if (accent.isCustom) {
+                    const customAccent = customAccents.find((a) => a.name === accent.name);
+                    if (!customAccent) return null;
+                    return (
+                      <SortableAccentTile
+                        key={customAccent.id}
+                        accent={accent}
+                        customAccent={customAccent}
+                        isSelected={isSelected}
+                        onSelect={() => setAccentColor(accent.name as AccentColor)}
+                        onEdit={() => onOpenEditAccentModal(customAccent)}
+                        onDelete={() => onDeleteAccent(customAccent.id)}
+                      />
+                    );
+                  }
+
+                  return (
+                    <button
+                      key={accent.name}
+                      type="button"
+                      onClick={() => setAccentColor(accent.name as AccentColor)}
+                      className={clsx(
+                        'h-10 relative flex items-center gap-2 px-3 rounded-[8px] text-[13px] transition-colors border',
+                        isSelected
+                          ? 'border-accent bg-[var(--mp-selected-bg)] text-accent font-semibold'
+                          : 'border-border bg-bg-elevated text-text-secondary hover:border-border-strong hover:text-text-primary font-medium',
+                      )}
+                      aria-pressed={isSelected}
+                    >
+                      <span
+                        className="w-5 h-5 rounded-full flex-shrink-0 border border-border"
+                        style={{
+                          background: `linear-gradient(135deg, ${accent.color} 50%, ${accent.secondary ?? accent.color} 50%)`,
+                        }}
+                      />
+                      <span className="truncate">{accent.label}</span>
+                    </button>
+                  );
+                })}
+
+                {/* + 新增自定义强调色 */}
+                <button
+                  type="button"
+                  onClick={onOpenCreateAccentModal}
+                  className="h-10 flex items-center justify-center px-3 rounded-[8px] text-[13px] font-medium bg-bg-canvas border border-dashed border-border-strong hover:border-accent hover:text-accent text-text-muted transition-colors"
+                  title={t('settings.addCustomAccent')}
+                >
+                  <span>+ {t('common.add', '添加')}</span>
+                </button>
+              </div>
+            </SortableContext>
+          </DndContext>
+        </div>
+      </div>
+
+      {/* 背景图片与不透明度 */}
+      <div className="mp-card">
+        <div className="mp-set-row">
+          <div className="mp-set-row-left">
+            <div className="mp-set-row-label">{t('settings.backgroundImage')}</div>
+            {backgroundImage && (
+              <div className="text-xs text-text-muted truncate">{backgroundImage}</div>
+            )}
+          </div>
+          <div className="mp-set-row-right">
             <button
+              type="button"
               onClick={async () => {
                 if (!isTauri()) return;
                 try {
@@ -230,37 +255,38 @@ export function AppearanceSection({
                 }
               }}
               disabled={!isTauri()}
-              className="flex-1 px-4 py-2.5 rounded-lg text-sm font-medium bg-bg-tertiary text-text-secondary hover:bg-bg-hover transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+              className="mp-btn mp-btn-sm disabled:opacity-50 disabled:cursor-not-allowed"
             >
               {t('settings.selectBackgroundImage')}
             </button>
-            {backgroundImage && (
-              <button
-                onClick={() => setBackgroundImage(undefined)}
-                className="px-4 py-2.5 rounded-lg text-sm font-medium bg-bg-tertiary text-text-secondary hover:bg-bg-hover transition-colors"
-              >
-                {t('settings.removeBackgroundImage')}
-              </button>
-            )}
+            <button
+              type="button"
+              disabled={!backgroundImage}
+              onClick={() => setBackgroundImage(undefined)}
+              className="mp-btn mp-btn-sm mp-btn-ghost disabled:opacity-45"
+            >
+              {t('settings.removeBackgroundImage')}
+            </button>
           </div>
-          {backgroundImage && (
-            <div className="space-y-2">
-              <div className="flex items-center justify-between">
-                <span className="text-sm text-text-secondary">
-                  {t('settings.backgroundOpacity')}
-                </span>
-                <span className="text-sm text-text-primary font-medium">{backgroundOpacity}%</span>
-              </div>
-              <input
-                type="range"
-                min="0"
-                max="100"
-                value={backgroundOpacity}
-                onChange={(e) => setBackgroundOpacity(Number(e.target.value))}
-                className="w-full"
-              />
-            </div>
-          )}
+        </div>
+        <div className={clsx('mp-set-row', !backgroundImage && 'opacity-50')}>
+          <div className="mp-set-row-left">
+            <div className="mp-set-row-label">{t('settings.backgroundOpacity')}</div>
+          </div>
+          <div className="mp-set-row-right">
+            <input
+              type="range"
+              min="0"
+              max="100"
+              disabled={!backgroundImage}
+              value={backgroundOpacity}
+              onChange={(e) => setBackgroundOpacity(Number(e.target.value))}
+              className="w-[180px] accent-accent cursor-pointer disabled:cursor-not-allowed"
+            />
+            <span className="w-9 text-right text-xs font-mono font-semibold text-text-secondary tabular-nums">
+              {backgroundOpacity}%
+            </span>
+          </div>
         </div>
       </div>
     </section>

@@ -1,6 +1,6 @@
 import { useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ChevronRight, RefreshCw, PackageCheck, Globe, Zap } from 'lucide-react';
+import { ChevronRight, RefreshCw, PackageCheck, Globe, Zap, FolderOpen, Copy } from 'lucide-react';
 import {
   useAppStore,
   SLOW_DOWNLOAD_DURATION_MS,
@@ -9,6 +9,105 @@ import {
 } from '@/stores/appStore';
 import { simpleMarkdownToHtml } from '@/services/contentResolver';
 import clsx from 'clsx';
+import { toast } from 'sonner';
+import { openPath } from '@tauri-apps/plugin-opener';
+import { isTauri } from '@/utils/paths';
+import { applyUpdateAndRestart } from '@/services/silentUpdater';
+
+export function InstallErrorAlert({
+  error,
+  fallbackDir,
+  onRedownload,
+  onRetryInstall = () => {
+    void applyUpdateAndRestart();
+  },
+}: {
+  error: string;
+  fallbackDir: string | null;
+  onRedownload: () => void;
+  onRetryInstall?: () => void;
+}) {
+  const { t } = useTranslation();
+
+  const copyPath = async () => {
+    if (!fallbackDir) {
+      return;
+    }
+
+    try {
+      await navigator.clipboard.writeText(fallbackDir);
+      toast.success(t('silentUpdate.pathCopied'));
+    } catch {
+      toast.error(t('silentUpdate.copyPathFailed'));
+    }
+  };
+
+  const openDirectory = async () => {
+    if (!fallbackDir || !isTauri()) {
+      return;
+    }
+
+    try {
+      await openPath(fallbackDir);
+    } catch {
+      toast.error(t('silentUpdate.openPathFailed'));
+    }
+  };
+
+  return (
+    <div
+      role="alert"
+      data-testid="install-error-alert"
+      className="space-y-3 rounded-lg border border-error/30 bg-error/10 p-3 text-sm text-error"
+    >
+      <p className="select-text break-all leading-relaxed">{error}</p>
+      {fallbackDir ? (
+        <>
+          <p className="select-text break-all rounded-md bg-bg-primary/60 p-2 font-mono text-xs">
+            {fallbackDir}
+          </p>
+          <div className="flex flex-wrap gap-2">
+            {isTauri() && (
+              <button
+                type="button"
+                onClick={() => void openDirectory()}
+                className="flex items-center gap-1.5 rounded-md bg-bg-tertiary px-2.5 py-1.5 text-xs text-text-secondary hover:bg-bg-hover"
+              >
+                <FolderOpen className="h-3.5 w-3.5" />
+                {t('silentUpdate.openDirectory')}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => void copyPath()}
+              className="flex items-center gap-1.5 rounded-md bg-bg-tertiary px-2.5 py-1.5 text-xs text-text-secondary hover:bg-bg-hover"
+            >
+              <Copy className="h-3.5 w-3.5" />
+              {t('silentUpdate.copyPath')}
+            </button>
+            <button
+              type="button"
+              onClick={onRedownload}
+              className="flex items-center gap-1.5 rounded-md bg-bg-tertiary px-2.5 py-1.5 text-xs text-text-secondary hover:bg-bg-hover"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              {t('silentUpdate.redownload')}
+            </button>
+          </div>
+        </>
+      ) : (
+        <button
+          type="button"
+          onClick={onRetryInstall}
+          className="flex items-center gap-1.5 rounded-md bg-bg-tertiary px-2.5 py-1.5 text-xs text-text-secondary hover:bg-bg-hover"
+        >
+          <RefreshCw className="h-3.5 w-3.5" />
+          {t('silentUpdate.retryInstall')}
+        </button>
+      )}
+    </div>
+  );
+}
 
 // 格式化文件大小
 function formatSize(bytes: number): string {
@@ -164,11 +263,9 @@ export function useOpenUpdateSettings() {
 function SlowDownloadHint({ onClick }: { onClick: () => void }) {
   const { t } = useTranslation();
   const mirrorChyanRid = useAppStore((s) => s.projectInterface?.mirrorchyan_rid);
-  const cdk = useAppStore((s) => s.mirrorChyanSettings.cdk);
+  const hasCdk = useAppStore((s) => s.mirrorChyanSettings.cdkConfigured === true);
   const downloadStatus = useAppStore((s) => s.downloadStatus);
   const slowDownloadSince = useAppStore((s) => s.slowDownloadSince);
-
-  const hasCdk = !!cdk && cdk.trim() !== '';
 
   // 没有 mirrorchyan_rid 时设置页不存在更新分区，跳过去是空的
   if (!mirrorChyanRid || downloadStatus !== 'downloading' || hasCdk) return null;
@@ -191,6 +288,7 @@ function SlowDownloadHint({ onClick }: { onClick: () => void }) {
 interface DownloadProgressBarProps {
   downloadStatus: DownloadStatus;
   downloadProgress: DownloadProgress | null;
+  downloadError?: string | null;
   fileSize?: number;
   downloadSource?: 'mirrorchyan' | 'github';
   /** 下载完成时的安装按钮点击回调 */
@@ -209,6 +307,7 @@ interface DownloadProgressBarProps {
 export function DownloadProgressBar({
   downloadStatus,
   downloadProgress,
+  downloadError,
   fileSize,
   downloadSource,
   onInstallClick,
@@ -259,7 +358,7 @@ export function DownloadProgressBar({
             className={clsx(
               'flex items-center gap-1',
               downloadSource === 'mirrorchyan' &&
-                'text-[#D6782B] [.dark_&]:text-[#FFC061] font-medium',
+                'text-[#D6782B] dark:text-[#FFC061] font-medium',
             )}
           >
             {downloadSource === 'mirrorchyan' && <Zap className="w-3 h-3 shrink-0 fill-current" />}
@@ -285,6 +384,11 @@ export function DownloadProgressBar({
           </button>
         )}
       </div>
+
+      {/* 下载失败原因 */}
+      {downloadStatus === 'failed' && downloadError && (
+        <div className="text-xs text-error break-all leading-relaxed">{downloadError}</div>
+      )}
 
       {/* 下载来源标识 */}
       {downloadSource && (

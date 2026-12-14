@@ -1,26 +1,22 @@
-name: 功能建议（Feature Request）
-description: 提出新任务、界面小工具或现有流程的体验改进思路
-title: "feat: "
+name: "功能建议 / Feature Request"
+description: "提出新功能或体验改进建议 / Suggest a feature or improvement"
 labels: ["enhancement"]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        MaaPetit 仅基于纯视觉识别与外部模拟键鼠实现，不涉及内存/封包修改或自动付费/抽卡操作。
+
   - type: textarea
     id: problem
     attributes:
-      label: 使用场景与目标
-      description: 你在玩《星布谷地》时遇到什么重复操作或痛点，希望 MaaPetit 帮你解决什么？
+      label: "使用场景与痛点 / Problem & Use Case"
+      description: "你希望解决什么问题或重复操作？"
     validations:
       required: true
 
   - type: textarea
     id: proposal
     attributes:
-      label: 期望方案或交互设计
-      description: 简述触发方式、配置项或边界保护；如涉及 3D 大世界走位/按键，请说明是否接受纯前台运行
-    validations:
-      required: true
-
-  - type: textarea
-    id: references
-    attributes:
-      label: 参考截图或补充资料（可选）
-      description: 若涉及尚未适配的游戏界面，欢迎附上 16:9 窗口客户区实机截图（建议遮罩右下角 UID）
+      label: "期望方案或补充说明（可选）/ Proposed Solution (Optional)"
+      description: "如有具体交互想法、配置项或脱敏截图可附在此处（请遮挡右下角 UID）"

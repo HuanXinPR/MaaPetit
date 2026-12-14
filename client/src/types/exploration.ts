@@ -25,6 +25,13 @@ export const explorationFeatures = [
     defaultValue: false,
   },
   {
+    key: 'AssistAutoSprint',
+    category: 'explore' as ExplorationCategory,
+    label: '自动疾跑',
+    description: '游戏在前台时，移动中识别右下角跑步图标，自动按 Shift 疾跑。',
+    defaultValue: false,
+  },
+  {
     key: 'AssistAutoEat',
     category: 'explore' as ExplorationCategory,
     label: '自动吃食物',
@@ -53,6 +60,13 @@ export const explorationFeatures = [
     defaultValue: false,
   },
   {
+    key: 'AssistHarvestStats',
+    category: 'activity' as ExplorationCategory,
+    label: '常驻收获统计',
+    description: '常驻监测左侧获得提示与焕彩对白，自动记录手动或辅助获得的钓鱼、赶海与捕虫收获。',
+    defaultValue: true,
+  },
+  {
     key: 'AssistRhythm',
     category: 'activity' as ExplorationCategory,
     label: '自动节奏挑战',
@@ -64,6 +78,13 @@ export const explorationFeatures = [
     category: 'activity' as ExplorationCategory,
     label: '辅助做菜',
     description: '做菜时自动按 Esc 跳过烹饪过场并关闭「获得物品」页，不抢鼠标。',
+    defaultValue: false,
+  },
+  {
+    key: 'AssistCrafting',
+    category: 'activity' as ExplorationCategory,
+    label: '辅助制作',
+    description: '手工制作确认后自动按 Esc 跳过制作动画并点「继续制作」回到图桌列表，不误伤其他过场。',
     defaultValue: false,
   },
   {

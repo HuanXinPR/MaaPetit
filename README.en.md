@@ -12,101 +12,106 @@
 [![Stars](https://img.shields.io/github/stars/architect9331/MaaPetit?color=d6a24a)](https://github.com/architect9331/MaaPetit/stargazers)
 [![Downloads](https://img.shields.io/github/downloads/architect9331/MaaPetit/total?color=4a9f76)](https://github.com/architect9331/MaaPetit/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-237483)](https://github.com/architect9331/MaaPetit/releases)
-[![QQ Group](https://img.shields.io/badge/QQ%20Group-1131051992-4c8bf5)](#community--feedback)
+[![QQ Group](https://img.shields.io/badge/QQ%20Group-1131051992%20%7C%201139251633%20%7C%201129074063%20%7C%201140330401-4c8bf5)](#community--feedback)
 [![License](https://img.shields.io/badge/license-AGPL--3.0--only-54665e)](LICENSE)
 
-Built with image recognition and MaaFramework, covering *Petit Planet* daily reward claims, 3D auto-navigation, multi-scenario auto-fishing, resident exploration assist, and three built-in offline planning workbenches for crops & compost, flower hybridizing, and cooking recipes.
+Built on MaaFramework and local vision models for *Petit Planet*: daily reward claims, 3D beacon navigation, multi-scenario auto-fishing, safe auto-cooking, 12 resident exploration helpers, Windows HDR tone-mapped capture, and a six-in-one offline handbook & planning suite covering crops & compost, flower hybridizing, cooking recipes, neighbors, creatures, and Starsea islands.
 
 Powered by [MaaFramework](https://github.com/MaaXYZ/MaaFramework) & [MXU](https://github.com/MistEO/MXU)
 
-[Download Latest](https://github.com/architect9331/MaaPetit/releases) · [User Manual](docs/manual.en.md) · [Changelog](CHANGELOG.md) · [Build Guide](BUILDING.md)
+[Website](https://maapetit.com) · [Download Latest](https://github.com/architect9331/MaaPetit/releases) · [Documentation](docs/en-us/README.md) · [User Manual](docs/en-us/manual/README.md) · [Changelog](CHANGELOG.md) · [Build Guide](docs/en-us/develop/build.md)
 
 </div>
 
 ## Download & Installation
 
-Go to [Releases](https://github.com/architect9331/MaaPetit/releases) and download the **Windows x64 full package** (`MaaPetit-v*-win-x86_64.zip`). Extract the entire archive into a standalone folder without restricted system permissions, then launch `MaaPetit.exe`.
+Go to [Releases](https://github.com/architect9331/MaaPetit/releases) and download the **Windows x64 full package** (`MaaPetit-v*-win-x86_64.zip`). Extract the entire archive into a dedicated folder with normal user permissions, then run `MaaPetit.exe`.
 
-> **Note:** Do **not** extract an incremental `.patch.zip` package directly as a fresh install—always download `MaaPetit-v*-win-x86_64.zip` for first-time setup. To switch the desktop client UI to English, open **Settings (gear icon, top-right) → Appearance → Language → English** (full English UI shipped in `v0.1.11`+; OCR templates currently default to Simplified Chinese 16:9).
+> **Note:** Do **not** extract an incremental `.patch.zip` archive as a fresh install; always download `MaaPetit-v*-win-x86_64.zip` for first-time setup. MaaPetit is 100% free and open-source (`AGPL-3.0-only`) and is never sold via marketplaces or paid activation keys. To switch the desktop UI to English, open **Settings (top-right gear icon) -> Appearance -> Language -> English** (recognition templates currently target the Simplified Chinese in-game UI).
 
-[Already have a MirrorChyan CDK? Fast download via MirrorChyan →](https://mirrorchyan.com/zh/projects?rid=MaaPetit&source=maapetit_readme)
+[Already have a MirrorChyan CDK? Fast download via MirrorChyan ->](https://mirrorchyan.com/zh/projects?rid=MaaPetit&source=maapetit_readme)
 
-For first-time setup, see [Quick Start](docs/manual.en.md#quick-start) to verify your 16:9 windowed display settings, keybinds, and task presets. The client supports online incremental updates via MirrorChyan and GitHub (including custom mirrors).
+See [Quick Start & Install](docs/en-us/manual/quick-start.md) and [Connection, Display & HDR](docs/en-us/manual/connection.md) to pick your display profile (`16:9 Windowed` or `16:10 Fullscreen`), configure Windows HDR capture compatibility, and verify keybinds. Incremental updates are supported via MirrorChyan and GitHub (including custom mirrors).
 
 ## Features at a Glance
 
-- 📅 **Daily Claims & Rewards**: One-click claiming for Mailbox, Event Center check-ins & rewards, Loomi Footprints, Encyclopedia, Galactic Bazaar daily social rewards, and gift codes. Supports automatic game launch/close; UI-only claim tasks can run in background mode.
-- 🗺️ **3D Auto-Navigation**: Tracks map beacons to automatically run, jump over low obstacles, and climb pier stairs—one-click travel to Elsasani for the Galactic Bazaar, or auto-navigate to any specified Neighbor.
-- 🎣 **Multi-Scenario Auto-Fishing**:
-  - **Coastal Patrol Fishing**: Patrols back and forth along the deep-water shoreline; filters fish shadows by *All / Golden-Rim Priority / Golden-Rim Only*, verifies across angles, casts with closed-loop reticle aiming, reels safely, and turns around automatically at reefs or pier dead ends.
-  - **Bazaar Bridge Fishing**: Patrols all four corners of the Galactic Bazaar arch bridge along an H-shaped route with canal-specific fish detection, **Avoid Stealing Fish** (yields spots when another player casts), and real-time bobber drift retraction.
-  - **Spot Auto-Fishing**: Auto-aims at fish shadows, reels on bite with red-line anti-snap protection, dismisses new-entry popups, auto-eats at 0 stamina, and logs a haul summary.
-- 🧭 **Resident Assist**: Toggle anytime with a global hotkey (default `F9`) or mouse side buttons. Includes 9 exploration & QoL toggles: Auto-Dialogue (protects Neighbor/function menus & custom blacklists), Auto-Pickup (default snowball filter + allow/block lists), Auto-Reel Fishing, Auto-Eat Food, Auto-Jump, Auto-Clamming, Auto-Bug Catching, Alai Stage Auto-Rhythm Challenge, and Cooking Assist.
-- 🌱 **Crop & Compost Workbench**: Covers all 17 crops and 68 Radiant King mutations (including 17 rare materials) with 3×3 color-mutation layouts & pity tracker, a hidden N-P-K zero-overflow compost calculator, Glenn's Market 12:00 / 20:00 price & co-op visit profit planner, plus a 153-fruit catalog and Lv. 1–12 upgrade tracker.
-- 🌸 **Flower Hybrid Workbench**: Covers standard, Starsea, and seasonal flower families with multi-generation recipe lookup, a dual-constraint (space + parent count) layout solver (paintable terrain obstacles, anti-cross-contamination, next-day expected yield distribution), and local collection tracking.
-- 🍳 **Cooking Recipe Workbench**: Includes all 165 dishes (Simple, Signature, Banquet, Free Cook, Secret, Miracle Feast, and Mystery) with multi-dimensional filters (category, appliance, quality, stamina, base Dough price, and Buff trigger rate), a wide two-column Pantry Matcher, and local collection tracking.
-- ⏱️ **Status Dashboard & Themes**: Full Chinese/English UI, 06:00 daily reset and Glenn's Market refresh countdowns, Light/Dark modes with 8 built-in accent palettes, scheduled runs, and webhook notifications.
+- 📅 **Daily Claims & Rewards**: One-click claiming for Mailbox, Event Center check-ins & rewards, Loomi Footprints, Encyclopedia, Galactic Bazaar daily social rewards, and gift codes. Supports automatic game launch/close and background execution for UI-only claim tasks.
+- 🗺️ **3D Auto-Navigation**: Tracks map beacons to steer, sprint, vault over low obstacles, and climb pier stairs automatically, travelling to Elsasani for the Galactic Bazaar or running straight to any specified Neighbor.
+- 🎣 **Multi-Scenario Auto-Fishing & Radiant Report**:
+  - **Coastal Patrol Fishing**: Built-in offline ONNX vision detects ocean water, wooden piers, and ordinary/golden-rim fish across day, dusk, night, and Windows HDR; sprints along open shoreline, glides around piers, filters by *All / Golden-Rim Priority / Golden-Rim Only*, executes smooth 180-degree turns at dead ends, and uses `M`-map localization to return to the sea if pushed inland.
+  - **Bazaar Bridge Fishing**: Patrols all four corners of the Galactic Bazaar arch bridge in an H-shaped route with canal-tuned fish detection, **Avoid Stealing Fish** (yields occupied corners immediately), and real-time bobber-drift retraction.
+  - **Pond Auto-Fishing**: Follows a white line along a pond or inland lake and moves to the bank to cast at fish shadows. Supports loops and out-and-back routes.
+- 🍲 **Safe Auto-Cooking**: Batch-cooks selected recipes at a stove without touching the quantity slider, backed by two-frame ingredient slot rarity verification and instant cancellation if a high-quality purple/gold confirmation prompt appears.
+- 🧭 **Resident Assist (12 Items)**: Toggle anytime with a global hotkey (default `F9` or mouse side buttons). Includes 12 independent helpers: Auto-Dialogue (with Neighbor/function menu protection & custom blacklists), Auto-Pickup (3 exact sub-toggles for standard pickup, mature crops, and snowballs + allow/block lists), Auto-Reel Fishing, Auto-Eat Food, Auto-Jump, Auto-Sprint, Auto-Clamming, Auto-Bug Catching, Alai Stage Auto-Rhythm Challenge, Cooking Assist, Footprints Auto-Claim, and Encyclopedia Auto-Claim.
+- 🌱 **Crop & Compost Workbench**: Covers all 17 crops and 68 Radiant King mutations (including 17 rare materials) with `3x3` color-tag layouts & 5-step pity tracker, a hidden N-P-K compost tier and overflow calculator across Planting Lv. 1-12, Glenn's Market `12:00` / `20:00` profit & visit-split planner, and a 153-fruit collection tracker.
+- 🌸 **Flower Hybrid Workbench**: Covers all 14 flower families (93 colors) with multi-generation breeding trees, a dual-constraint layout solver (`4` to `300` plants, paintable terrain obstacles, strict anti-cross-contamination, and next-day bud distribution estimates), and local collection tracking.
+- 🍳 **Cooking Recipe Workbench**: Indexes all 165 dishes (44 Simple, 43 Signature, 32 Banquet, 9 Free Cook, 25 Secret, 8 Miracle Feast, and 4 Mystery) with buff trigger rates, base Dough prices, a wide two-column Pantry Matcher with automatic parent-category inference, and local collection tracking.
+- 📚 **Neighbors, Creatures & Starsea Handbooks**: Browse 10 neighbors, 317 creatures, and 45 Starsea islands offline with an interactive star map, cross-handbook links, and local collection progress tracking.
+- 🖥️ **HDR Capture, Themes & Local MCP**: Windows WGC FP16 + GPU tone-mapped HDR compatibility (`50%` to `150%` live brightness compensation), Light/Dark themes with 8 built-in accent presets, server-timezone `06:00` reset and market timers, local Web UI (`12701`), scheduled runs, webhooks, and a zero-cloud local stdio MCP server (`ai/mcp_server.py`) for Claude Code and Codex.
 
-![MaaPetit main interface: daily tasks, quick workbenches, resident assist, and live logs](docs/images/overview-light.png)
+![MaaPetit main interface: daily tasks, quick workbenches, resident assist, and live logs](docs/images/overview-light-en.png)
 
 <details>
 <summary>🎣 Preview Auto-Fishing & Resident Assist</summary>
 
-![Coastal Patrol Auto-Fishing: fish shadow strategy, auto-eat, and haul statistics](docs/images/fishing-coastal.png)
+![Coastal Patrol Auto-Fishing: fish shadow strategy, auto-eat, and haul statistics](docs/images/fishing-coastal-en.png)
 
-![Resident Assist: 9 exploration and life-sim assist switches with global hotkey toggle](docs/images/resident-assist.png)
+![Resident Assist: 11 exploration and life-sim assist switches with global hotkey toggle](docs/images/resident-assist-en.png)
 
 </details>
 
 <details>
 <summary>🌱 Preview Crop & Compost Workbench</summary>
 
-![Crop Workbench: 17 crops and 68 Radiant King 3x3 mutation lookup and pity counter](docs/images/crop-workbench.png)
+![Crop Workbench: 17 crops and 68 Radiant King 3x3 mutation lookup and pity counter](docs/images/crop-workbench-en.png)
 
-![Compost N-P-K Calculator: hidden ratios and one-click zero-overflow recipes](docs/images/crop-fertilizer.png)
+![Compost N-P-K Calculator: hidden ratios and one-click recommended recipes](docs/images/crop-fertilizer-en.png)
 
 </details>
 
 <details>
 <summary>🌸 Preview Flower Hybrid Workbench</summary>
 
-![Flower Hybrid Workbench: dual-constraint space and count layout solver](docs/images/flower-workbench.png)
+![Flower Hybrid Workbench: dual-constraint space and count layout solver](docs/images/flower-workbench-en.png)
 
 </details>
 
 <details>
 <summary>🍳 Preview Cooking Recipe Workbench (All 165 Dishes)</summary>
 
-![Cooking Recipe Workbench: all 165 dishes with category counts, buff chance, and base Dough prices](docs/images/cooking-workbench.png)
+![Cooking Recipe Workbench: all 165 dishes with category counts, buff chance, and base Dough prices](docs/images/cooking-workbench-en.png)
 
-![Pantry Matcher: wide two-column ingredient picker showing cookable and 1-short dishes live](docs/images/cooking-pantry.png)
+![Pantry Matcher: wide two-column ingredient picker showing cookable and 1-short dishes live](docs/images/cooking-pantry-en.png)
 
 </details>
 
 <details>
 <summary>🌙 Preview Dark Theme & Accent Palettes</summary>
 
-![Dark theme main interface](docs/images/overview-dark.png)
+![Dark theme main interface](docs/images/overview-dark-en.png)
 
-![Appearance settings: languages, light/dark modes, and 8 built-in accent colors](docs/images/settings-appearance.png)
+![Appearance settings: languages, light/dark modes, and 8 built-in accent colors](docs/images/settings-appearance-en.png)
 
 </details>
 
 ## Documentation
 
-Complete setup steps, task guides, workbench manuals, and troubleshooting live in the [User Manual](docs/manual.en.md):
+Browse the online docs at [maapetit.com/en/docs/](https://maapetit.com/en/docs/) or read the Markdown guides in [`docs/en-us/`](docs/en-us/README.md):
 
-[Quick Start](docs/manual.en.md#quick-start) · [Main Interface](docs/manual.en.md#main-interface) · [Daily Claims & Rewards](docs/manual.en.md#daily-claims--rewards) · [Auto-Fishing](docs/manual.en.md#auto-fishing) · [Resident Assist](docs/manual.en.md#resident-assist) · [Built-in Planning Workbenches](docs/manual.en.md#built-in-planning-workbenches) · [FAQ](docs/manual.en.md#faq)
+[Quick Start](docs/en-us/manual/quick-start.md) · [Connection & HDR](docs/en-us/manual/connection.md) · [Task Queue](docs/en-us/manual/features/README.md) · [Daily Claims & Navigation](docs/en-us/manual/features/daily.md) · [Auto-Fishing](docs/en-us/manual/features/fishing.md) · [Safe Auto-Cooking](docs/en-us/manual/features/cooking.md) · [Resident Assist](docs/en-us/manual/features/resident-assist.md) · [Planning Workbenches](docs/en-us/manual/features/workbenches.md) · [Settings & Updates](docs/en-us/manual/settings.md) · [AI Assistant & MCP](docs/en-us/manual/ai-assistant.md) · [FAQ](docs/en-us/manual/faq.md)
 
 ## Contributing
 
-Pull requests, real in-game screenshots, and feedback are always welcome. See [BUILDING.md](BUILDING.md) for dev environment & packaging setup, and [docs/architecture.md](docs/architecture.md) for module architecture and directory layout.
+Pull requests, calibrated in-game samples, and bug reports are welcome. See [Build & Packaging](docs/en-us/develop/build.md) for Windows build setup, [Architecture](docs/en-us/develop/architecture.md) for client/agent internals, [Protocol Overview](docs/en-us/protocol/README.md) for `interface.json` and MCP schemas, and [Contributing & PR Guide](docs/en-us/develop/contributing.md) for workflow guidelines.
 
 ## Community & Feedback
 
-**QQ Group: 1131051992**
+- 💬 **User QQ Groups**: **1131051992** (Group 1) / **1139251633** (Group 2) / **1129074063** (Group 3) / **1140330401** (Group 4)  
+  For usage questions, feature requests, in-game screenshots, and casual chatting (join any group).
+- 👨‍💻 **Developer QQ Group**: **1136899996**  
+  Dedicated to development discussion and code contributions. (For general usage questions, please join the user groups above.)
 
-For questions, bug reports, or feature requests, join the QQ group or open a [GitHub Issue](https://github.com/architect9331/MaaPetit/issues).
+You can also open a [GitHub Issue](https://github.com/architect9331/MaaPetit/issues) for bug reports or suggestions.
 
 If MaaPetit saves you time, please consider giving it a [⭐ Star](https://github.com/architect9331/MaaPetit)!
 

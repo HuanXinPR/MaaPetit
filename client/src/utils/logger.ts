@@ -4,6 +4,22 @@
  */
 
 import log from 'loglevel';
+import {
+  buildClientConfigSnapshot,
+  type ClientConfigDiagnosticSnapshot,
+  formatDiagnosticSnapshotLines,
+} from './diagnosticContext';
+import {
+  type FileLogFsAdapter,
+  FileLogWriter,
+  type FileLoggerStatus,
+  type FlushFileLogsResult,
+} from './fileLogWriter';
+import {
+  formatLocalDateTime,
+  formatLogArg,
+  formatLogLine,
+} from './logFormatter';
 import { getDebugDir, isTauri as checkTauri } from './paths';
 
 // 日志级别类型
@@ -13,124 +29,152 @@ export type LogLevel = 'trace' | 'debug' | 'info' | 'warn' | 'error' | 'silent';
 const isDev = import.meta.env.DEV;
 const defaultLevel: LogLevel = isDev ? 'trace' : 'debug';
 
-// 文件日志配置
-let logsDir: string | null = null;
-let logFileName: string | null = null;
+// 在 loglevel 接管前捕获原生 console，供文件日志诊断通道使用，避免与自定义 factory 递归。
+const nativeConsoleLog: (...data: unknown[]) => void =
+  typeof console !== 'undefined' && typeof console.log === 'function'
+    ? console.log.bind(console)
+    : () => {};
+const nativeConsoleWarn: (...data: unknown[]) => void =
+  typeof console !== 'undefined' && typeof console.warn === 'function'
+    ? console.warn.bind(console)
+    : () => {};
 
-/**
- * 初始化文件日志（自动获取数据目录，确定当次启动的日志文件名）
- * 文件名格式：YYYY-MM-DD-<n>.log，同一天内每次启动递增 n
- * 日志文件的清理由 Rust 后端 clear_log_files 命令统一负责
- */
-async function initFileLogger(): Promise<void> {
-  if (!checkTauri() || logsDir) return;
+type LoglevelNumber = 0 | 1 | 2 | 3 | 4 | 5;
+type LoggingMethodFactory = (
+  methodName: 'trace' | 'debug' | 'info' | 'warn' | 'error',
+  logLevel: LoglevelNumber,
+  loggerName: string | symbol,
+) => (...args: unknown[]) => void;
 
+const tauriEnabled = checkTauri();
+
+function createFileLogFsAdapter(): FileLogFsAdapter {
+  return {
+    getDebugDir,
+    async exists(path) {
+      const { exists } = await import('@tauri-apps/plugin-fs');
+      return exists(path);
+    },
+    async mkdir(path, options) {
+      const { mkdir } = await import('@tauri-apps/plugin-fs');
+      await mkdir(path, options);
+    },
+    async readDir(path) {
+      const { readDir } = await import('@tauri-apps/plugin-fs');
+      return readDir(path);
+    },
+    async writeTextFile(path, content, options) {
+      const { writeTextFile } = await import('@tauri-apps/plugin-fs');
+      await writeTextFile(path, content, options);
+    },
+  };
+}
+
+const fileWriter = new FileLogWriter({
+  enabled: tauriEnabled,
+  fs: tauriEnabled ? createFileLogFsAdapter() : undefined,
+  onDiagnostic: (diagnostic) => {
+    nativeConsoleWarn(
+      '[Logger] File log diagnostic:',
+      diagnostic.phase,
+      diagnostic.kind,
+      diagnostic.message,
+      diagnostic.error,
+    );
+  },
+});
+
+export function flushFileLogs(timeoutMs = 1500): Promise<FlushFileLogsResult> {
+  return fileWriter.flush(timeoutMs);
+}
+
+export function getFileLoggerStatus(): FileLoggerStatus {
+  return fileWriter.getStatus();
+}
+
+let pageLeaveFlushRegistered = false;
+
+function registerPageLeaveFlush(): void {
+  if (pageLeaveFlushRegistered) return;
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
+  pageLeaveFlushRegistered = true;
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') void flushFileLogs(1500);
+  });
+  window.addEventListener('pagehide', () => {
+    void flushFileLogs(1500);
+  });
+  window.addEventListener('beforeunload', () => {
+    void flushFileLogs(1500);
+  });
+}
+
+function buildSessionEnvironmentSnapshot(): ClientConfigDiagnosticSnapshot {
+  let timezone: string | undefined;
   try {
-    logsDir = await getDebugDir();
-
-    const { mkdir, exists, readDir } = await import('@tauri-apps/plugin-fs');
-    if (!(await exists(logsDir))) {
-      await mkdir(logsDir, { recursive: true });
-    }
-
-    const today = formatLocalDateTime(new Date(), 'date');
-    let maxIndex = 0;
-    try {
-      const entries = await readDir(logsDir);
-      const prefix = `${today}-`;
-      for (const entry of entries) {
-        if (!entry.isFile) continue;
-        const name = entry.name ?? '';
-        if (!name.startsWith(prefix) || !name.endsWith('.log')) continue;
-        const idx = Number.parseInt(name.slice(prefix.length, -'.log'.length), 10);
-        if (Number.isFinite(idx) && idx > maxIndex) {
-          maxIndex = idx;
-        }
-      }
-    } catch {
-      // ignore scan failures
-    }
-
-    logFileName = `${today}-${maxIndex + 1}.log`;
-    console.log('[Logger] File logger initialized, logs dir:', logsDir);
-  } catch (err) {
-    console.warn('[Logger] Failed to initialize file logger:', err);
-    logsDir = null;
-  }
-}
-
-// 模块加载时立即初始化文件日志
-if (checkTauri()) {
-  initFileLogger();
-}
-
-/**
- * 格式化本地日期时间
- * @param format 'date' → YYYY-MM-DD, 'time' → HH:mm:ss, 'datetime' → YYYY-MM-DD HH:mm:ss
- */
-function formatLocalDateTime(
-  date: Date,
-  format: 'date' | 'time' | 'datetime' = 'datetime',
-): string {
-  const pad = (n: number) => String(n).padStart(2, '0');
-  const datePart = `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
-  if (format === 'date') return datePart;
-  const timePart = `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
-  if (format === 'time') return timePart;
-  return `${datePart} ${timePart}`;
-}
-
-/**
- * 直接写入日志到文件
- */
-async function writeLogToFile(line: string): Promise<void> {
-  if (!logsDir || !logFileName) return;
-
-  // 日志文件名：YYYY-MM-DD-<n>.log（按当日启动次数递增）
-  const logFile = `${logsDir}/${logFileName}`;
-
-  try {
-    const { writeTextFile } = await import('@tauri-apps/plugin-fs');
-    await writeTextFile(logFile, line + '\n', { append: true });
+    timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
   } catch {
-    // 写入失败时静默处理
+    /* ignore */
   }
+
+  return buildClientConfigSnapshot({
+    clientVersion: typeof __MXU_VERSION__ === 'undefined' ? undefined : __MXU_VERSION__,
+    mode: import.meta.env.DEV ? 'dev' : 'prod',
+    locale: typeof navigator === 'undefined' ? undefined : navigator.language,
+    timezone,
+    currentLogFile: fileWriter.getStatus().logFileName,
+  });
 }
 
 // 配置根日志器
 log.setLevel(defaultLevel);
 
-// JSON.stringify(Error) 只会得到 {}，错误需要单独取出信息
-function formatLogArg(arg: unknown): string {
-  if (arg instanceof Error) return arg.message;
-  return typeof arg === 'object' ? JSON.stringify(arg) : String(arg);
-}
-
-// 日志前缀格式化（带时间戳和模块名）+ 文件日志
+// 在覆盖前捕获默认 factory，避免自定义 factory 递归调用自身。
 const originalFactory = log.methodFactory;
 
-log.methodFactory = function (methodName, logLevel, loggerName) {
-  const rawMethod = originalFactory(methodName, logLevel, loggerName);
+// 根日志器与模块日志器共用同一套控制台 + 文件输出逻辑。
+function createLogMethodFactory(isRoot: boolean): LoggingMethodFactory {
+  return (methodName, logLevel, loggerName) => {
+    const rawMethod = originalFactory(methodName, logLevel, loggerName);
 
-  return function (...args: unknown[]) {
-    const now = new Date();
-    const timestamp = formatLocalDateTime(now, 'time');
-    const prefix = loggerName ? `[${timestamp}][${String(loggerName)}]` : `[${timestamp}]`;
-    rawMethod(prefix, ...args);
+    return (...args: unknown[]) => {
+      const now = new Date();
+      const timestamp = formatLocalDateTime(now, 'time');
+      const moduleName = isRoot ? '' : String(loggerName);
+      const prefix = moduleName ? `[${timestamp}][${moduleName}]` : `[${timestamp}]`;
+      rawMethod(prefix, ...args);
 
-    // 写入文件日志
-    if (logsDir) {
-      const fullTimestamp = formatLocalDateTime(now);
-      const level = methodName.toUpperCase().padEnd(5);
-      const module = loggerName ? `[${String(loggerName)}]` : '';
-      const message = args.map(formatLogArg).join(' ');
-      writeLogToFile(`${fullTimestamp} ${level} ${module} ${message}`);
-    }
+      if (fileWriter.canAcceptLogs()) {
+        fileWriter.enqueue(
+          methodName,
+          formatLogLine(now, methodName, isRoot ? undefined : loggerName, args),
+        );
+      }
+    };
   };
-};
+}
+
+log.methodFactory = createLogMethodFactory(true);
 
 // 重新应用配置以激活自定义 factory
 log.setLevel(log.getLevel());
+
+// 仅在 Tauri 环境启动文件日志；浏览器 / Node 环境保持纯控制台行为。
+if (tauriEnabled) {
+  void fileWriter.startInit().then(() => {
+    if (fileWriter.getStatus().state !== 'ready') return;
+    nativeConsoleLog('[Logger] File logger initialized, logs dir:', fileWriter.getStatus().logsDir);
+    const snapshot = buildSessionEnvironmentSnapshot();
+    fileWriter.enqueue(
+      'info',
+      formatLogLine(new Date(), 'info', 'Logger', [
+        `Session started: ${formatDiagnosticSnapshotLines(snapshot).join('; ')}`,
+      ]),
+    );
+  });
+  registerPageLeaveFlush();
+}
 
 /**
  * 创建模块专用日志器
@@ -140,33 +184,13 @@ log.setLevel(log.getLevel());
 export function createLogger(moduleName: string, level?: LogLevel) {
   const logger = log.getLogger(moduleName);
 
-  // 应用自定义格式 + 文件日志
-  logger.methodFactory = function (methodName, logLevel, loggerName) {
-    const rawMethod = originalFactory(methodName, logLevel, loggerName);
-
-    return function (...args: unknown[]) {
-      const now = new Date();
-      const timestamp = formatLocalDateTime(now, 'time');
-      const prefix = `[${timestamp}][${String(loggerName)}]`;
-      rawMethod(prefix, ...args);
-
-      // 写入文件日志
-      if (logsDir) {
-        const fullTimestamp = formatLocalDateTime(now);
-        const level = methodName.toUpperCase().padEnd(5);
-        const module = loggerName ? `[${String(loggerName)}]` : '';
-        const message = args.map(formatLogArg).join(' ');
-        writeLogToFile(`${fullTimestamp} ${level} ${module} ${message}`);
-      }
-    };
-  };
-
+  logger.methodFactory = createLogMethodFactory(false);
   logger.setLevel(level ?? log.getLevel());
   return logger;
 }
 
 export function getCurrentLogFileName(): string | null {
-  return logFileName;
+  return fileWriter.getStatus().logFileName;
 }
 
 // 预创建常用模块的日志器
@@ -179,6 +203,28 @@ export const loggers = {
   app: createLogger('App'),
   telemetry: createLogger('Telemetry'),
 };
+
+/**
+ * 记录白名单客户端配置摘要。用于配置加载完成后的单文件排障上下文。
+ */
+export function logClientDiagnosticContext(
+  snapshot: ClientConfigDiagnosticSnapshot | string,
+): void {
+  const text =
+    typeof snapshot === 'string' ? snapshot : formatDiagnosticSnapshotLines(snapshot).join('; ');
+  if (!text) return;
+  loggers.app.info('Client runtime context:', text);
+}
+
+export type {
+  FileLogDiagnostic,
+  FileLoggerState,
+  FileLoggerStatus,
+  FileLogSeverity,
+  FlushFileLogsResult,
+} from './fileLogWriter';
+
+export { formatLogArg };
 
 // 默认导出根日志器
 export default log;

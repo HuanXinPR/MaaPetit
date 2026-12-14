@@ -176,7 +176,7 @@ export function GameKeyInput({ value, onChange, placeholder, disabled, className
         className="shrink-0 px-3 py-1.5 text-sm rounded-lg border border-border text-accent hover:bg-bg-active disabled:opacity-50"
       >{t('gameKeyInput.record')}</button>
       {capturing && !disabled && createPortal(
-        <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/45 p-6" role="dialog" aria-modal="true" aria-label={t('gameKeyInput.dialogTitle')}>
+        <div className="fixed inset-x-0 bottom-0 top-[var(--mp-titlebar-height,0px)] z-[100] flex items-center justify-center bg-black/45 p-6" role="dialog" aria-modal="true" aria-label={t('gameKeyInput.dialogTitle')}>
           <div className="w-full max-w-sm rounded-xl border border-border bg-bg-secondary p-5 shadow-2xl">
             <h3 className="text-base font-semibold text-text-primary">{t('gameKeyInput.dialogTitle')}</h3>
             <p className="mt-2 text-sm text-text-secondary">{t('gameKeyInput.dialogPrompt')}</p>

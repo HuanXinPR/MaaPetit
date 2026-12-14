@@ -62,8 +62,6 @@ function MenuItemComponent({
     return <div className="my-1 h-px bg-border" />;
   }
 
-  const Icon = item.icon;
-
   return (
     <div className="relative group/menu-item">
       <button
@@ -71,7 +69,7 @@ function MenuItemComponent({
         disabled={item.disabled}
         aria-haspopup={hasChildren ? 'menu' : undefined}
         className={clsx(
-          'w-full flex items-center gap-2 px-3 py-1.5 text-sm text-left rounded-lg transition-colors',
+          'w-full flex items-center gap-2 px-3 py-1.5 text-[13px] text-left rounded-[4px] transition-colors',
           item.disabled
             ? 'text-text-muted cursor-not-allowed'
             : item.danger
@@ -87,10 +85,7 @@ function MenuItemComponent({
           </span>
         )}
 
-        {/* 图标 */}
-        {Icon && <Icon className="w-4 h-4 flex-shrink-0" />}
-
-        {/* 标签 */}
+        {/* 标签（第八章规范：右键菜单全局纯文字，不渲染左侧装饰图标） */}
         <span className="flex-1">{item.label}</span>
 
         {/* 快捷键 */}

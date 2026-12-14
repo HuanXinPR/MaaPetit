@@ -9,7 +9,7 @@
   },
   "name": "MaaPetit",
   "label": "MaaPetit",
-  "version": "0.1.15",
+  "version": "0.2.6-beta.4",
   "welcome": "$interface.welcome",
   "description": "$interface.description",
   "contact": "$interface.contact",
@@ -22,9 +22,9 @@
       "dsn": "https://77ed90c565f543fe88d4239fc4db0bea@sentry.maanikki.cn/1",
       "environment": "production",
       "tracing": true,
-      "traces_sample_rate": 1.0,
+      "traces_sample_rate": 0.25,
       "node_trace_sample_rate": 0.1,
-      "failure_attachments_sample_rate": 1.0,
+      "failure_attachments_sample_rate": 0.5,
       "failure_upload_endpoint": "https://diagnostics.maanikki.cn/maapetit-diagnostics/upload",
       "coastal_sample_endpoint": "https://diagnostics.maanikki.cn/maapetit-diagnostics/coastal-samples/upload"
     }
@@ -33,7 +33,8 @@
   "auto_update_maafw": true,
   "icon": "resource/icon.png",
   "agent_OS": [
-    "win"
+    "win",
+    "linux"
   ],
   "controller": [
     {
@@ -55,6 +56,32 @@
         "mouse": "Seize",
         "keyboard": "Seize"
       }
+    },
+    {
+      "name": "petit_linux_gamescope",
+      "label": "$controller.petit_linux_gamescope.label",
+      "description": "$controller.petit_linux_gamescope.description",
+      "type": "Linux",
+      "display_short_side": 720,
+      "linux": {
+        "screencap": "PipeWire",
+        "pipewire_source": "Gamescope",
+        "input": "Libei",
+        "use_win32_vk_code": true
+      }
+    },
+    {
+      "name": "petit_linux_portal",
+      "label": "$controller.petit_linux_portal.label",
+      "description": "$controller.petit_linux_portal.description",
+      "type": "Linux",
+      "display_short_side": 720,
+      "linux": {
+        "screencap": "PipeWire",
+        "pipewire_source": "Portal",
+        "input": "UInput",
+        "use_win32_vk_code": true
+      }
     }
   ],
   "resource": [
@@ -66,7 +93,9 @@
         "./resource"
       ],
       "controller": [
-        "petit_windows"
+        "petit_windows",
+        "petit_linux_gamescope",
+        "petit_linux_portal"
       ]
     }
   ],
@@ -74,7 +103,8 @@
     "child_exec": "./python/python.exe",
     "child_args": [
       "-u",
-      "./agent/main.py"
+      "-m",
+      "maapetit.agent"
     ]
   },
   "group": [
@@ -97,6 +127,11 @@
       "icon": "Compass"
     },
     {
+      "name": "experimental",
+      "label": "$group.experimental.label",
+      "icon": "FlaskConical"
+    },
+    {
       "name": "daily",
       "label": "$group.daily.label",
       "description": "$group.daily.description",
@@ -115,10 +150,13 @@
     "tasks/StartGame.json",
     "tasks/Routine.json",
     "tasks/Fishing.json",
+    "tasks/Cooking.json",
+    "tasks/TreeChopping.json",
     "tasks/CloseGame.json",
     "tasks/Daily.json",
     "tasks/Exploration.json",
-    "tasks/Presets.json"
+    "tasks/Presets.json",
+    "tasks/AutoRecovery.json"
   ],
   "task": []
 }

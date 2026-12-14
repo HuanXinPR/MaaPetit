@@ -17,8 +17,6 @@ use winsafe::{AdjustWindowRectEx, PostQuitMessage, RECT};
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum DialogType {
     Progress,
-    #[allow(dead_code)]
-    Success,
     Error,
 }
 
@@ -53,13 +51,6 @@ pub(crate) struct CustomDialog {
 impl CustomDialog {
     pub(crate) fn new_progress(title: &str, initial_status: &str) -> Option<Self> {
         Self::create(DialogType::Progress, title, initial_status, 440, 150)
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn show_success(title: &str, message: &str) {
-        if let Some(dialog) = Self::create(DialogType::Success, title, message, 420, 170) {
-            dialog.wait();
-        }
     }
 
     pub(crate) fn show_error(title: &str, message: &str) {
@@ -138,7 +129,7 @@ impl CustomDialog {
                         g.dialog_type = Some(dialog_type);
                     });
                 }
-                DialogType::Success | DialogType::Error => {
+                DialogType::Error => {
                     let text_height = height - (MARGIN + 12 + BTN_H + 12);
                     let status_hwnd = Edit::new(
                         &hwnd,

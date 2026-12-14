@@ -1,5 +1,6 @@
 import { useTranslation } from 'react-i18next';
-import { AlertCircle } from 'lucide-react';
+
+const RELEASES_URL = 'https://github.com/architect9331/MaaPetit/releases';
 
 interface VersionWarningModalProps {
   current: string;
@@ -10,38 +11,51 @@ interface VersionWarningModalProps {
 export function VersionWarningModal({ current, minimum, onClose }: VersionWarningModalProps) {
   const { t } = useTranslation();
 
+  const handleOpenReleases = () => {
+    void import('@tauri-apps/plugin-opener')
+      .then(({ openUrl }) => openUrl(RELEASES_URL))
+      .catch(() => {
+        window.open(RELEASES_URL, '_blank', 'noopener,noreferrer');
+      });
+  };
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center">
-      <div
-        className="absolute inset-0 bg-black/50 backdrop-blur-sm"
-        onClick={onClose}
-        onKeyDown={(e) => e.key === 'Escape' && onClose()}
-        role="button"
-        tabIndex={0}
-        aria-label="Close"
-      />
-      <div className="mxu-overlay-surface relative bg-bg-secondary rounded-2xl shadow-2xl w-full max-w-md mx-4 flex flex-col animate-in fade-in zoom-in-95 duration-200">
-        <div className="flex items-center gap-3 px-6 py-4 border-b border-border">
-          <AlertCircle className="w-6 h-6 text-amber-500" />
-          <h2 className="text-lg font-semibold text-text-primary">{t('versionWarning.title')}</h2>
-        </div>
-        <div className="px-6 py-5 space-y-3">
-          <p className="text-text-secondary">
-            {t('versionWarning.message', {
-              current,
-              minimum,
-            })}
-          </p>
-          <p className="text-text-secondary text-sm">{t('versionWarning.suggestion')}</p>
-        </div>
-        <div className="flex justify-end px-6 py-4 border-t border-border">
-          <button
-            onClick={onClose}
-            className="px-4 py-2 bg-accent text-on-accent rounded-lg hover:bg-accent/90 transition-colors"
-          >
-            {t('versionWarning.understand')}
-          </button>
-        </div>
+    <div
+      role="status"
+      aria-live="polite"
+      className="shrink-0 min-h-[40px] px-4 sm:px-6 py-2 flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 border-b text-[13px] bg-bg-primary"
+      style={{
+        backgroundImage: 'linear-gradient(var(--mp-warn-btn-bg), var(--mp-warn-btn-bg))',
+        borderColor: 'var(--mp-warn-btn-border)',
+        color: 'var(--mp-warn-btn-text)',
+      }}
+    >
+      <div className="flex items-start sm:items-center gap-2 min-w-0 flex-1 tabular-nums">
+        <span className="w-2 h-2 rounded-full bg-warning shrink-0 mt-1.5 sm:mt-0" />
+        <span className="leading-5 break-words">
+          {t('versionWarning.message', {
+            current,
+            minimum,
+          })}
+        </span>
+      </div>
+      <div className="flex items-center gap-4 shrink-0">
+        <button
+          type="button"
+          onClick={handleOpenReleases}
+          className="font-semibold hover:underline whitespace-nowrap"
+          style={{ color: 'var(--mp-warn-btn-text)' }}
+        >
+          {t('versionWarning.downloadFullPackage', '下载完整运行包')}
+        </button>
+        <button
+          type="button"
+          onClick={onClose}
+          className="text-xs opacity-75 hover:opacity-100 transition-opacity whitespace-nowrap"
+          style={{ color: 'var(--mp-warn-btn-text)' }}
+        >
+          {t('versionWarning.dismiss', '忽略')}
+        </button>
       </div>
     </div>
   );

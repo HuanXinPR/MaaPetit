@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useId, useRef, useState } from 'react';
-import { Loader2, Sparkles, X } from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
+import { Loader2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { openUrl } from '@tauri-apps/plugin-opener';
 import { useAppStore } from '@/stores/appStore';
 import {
   markdownToHtml,
@@ -9,8 +10,8 @@ import {
   resolveI18nText,
 } from '@/services/contentResolver';
 import { getInterfaceLangKey } from '@/i18n';
-import { loggers } from '@/utils/logger';
-import { ModalPortal, useModalFocusTrap } from '@/components/ui/Modal';
+import { isTauri, loggers } from '@/utils';
+import { DialogFrame } from '@/components/ui/DialogFrame';
 
 type WelcomeContentState =
   | { status: 'loading'; html: ''; hash: '' }
@@ -22,6 +23,7 @@ interface WelcomeDialogViewProps {
   isLoading?: boolean;
   onClose: () => void;
   title: string;
+  footerHint?: string;
 }
 
 interface ManualWelcomeDialogProps {
@@ -106,76 +108,65 @@ function useWelcomeContent() {
 }
 
 /** 只负责展示 welcome，不包含自动展示、hash 判断或持久化策略。 */
-function WelcomeDialogView({ html, isLoading = false, onClose, title }: WelcomeDialogViewProps) {
+function WelcomeDialogView({
+  html,
+  isLoading = false,
+  onClose,
+  title,
+  footerHint,
+}: WelcomeDialogViewProps) {
   const { t } = useTranslation();
-  const titleId = useId();
-  const panelRef = useRef<HTMLDivElement>(null);
-  const closeButtonRef = useRef<HTMLButtonElement>(null);
-
-  useModalFocusTrap({
-    containerRef: panelRef,
-    initialFocusRef: closeButtonRef,
-    onEscape: onClose,
-  });
 
   return (
-    <ModalPortal>
-      <div className="fixed inset-0 z-50 flex items-center justify-center">
-        <div className="absolute inset-0 bg-black/50 backdrop-blur-sm" onClick={onClose} />
-
-        <div
-          ref={panelRef}
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby={titleId}
-          className="relative bg-bg-secondary rounded-2xl shadow-2xl w-full max-w-lg mx-4 max-h-[80vh] flex flex-col animate-in fade-in zoom-in-95 duration-200"
-        >
-          <div className="flex items-center justify-between px-6 py-4 border-b border-border">
-            <div className="flex items-center gap-2">
-              <Sparkles className="w-5 h-5 text-accent" />
-              <h2 id={titleId} className="text-lg font-semibold text-text-primary">
-                {title}
-              </h2>
-            </div>
+    <DialogFrame
+      open
+      onClose={onClose}
+      width={580}
+      title={title}
+      closeLabel={t('common.close')}
+      footer={
+        !isLoading ? (
+          <div className="flex w-full items-center justify-between gap-3">
+            {footerHint ? (
+              <span className="text-xs text-text-muted">{footerHint}</span>
+            ) : (
+              <span />
+            )}
             <button
-              ref={closeButtonRef}
               type="button"
               onClick={onClose}
-              aria-label={t('common.close')}
-              className="p-2 rounded-lg hover:bg-bg-hover transition-colors"
+              className="mp-btn mp-btn-sm mp-btn-primary"
             >
-              <X className="w-5 h-5 text-text-secondary" />
+              {t('welcome.dismiss')}
             </button>
           </div>
-
-          <div className="flex-1 overflow-y-auto px-6 py-4">
-            {isLoading ? (
-              <div className="min-h-32 flex items-center justify-center gap-2 text-text-secondary">
-                <Loader2 className="w-5 h-5 animate-spin text-accent" />
-                <span className="text-sm">{t('common.loading')}</span>
-              </div>
-            ) : (
-              <div
-                className="prose prose-sm max-w-none text-text-secondary"
-                dangerouslySetInnerHTML={{ __html: html }}
-              />
-            )}
-          </div>
-
-          {!isLoading && (
-            <div className="px-6 py-4 border-t border-border">
-              <button
-                type="button"
-                onClick={onClose}
-                className="w-full px-4 py-2.5 bg-accent hover:bg-accent-hover text-on-accent rounded-lg font-medium transition-colors"
-              >
-                {t('welcome.dismiss')}
-              </button>
-            </div>
-          )}
+        ) : undefined
+      }
+    >
+      {isLoading ? (
+        <div className="min-h-32 flex items-center justify-center gap-2 text-text-secondary">
+          <Loader2 className="w-5 h-5 animate-spin text-accent" />
+          <span className="text-sm">{t('common.loading')}</span>
         </div>
-      </div>
-    </ModalPortal>
+      ) : (
+        <div
+          className="max-w-none mp-welcome-prose"
+          onClick={(event) => {
+            if (!isTauri()) return;
+            const target = event.target as HTMLElement | null;
+            const anchor = target?.closest('a');
+            const href = anchor?.getAttribute('href');
+            if (href && /^https?:\/\//i.test(href)) {
+              event.preventDefault();
+              void openUrl(href).catch((err) => {
+                loggers.ui.error('打开欢迎页链接失败:', err);
+              });
+            }
+          }}
+          dangerouslySetInnerHTML={{ __html: html }}
+        />
+      )}
+    </DialogFrame>
   );
 }
 
@@ -203,6 +194,7 @@ export function AutoWelcomeDialog() {
 
 /** 用户主动查看时使用：始终展示当前解析结果，不读取或修改已展示 hash。 */
 export function ManualWelcomeDialog({ onClose }: ManualWelcomeDialogProps) {
+  const { t } = useTranslation();
   const content = useWelcomeContent();
 
   useEffect(() => {
@@ -216,6 +208,7 @@ export function ManualWelcomeDialog({ onClose }: ManualWelcomeDialogProps) {
       html={content.html}
       isLoading={content.status === 'loading'}
       title={content.title}
+      footerHint={t('welcome.fromSettingsHint', '来自设置 · 关于「查看欢迎信息」')}
       onClose={onClose}
     />
   );

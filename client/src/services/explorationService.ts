@@ -3,7 +3,12 @@ import { toast } from 'sonner';
 import { useAppStore } from '@/stores/appStore';
 import { EXPLORATION_INSTANCE_ID as instanceId, explorationFeatures } from '@/types/exploration';
 import { normalizeAgentConfigs, type SelectedTask } from '@/types/interface';
-import { buildDesktopWindowControllerConfig, getDesktopWindowFilters } from '@/utils/controller';
+import {
+  connectPreferredController,
+  getLinuxDiscoveryNeeds,
+  requiresUnlockedWorkstation,
+  resolvePreferredController,
+} from '@/utils/controller';
 import { computeResourcePaths } from '@/utils/resourcePath';
 import { generateTaskPipelineOverride } from '@/utils/pipelineOverride';
 import { buildPiEnvVars } from '@/utils/piEnv';
@@ -12,6 +17,7 @@ import { isTauri } from '@/utils/paths';
 import { loggers } from '@/utils/logger';
 import { startGlobalCallbackListener, waitForCtrlResult, waitForResResult } from '@/components/connection/callbackCache';
 import { maaService } from './maaService';
+import { syncDisplayProfile } from './displayProfileService';
 import { stopInstanceTasks } from './taskStopService';
 
 type Status = 'off' | 'starting' | 'running' | 'waiting' | 'paused' | 'stopping' | 'error';
@@ -37,6 +43,10 @@ let needsStop = false;
 let appliedSettings = '';
 let resourceKey = '';
 let revision = 0;
+// Portal ScreenCast 会弹授权框：只允许在用户显式启用或日常暂停后复用连接池时发起。
+let portalConnectArmed = false;
+// 更新安装前主动暂停辅助：写入持久化的开关不动，重启后 initializeExploration 会重新拉起。
+let updateSuspended = false;
 
 function serialize<T>(work: () => Promise<T>): Promise<T> {
   const result = queue.then(work);
@@ -56,6 +66,8 @@ async function stop(destroy = false) {
   active = false;
   needsStop = false;
   appliedSettings = '';
+  // Controller 仍在连接池中：日常结束后重连不会再次弹出 Portal 授权框。
+  if (!destroy) portalConnectArmed = true;
   if (destroy) {
     await maaService.destroyInstance(instanceId);
     created = false;
@@ -67,9 +79,15 @@ class Superseded extends Error {}
 
 async function reconcile() {
   const desired = useExplorationStore.getState();
+  // 用户关掉辅助优先于「更新暂停」：暂停期间关开关也要真的 stop(true) 并落到 off。
   if (!desired.enabled) {
     await stop(true);
     useExplorationStore.setState({ status: 'off' });
+    return;
+  }
+  if (updateSuspended) {
+    await stop();
+    useExplorationStore.setState({ status: 'paused' });
     return;
   }
   if (dailyBusy()) {
@@ -88,7 +106,19 @@ async function reconcile() {
     return;
   }
   const state = useAppStore.getState();
-  const signature = JSON.stringify([state.explorationSettings, state.globalOptionValues]);
+  const activeInstance = state.instances.find((item) => item.id === state.activeInstanceId);
+  const preferredName = state.activeInstanceId
+    ? state.selectedController[state.activeInstanceId]
+    : undefined;
+  // 切换控制器/GameScope 实例/Portal 时必须重连，不能只比较辅助开关。
+  // 防睡眠只作用于任务队列，不能因切换该选项重启常驻辅助。
+  const { TaskKeepAwake: _keepAwake, ...assistOptions } = state.globalOptionValues;
+  const signature = JSON.stringify([
+    state.explorationSettings,
+    assistOptions,
+    preferredName || activeInstance?.controllerName || '',
+    activeInstance?.savedDevice ?? null,
+  ]);
   if (active && !backend.instances[instanceId]?.isRunning) {
     const result = backend.instances[instanceId]?.taskRunState;
     if (result?.overallStatus === 'Succeeded' || result?.statuses[instanceId] === 'succeeded') {
@@ -114,34 +144,48 @@ async function reconcile() {
   check();
   if (!Object.values(state.explorationSettings).some(Boolean)) throw new Error(i18n.t('residentAssist.error.noFeatureEnabled'));
   const pi = state.projectInterface;
-  const controller = pi?.controller.find((item) => item.type === 'Win32');
+  const controller = resolvePreferredController(
+    pi?.controller ?? [],
+    preferredName || activeInstance?.controllerName,
+  );
   const resource = pi?.resource[0];
   if (!pi || !controller || !resource) throw new Error(i18n.t('residentAssist.error.missingEnv'));
+  const linuxNeeds = controller.type === 'Linux' ? getLinuxDiscoveryNeeds(controller) : null;
+  if (linuxNeeds?.isPortal && !portalConnectArmed) {
+    useExplorationStore.setState({ status: 'waiting', error: '' });
+    return;
+  }
   if (!state.maaInitialized) await maaService.init();
   check();
   // This runs every second while waiting, so nothing visible or costly happens before a window exists.
-  const { classRegex, titleRegex } = getDesktopWindowFilters(controller);
-  const windows = await maaService.findWin32Windows(classRegex, titleRegex, true);
-  const window = windows[0];
-  if (!window) {
+  const connection = await connectPreferredController(
+    controller,
+    activeInstance?.savedDevice,
+    { mode: state.hdrCaptureMode, brightness: state.hdrBrightness },
+    { quiet: true },
+  );
+  if (!connection) {
     await stop(true);
     useExplorationStore.setState({ status: 'waiting', error: '' });
     return;
   }
+  // 用户显式启用的这一次 Portal 发现已完成；后续由连接池复用，避免重复授权。
+  if (linuxNeeds?.isPortal) portalConnectArmed = false;
   check();
   useExplorationStore.setState({ status: 'starting', error: '' });
-  if (await maaService.isWorkstationLocked()) throw new Error(i18n.t('residentAssist.error.workstationLocked'));
+  if (requiresUnlockedWorkstation(controller.type) && await maaService.isWorkstationLocked()) {
+    throw new Error(i18n.t('residentAssist.error.workstationLocked'));
+  }
   await startGlobalCallbackListener();
   if (!created) {
     await maaService.createInstance(instanceId);
     created = true;
   }
   check();
-  const config = buildDesktopWindowControllerConfig(controller, window.handle);
-  if (!config) throw new Error(i18n.t('residentAssist.error.invalidController'));
-  const ctrlId = await maaService.connectController(instanceId, config);
-  state.registerCtrlIdName(instanceId, ctrlId, window.window_name || window.class_name, 'window');
+  const ctrlId = await maaService.connectController(instanceId, connection.config);
+  state.registerCtrlIdName(instanceId, ctrlId, connection.deviceName, connection.targetType);
   if (await waitForCtrlResult(ctrlId) !== 'succeeded') throw new Error(i18n.t('residentAssist.error.connectFailed'));
+  await syncDisplayProfile(instanceId);
   check();
   const paths = computeResourcePaths(resource, controller, state.basePath);
   const nextResourceKey = JSON.stringify(paths);
@@ -169,7 +213,7 @@ async function reconcile() {
   needsStop = true;
   const ids = await maaService.startTasks(instanceId, [{
     entry: 'MaaPetit_Exploration', task_name: 'exploration', selected_task_id: instanceId,
-    pipeline_override: generateTaskPipelineOverride(task, runtimeInterface, controller.name, resource.name, state.globalOptionValues),
+    pipeline_override: generateTaskPipelineOverride(task, runtimeInterface, controller.name, resource.name, assistOptions),
   }], normalizeAgentConfigs(pi.agent), state.basePath, state.tcpCompatMode, envs, { name: controller.name, type: controller.type });
   ids.forEach((id) => state.registerTaskIdName(id, assistTaskLabel));
   active = true;
@@ -202,6 +246,7 @@ async function reconcileSafely() {
 
 export function setExplorationEnabled(enabled: boolean) {
   revision++;
+  if (enabled) portalConnectArmed = true;
   useAppStore.getState().setExplorationEnabledPreference(enabled);
   useExplorationStore.setState({ enabled, error: '', status: enabled ? 'starting' : 'stopping' });
   void serialize(reconcileSafely);
@@ -210,6 +255,7 @@ export function setExplorationEnabled(enabled: boolean) {
 /** Hydrate the persisted preference after the project config is loaded. */
 export function initializeExploration(enabled: boolean) {
   revision++;
+  // 持久化偏好恢复不算显式启用：Portal 需等待用户再次开启，避免启动即弹授权框。
   useExplorationStore.setState({ enabled, error: '', status: enabled ? 'starting' : 'off' });
   if (enabled) void serialize(reconcileSafely);
 }
@@ -218,9 +264,51 @@ export function explorationOwnsWindow() {
   return needsStop;
 }
 
+/** 常驻辅助开关是否打开（含 starting / waiting：尚未占用窗口，但轮询随时会拉起任务）。 */
+export function explorationEnabled() {
+  return useExplorationStore.getState().enabled;
+}
+
+/**
+ * 暂停常驻辅助，给更新安装让出窗口。持久化的开关保持原样，
+ * 重启后由 initializeExploration 自动恢复，用户设置不会丢。
+ */
+export async function suspendExplorationForUpdate(): Promise<boolean> {
+  if (!useExplorationStore.getState().enabled) {
+    return false;
+  }
+  revision++;
+  updateSuspended = true;
+  try {
+    await serialize(async () => {
+      await stop();
+      if (useExplorationStore.getState().enabled) useExplorationStore.setState({ status: 'paused' });
+    });
+  } catch (error) {
+    updateSuspended = false;
+    throw error;
+  }
+  return true;
+}
+
+/** 安装没有走到重启（失败、外部安装器接管）时，把辅助交还回去。 */
+export function resumeExplorationAfterUpdate() {
+  if (!updateSuspended) {
+    return;
+  }
+  updateSuspended = false;
+  revision++;
+  void serialize(reconcileSafely);
+}
+
 /** Reserve the window before prerequisites, connection changes, or task submission. */
 export function dailyWindowReserved() {
   return dailyReservations > 0;
+}
+
+/** Run other window work (e.g. idle release) in the same queue as reservations, so it never overlaps a task start. */
+export function queueWindowWork<T>(work: () => Promise<T>): Promise<T> {
+  return serialize(work);
 }
 
 export async function reserveDailyWindow(): Promise<() => void> {
@@ -248,7 +336,7 @@ export function monitorExploration(): () => void {
   if (!isTauri()) return () => {};
   let pending = false;
   const timer = window.setInterval(() => {
-    if (pending || !useExplorationStore.getState().enabled) return;
+    if (pending || updateSuspended || !useExplorationStore.getState().enabled) return;
     pending = true;
     void serialize(reconcileSafely).finally(() => { pending = false; });
   }, 1000);

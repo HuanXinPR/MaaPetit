@@ -1,0 +1,208 @@
+import { readFileSync } from 'node:fs';
+import { initializeAllOptionValues, initializeNestedOptionsForChange, sanitizeOptionValues } from '@/stores/helpers';
+import { validateInstanceInputOptions } from '@/utils/inputOptionValidation';
+import { describe, expect, it } from 'vitest';
+import type { ProjectInterface, SelectedTask } from '@/types/interface';
+import { generateTaskPipelineOverride } from '@/utils/pipelineOverride';
+
+const testInterface: ProjectInterface = {
+  interface_version: 2,
+  name: 'MaaPetit',
+  controller: [{ name: 'petit_windows', type: 'Win32' }],
+  resource: [{ name: 'default', path: ['./resource'], controller: ['petit_windows'] }],
+  task: [
+    {
+      name: 'demo_task',
+      entry: 'DemoEntry',
+      option: ['TextInputOption', 'HotkeyOption'],
+    },
+  ],
+  option: {
+    TextInputOption: {
+      type: 'input',
+      inputs: [
+        { name: 'first', default: '', pipeline_type: 'string' },
+        { name: 'second', default: '', pipeline_type: 'string' },
+        { name: 'count', default: '0', pipeline_type: 'int' },
+        { name: 'flag', default: 'false', pipeline_type: 'bool' },
+      ],
+      pipeline_override: {
+        DemoNode: {
+          exact_first: '{first}',
+          exact_second: '{second}',
+          embedded: 'prefix:{first}:suffix:{second}',
+          count: '{count}',
+          flag: '{flag}',
+        },
+      },
+    },
+    HotkeyOption: {
+      type: 'hotkey',
+      hotkeys: [{ name: 'skip', default: 'Ctrl+F' }],
+      pipeline_override: {
+        HotkeyNode: {
+          key: '{skip}',
+          primary: '{skip.primary}',
+          mod1: '{skip.modifier1}',
+          mod2: '{skip.modifier2}',
+        },
+      },
+    },
+  },
+};
+
+function makeTask(optionValues: SelectedTask['optionValues']): SelectedTask {
+  return {
+    id: 'task-1',
+    taskName: 'demo_task',
+    enabled: true,
+    expanded: true,
+    optionValues,
+  };
+}
+
+describe('auto-recovery movement options', () => {
+  const fragment = JSON.parse(readFileSync(new URL('../../tasks/AutoRecovery.json', import.meta.url), 'utf8'));
+  const project = { ...testInterface, ...fragment };
+  function parameters(values: SelectedTask['optionValues']) {
+    const task = { ...makeTask(values), taskName: 'auto_recovery' };
+    const overrides = JSON.parse(generateTaskPipelineOverride(task, project, 'petit_windows', 'default'));
+    return overrides.at(-1).MaaPetit_AutoRecovery.custom_action_param;
+  }
+
+  it('keeps the original route and migrates saved step overrides', () => {
+    const defaults = [['backward', '2'], ['right', '0.7'], ['backward', '2.5'], ['right', '2']];
+    expect(parameters({})).toEqual({ custom_movement: true, movements: JSON.stringify(defaults) });
+    const migrated = sanitizeOptionValues({
+      AutoRecovery_Step1: { type: 'select', caseName: 'wait' },
+      AutoRecovery_Step1Seconds: { type: 'input', values: { seconds: '0.25' } },
+      AutoRecovery_Step2: { type: 'select', caseName: 'off' },
+    }, project.option);
+    expect(JSON.parse(parameters(migrated).movements)).toEqual([
+      ['wait', '0.25'], ['off', '0.7'], ...defaults.slice(2),
+    ]);
+  });
+
+  it('preserves empty and long lists across toggles', () => {
+    for (const steps of [[], Array.from({ length: 16 }, (_, i) => [i % 2 ? 'left' : 'wait', String(i + 1)])]) {
+      const values: SelectedTask['optionValues'] = {
+        AutoRecovery_CustomMovement: { type: 'switch', value: false },
+        AutoRecovery_Movements: { type: 'input', values: { steps: JSON.stringify(steps) } },
+      };
+      expect(parameters(values)).toEqual({ custom_movement: false });
+      values.AutoRecovery_CustomMovement = { type: 'switch', value: true };
+      initializeNestedOptionsForChange('AutoRecovery_CustomMovement', values.AutoRecovery_CustomMovement, project.option, values);
+      expect(parameters(values)).toEqual({ custom_movement: true, movements: JSON.stringify(steps) });
+      const task = { ...makeTask(values), taskName: 'auto_recovery' };
+      expect(validateInstanceInputOptions([task], project, 'petit_windows', 'default')).toEqual([]);
+    }
+  });
+
+  it('validates active steps only', () => {
+    for (const steps of ['invalid', '[["left","0"]]', '[["right","30.01"]]', '[["unknown","1"]]']) {
+      const task = { ...makeTask({ AutoRecovery_Movements: { type: 'input', values: { steps } } }),
+        taskName: 'auto_recovery' };
+      expect(validateInstanceInputOptions([task], project, 'petit_windows', 'default')).toHaveLength(1);
+      task.optionValues.AutoRecovery_CustomMovement = { type: 'switch', value: false };
+      expect(validateInstanceInputOptions([task], project, 'petit_windows', 'default')).toEqual([]);
+    }
+  });
+});
+
+describe('pipelineOverride placeholder substitution', () => {
+  it('preserves literal $ replacement patterns without corrupting values or dropping overrides', () => {
+    for (const tricky of ['p@ss$&123', 'foo$$bar', "a$'b", 'a$`b', 'C:\\Users\\$1\\test"quote']) {
+      const task = makeTask({
+        TextInputOption: {
+          type: 'input',
+          values: { first: tricky, second: 'ok', count: '7', flag: 'true' },
+        },
+      });
+      const overrides = JSON.parse(
+        generateTaskPipelineOverride(task, testInterface, 'petit_windows', 'default'),
+      ) as Array<{ DemoNode?: Record<string, unknown> }>;
+
+      const node = overrides.find((item) => item.DemoNode)?.DemoNode;
+      expect(node).toBeDefined();
+      expect(node?.exact_first).toBe(tricky);
+      expect(node?.embedded).toBe(`prefix:${tricky}:suffix:ok`);
+      expect(node?.count).toBe(7);
+      expect(node?.flag).toBe(true);
+    }
+  });
+
+  it('does not re-expand placeholders contained inside an earlier input value', () => {
+    const task = makeTask({
+      TextInputOption: {
+        type: 'input',
+        values: { first: 'literal {second} token', second: 'EXPANDED', count: '-3', flag: 'no' },
+      },
+    });
+    const overrides = JSON.parse(
+      generateTaskPipelineOverride(task, testInterface, 'petit_windows', 'default'),
+    ) as Array<{ DemoNode?: Record<string, unknown> }>;
+
+    const node = overrides.find((item) => item.DemoNode)?.DemoNode;
+    expect(node?.exact_first).toBe('literal {second} token');
+    expect(node?.exact_second).toBe('EXPANDED');
+    expect(node?.embedded).toBe('prefix:literal {second} token:suffix:EXPANDED');
+    expect(node?.count).toBe(-3);
+    expect(node?.flag).toBe(false);
+  });
+
+  it('resolves hotkey primary and modifier placeholders as integer keycodes', () => {
+    const task = makeTask({
+      HotkeyOption: {
+        type: 'hotkey',
+        values: { skip: 'Ctrl+F' },
+      },
+    });
+    const overrides = JSON.parse(
+      generateTaskPipelineOverride(task, testInterface, 'petit_windows', 'default'),
+    ) as Array<{ HotkeyNode?: Record<string, unknown> }>;
+
+    const node = overrides.find((item) => item.HotkeyNode)?.HotkeyNode;
+    expect(node).toEqual({
+      key: 70,
+      primary: 70,
+      mod1: 17,
+      mod2: 0,
+    });
+  });
+});
+
+
+describe('restoring saved tree routes', () => {
+  const tree = JSON.parse(readFileSync(new URL('../../tasks/TreeChopping.json', import.meta.url), 'utf8'));
+  const project: ProjectInterface = { ...testInterface, task: tree.task, option: tree.option };
+
+  it.each([undefined, false, true])('keeps the displayed and executed blind auto-eat setting in sync: %s', (saved) => {
+    const values: SelectedTask['optionValues'] = {
+      TreeChopping_Route: { type: 'select', caseName: 'blind' },
+      TreeChopping_AutoEat: { type: 'switch', value: false },
+    };
+    if (saved !== undefined) values.TreeChopping_BlindAutoEat = { type: 'switch', value: saved };
+    const optionValues = initializeAllOptionValues(tree.task[0].option, tree.option, values);
+    expect(optionValues.TreeChopping_BlindAutoEat).toEqual({ type: 'switch', value: saved ?? true });
+    expect(optionValues.TreeChopping_AutoEat).toEqual({ type: 'switch', value: false });
+    expect(optionValues.TreeChopping_SunHours).toBeUndefined();
+    const task = { id: 'tree', taskName: 'tree_chopping', enabled: true, expanded: false, optionValues };
+    const overrides = JSON.parse(generateTaskPipelineOverride(task, project, 'petit_windows', 'default'));
+    const params = overrides.at(-1).MaaPetit_TreeChopping.custom_action_param;
+    expect(params.route_style).toBe('blind');
+    expect(params.blind_auto_eat).toBe(saved ?? true);
+    expect(params.auto_eat).toBeUndefined();
+  });
+
+  it('expands saved child choices and stops at cycles', () => {
+    const values = initializeAllOptionValues(['parent'], {
+      parent: { type: 'select', cases: [{ name: 'default' }, { name: 'saved', option: ['child'] }] },
+      child: { type: 'switch', cases: [{ name: 'Yes' }, { name: 'No', option: ['parent', 'leaf'] }] },
+      leaf: { type: 'input', inputs: [{ name: 'n', default: '4' }] },
+    }, {
+      parent: { type: 'select', caseName: 'saved' },
+      child: { type: 'switch', value: false },
+    });
+    expect(values.leaf).toEqual({ type: 'input', values: { n: '4' } });
+  });
+});

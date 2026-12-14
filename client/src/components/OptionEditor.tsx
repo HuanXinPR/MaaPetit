@@ -2,7 +2,6 @@ import {
   useState,
   useMemo,
   useEffect,
-  useLayoutEffect,
   useCallback,
   useRef,
   useId,
@@ -14,12 +13,13 @@ import { useTranslation } from 'react-i18next';
 import { useAppStore } from '@/stores/appStore';
 import { isControllerAllowed, isResourceAllowed } from '@/stores/helpers';
 import { useShallow } from 'zustand/react/shallow';
-import { loadIconAsDataUrl, useResolvedContent } from '@/services/contentResolver';
+import { loadIconAsDataUrl, resolveI18nText, useResolvedContent } from '@/services/contentResolver';
 import type { OptionValue, CaseItem, InputItem, OptionDefinition } from '@/types/interface';
 import { findMxuOptionByKey } from '@/types/specialTasks';
 import clsx from 'clsx';
 import {
   AlertCircle,
+  CircleHelp,
   Loader2,
   FileText,
   Link,
@@ -30,9 +30,22 @@ import {
 import i18n, { getInterfaceLangKey } from '@/i18n';
 import { findSwitchCase } from '@/utils/optionHelpers';
 import { getCheckboxMaxCount, getCheckboxMinCount } from '@/utils/checkboxOptionValidation';
+import {
+  countFilledInputs,
+  getInputFieldPatternError,
+  getInputMinFilled,
+  normalizeInputFieldValue,
+} from '@/utils/inputOptionValidation';
+import { screenshotDirectories } from '@/utils/screenshotFolder';
 import { stripInlineRichText } from '@/utils/richText';
+import { matchesPinyinQuery } from '@/utils/pinyinSearch';
 import { SwitchButton, TextInput, FileInput, TimeInput, HotkeyInput } from './FormControls';
 import { GameKeyInput } from './GameKeyInput';
+import { MovementStepsEditor } from './MovementStepsEditor';
+import {
+  SelectDropdown,
+  useDropdownPosition,
+} from './ui/SelectDropdown';
 import { RichLabel } from './RichLabel';
 import { Tooltip } from './ui/Tooltip';
 import { HelpTip } from './ui/HelpTip';
@@ -98,7 +111,13 @@ function AsyncIcon({
       setIconUrl(undefined);
       return;
     }
-    loadIconAsDataUrl(icon, basePath).then(setIconUrl);
+    let cancelled = false;
+    void loadIconAsDataUrl(icon, basePath).then((url) => {
+      if (!cancelled) setIconUrl(url);
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [icon, basePath]);
 
   if (!iconUrl) return null;
@@ -230,8 +249,48 @@ function OptionDescription({
 }) {
   const { t } = useTranslation();
   const resolved = useResolvedContent(description, basePath, translations);
+  const preview = useRef<HTMLDialogElement>(null);
+  const resolvedText = resolveI18nText(description, translations).trim();
+  const imageOnly = Boolean(resolvedText && /^!\[[^\]]*\]\([^)]+\)$/.test(resolvedText));
 
   if (!description && !resolved.loading) return <>{children}</>;
+
+  // Image-only help needs a visible affordance even outside a group/option row.
+  if (imageOnly) {
+    const illustration = resolved.html ? (
+      <div className="[&_p]:m-0 [&_img]:block [&_img]:mx-auto [&_img]:max-w-full [&_img]:object-contain"
+        dangerouslySetInnerHTML={{ __html: resolved.html }} />
+    ) : resolved.error ? t('optionEditor.loadDescriptionFailed') : t('optionEditor.loadingDescription');
+    return (
+      <>
+        {children}
+        <Tooltip side="right" align="center" maxWidth="max-w-[calc(100vw-2rem)]"
+          content={<div className="w-[min(540px,80vw)] [&_img]:max-h-[70vh]">{illustration}</div>}>
+          <button type="button" aria-label={label} aria-haspopup="dialog"
+            className="inline-flex shrink-0 items-center justify-center rounded p-0.5 text-text-muted hover:text-accent focus-visible:ring-2 focus-visible:ring-accent/50"
+            onClick={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              if (preview.current && !preview.current.open) {
+                preview.current.showModal();
+              }
+            }}>
+            <CircleHelp className="h-4 w-4" />
+          </button>
+        </Tooltip>
+        {createPortal(
+          <dialog ref={preview} aria-label={label}
+            className="m-auto max-w-[94vw] cursor-zoom-out rounded-lg bg-bg-tertiary p-2 backdrop:bg-black/60 [&_img]:max-h-[88vh]"
+            onClick={(event) => {
+              event.stopPropagation();
+              event.currentTarget.close();
+            }}>
+            {illustration}
+          </dialog>, document.body,
+        )}
+      </>
+    );
+  }
 
   return (
     <HelpTip label={label} inverted={inverted} children={children} content={
@@ -280,6 +339,7 @@ function OptionDescription({
 /** 输入字段组件，支持验证 */
 function InputField({
   input,
+  defaultDirectory,
   value,
   onChange,
   langKey,
@@ -289,9 +349,11 @@ function InputField({
   isMxuOption = false,
   isHotkey = false,
   labelContent,
+  forceError = false,
   t,
 }: {
   input: InputItem;
+  defaultDirectory?: string;
   value: string;
   onChange: (val: string) => void;
   langKey: string;
@@ -301,6 +363,7 @@ function InputField({
   isMxuOption?: boolean;
   isHotkey?: boolean;
   labelContent?: ReactNode;
+  forceError?: boolean;
   t?: (key: string) => string;
 }) {
   // 对于 MXU 内置选项，使用 t() 翻译
@@ -327,19 +390,12 @@ function InputField({
         : input.default || undefined
       : resolveI18nText(input.placeholder, langKey) || input.default || undefined;
 
-  // 验证输入
+  // 验证输入（忽略首尾空白；空值由选项级 min_filled 约束）
   const validationError = useMemo(() => {
-    if (!input.verify || !value) return null;
-    try {
-      const regex = new RegExp(input.verify);
-      if (!regex.test(value)) {
-        return patternMsg || i18n.t('taskRuntime.inputFormatError');
-      }
-    } catch {
-      // 正则无效，跳过验证
-    }
-    return null;
-  }, [input.verify, value, patternMsg]);
+    if (!getInputFieldPatternError(input, value)) return null;
+    return patternMsg || i18n.t('taskRuntime.inputFormatError');
+  }, [input, value, patternMsg]);
+  const useValidatedNumericText = input.pipeline_type === 'int' && Boolean(input.verify);
 
   const controlClassName = labelContent
     ? 'min-w-0 flex-1 basis-0'
@@ -371,8 +427,10 @@ function InputField({
         ) : input.input_type === 'key' ? (
           <GameKeyInput value={value} onChange={onChange} placeholder={inputPlaceholder}
             disabled={disabled} className={controlClassName} />
-        ) : input.input_type === 'file' ? (
+        ) : input.input_type === 'file' || input.input_type === 'directory' ? (
           <FileInput
+            directory={input.input_type === 'directory'}
+            defaultDirectory={defaultDirectory}
             value={value}
             onChange={onChange}
             placeholder={inputPlaceholder}
@@ -392,12 +450,18 @@ function InputField({
             onChange={onChange}
             placeholder={inputPlaceholder}
             disabled={disabled}
-            hasError={!!validationError}
+            hasError={!!validationError || forceError}
             className={controlClassName}
-            type={input.password ? 'password' : input.pipeline_type === 'int' ? 'number' : 'text'}
+            type={
+              input.password
+                ? 'password'
+                : input.pipeline_type === 'int' && !useValidatedNumericText
+                  ? 'number'
+                  : 'text'
+            }
             inputMode={input.pipeline_type === 'int' ? 'numeric' : undefined}
-            step={input.pipeline_type === 'int' ? 1 : undefined}
-            integerOnly={input.pipeline_type === 'int'}
+            step={input.pipeline_type === 'int' && !useValidatedNumericText ? 1 : undefined}
+            integerOnly={input.pipeline_type === 'int' && !useValidatedNumericText}
           />
         )}
       </div>
@@ -780,6 +844,20 @@ export function OptionEditor({
       />
     );
 
+    const minFilled = optionDef.type === 'input' ? getInputMinFilled(optionDef) : 0;
+    const filledCount =
+      optionDef.type === 'input' ? countFilledInputs(optionDef, inputValues) : 0;
+    const isBelowMinFilled = minFilled > 0 && filledCount < minFilled;
+    const minFilledErrorText =
+      isBelowMinFilled && optionDef.type === 'input'
+        ? (isMxuOption
+            ? optionDef.min_filled_msg
+              ? t(optionDef.min_filled_msg)
+              : t('optionEditor.inputMinimumFilled', { min: minFilled })
+            : resolveI18nText(optionDef.min_filled_msg, langKey) ||
+              t('optionEditor.inputMinimumFilled', { min: minFilled }))
+        : null;
+
     return (
       <div
         className={clsx(
@@ -790,16 +868,35 @@ export function OptionEditor({
       >
         {!inline && <div className="max-w-[60%]">{labelContent}</div>}
         {fields.map((input) => {
-          const inputValue = inputValues[input.name] ?? input.default ?? '';
+          const rawVal = inputValues[input.name] ?? input.default ?? '';
+          const inputValue = typeof rawVal === 'string' ? rawVal : normalizeInputFieldValue(rawVal);
           const isHotkey = optionDef.type === 'hotkey';
+          if (inline && input.input_type === 'movement_steps') {
+            return (
+              <MovementStepsEditor
+                key={input.name}
+                label={labelContent}
+                value={inputValue}
+                error={resolveI18nText(input.pattern_msg, langKey)}
+                disabled={effectiveDisabled}
+                onChange={(steps) => {
+                  if (!effectiveDisabled) {
+                    commitOptionValue({ type: 'input', values: { ...inputValues, [input.name]: steps } });
+                  }
+                }}
+              />
+            );
+          }
 
           return (
             <InputField
               key={input.name}
               input={input}
+              defaultDirectory={screenshotDirectories.get(optionKey)}
               labelContent={inline ? labelContent : undefined}
               value={inputValue}
               isHotkey={isHotkey}
+              forceError={isBelowMinFilled}
               onChange={(newVal) => {
                 if (effectiveDisabled) return;
                 commitOptionValue({
@@ -816,6 +913,12 @@ export function OptionEditor({
             />
           );
         })}
+        {minFilledErrorText && (
+          <div className="flex items-center gap-1 text-xs text-error">
+            <AlertCircle className="w-3 h-3 flex-shrink-0" />
+            <span>{minFilledErrorText}</span>
+          </div>
+        )}
       </div>
     );
   }
@@ -860,6 +963,7 @@ export function OptionEditor({
         <SelectComponent
           // 有子选项时由箭头承担 ml-auto 贴右；无子选项时下拉框自身贴右
           className={clsx('w-[40%] max-w-xs flex-shrink-0', nestedOptionKeys.length === 0 && 'ml-auto')}
+          ariaLabel={stripInlineRichText(optionLabel)}
           value={selectedCaseName}
           disabled={effectiveDisabled}
           basePath={basePath}
@@ -913,141 +1017,12 @@ export function OptionEditor({
   );
 }
 
-interface DropdownPosition {
-  top?: number;
-  bottom?: number;
-  left: number;
-  width: number;
-  maxHeight: number;
-  placement: 'top' | 'bottom';
-}
-
-/** 下拉框浮层定位 Hook：通过 Portal 脱离父级容器 overflow 裁切，支持智能翻转与视口避让 */
-function useDropdownPosition({
-  open,
-  triggerRef,
-  menuRef,
-  onClose,
-  minWidth = 220,
-}: {
-  open: boolean;
-  triggerRef: React.RefObject<HTMLElement | null>;
-  menuRef: React.RefObject<HTMLElement | null>;
-  onClose: () => void;
-  minWidth?: number;
-}) {
-  const [position, setPosition] = useState<DropdownPosition | null>(null);
-
-  const updatePosition = useCallback(() => {
-    if (!triggerRef.current) return;
-    const rect = triggerRef.current.getBoundingClientRect();
-
-    // 如果 trigger 已经离开可视区域（例如在可滚动面板中被滚出屏幕），则自动关闭
-    if (rect.bottom < 0 || rect.top > window.innerHeight) {
-      onClose();
-      return;
-    }
-
-    const viewportWidth = window.innerWidth;
-    const viewportHeight = window.innerHeight;
-
-    const targetWidth = Math.min(Math.max(rect.width, minWidth), viewportWidth - 16);
-
-    // 水平对齐：优先右对齐（向左展开），如果左边缘越界则靠左
-    let left = rect.right - targetWidth;
-    if (left < 8) {
-      left = Math.max(8, rect.left);
-    }
-    if (left + targetWidth > viewportWidth - 8) {
-      left = Math.max(8, viewportWidth - targetWidth - 8);
-    }
-
-    const offset = 4;
-    const margin = 8;
-    const spaceBelow = viewportHeight - rect.bottom - offset - margin;
-    const spaceAbove = rect.top - offset - margin;
-
-    // 当下方剩余空间不足 200px 且上方空间大于下方空间时向上弹出
-    const shouldFlip = spaceBelow < 200 && spaceAbove > spaceBelow;
-
-    if (shouldFlip) {
-      const maxHeight = Math.min(260, Math.max(120, spaceAbove));
-      setPosition({
-        bottom: viewportHeight - rect.top + offset,
-        left,
-        width: targetWidth,
-        maxHeight,
-        placement: 'top',
-      });
-    } else {
-      const maxHeight = Math.min(260, Math.max(120, spaceBelow));
-      setPosition({
-        top: rect.bottom + offset,
-        left,
-        width: targetWidth,
-        maxHeight,
-        placement: 'bottom',
-      });
-    }
-  }, [triggerRef, minWidth, onClose]);
-
-  // 打开时使用 useLayoutEffect 立即计算位置，避免闪烁
-  useLayoutEffect(() => {
-    if (!open) {
-      setPosition(null);
-      return;
-    }
-    updatePosition();
-  }, [open, updatePosition]);
-
-  // 监听 resize、scroll（捕获阶段）以及点击外部
-  useEffect(() => {
-    if (!open) return;
-
-    const handleScroll = (event: Event) => {
-      const target = event.target;
-      // 菜单内部滚动不影响展开状态；祖先面板滚动时关闭，避免浮层脱离任务。
-      if (target instanceof Node && menuRef.current?.contains(target)) return;
-      if (target instanceof Node && triggerRef.current && target.contains(triggerRef.current)) {
-        onClose();
-      }
-    };
-
-    const handleResize = () => {
-      updatePosition();
-    };
-
-    const handleClickOutside = (event: MouseEvent) => {
-      const target = event.target as Node;
-      if (
-        triggerRef.current &&
-        !triggerRef.current.contains(target) &&
-        menuRef.current &&
-        !menuRef.current.contains(target)
-      ) {
-        onClose();
-      }
-    };
-
-    window.addEventListener('resize', handleResize);
-    window.addEventListener('scroll', handleScroll, true);
-    document.addEventListener('mousedown', handleClickOutside);
-
-    return () => {
-      window.removeEventListener('resize', handleResize);
-      window.removeEventListener('scroll', handleScroll, true);
-      document.removeEventListener('mousedown', handleClickOutside);
-    };
-  }, [open, updatePosition, triggerRef, menuRef, onClose]);
-
-  return position;
-}
-
 interface OptionSelectDropdownProps {
   value: string;
   options: { value: string; label: string; icon?: string }[];
   disabled?: boolean;
   className?: string;
+  ariaLabel?: string;
   basePath: string;
   onChange: (value: string) => void;
 }
@@ -1057,220 +1032,37 @@ function OptionSelectDropdown({
   options,
   disabled = false,
   className,
+  ariaLabel,
   basePath,
   onChange,
 }: OptionSelectDropdownProps) {
-  const triggerId = useId();
-  const listboxId = useId();
-  const [open, setOpen] = useState(false);
-  const containerRef = useRef<HTMLDivElement | null>(null);
-  const triggerRef = useRef<HTMLButtonElement | null>(null);
-  const listboxRef = useRef<HTMLDivElement | null>(null);
-
-  const initialIndex = Math.max(
-    0,
-    options.findIndex((opt) => opt.value === value),
+  const selectOptions = useMemo(
+    () =>
+      options.map((opt) => ({
+        value: opt.value,
+        label: stripInlineRichText(opt.label),
+        renderLabel: <RichLabel text={opt.label} />,
+        leading: opt.icon ? (
+          <AsyncIcon
+            icon={opt.icon}
+            basePath={basePath}
+            className="w-4 h-4 object-contain flex-shrink-0"
+          />
+        ) : undefined,
+      })),
+    [options, basePath],
   );
-  const [activeIndex, setActiveIndex] = useState(initialIndex);
-
-  const selectedOption = options.find((opt) => opt.value === value) ?? options[0];
-
-  const closeDropdown = useCallback(() => {
-    setOpen(false);
-  }, []);
-
-  const closeAndFocusTrigger = useCallback(() => {
-    setOpen(false);
-    triggerRef.current?.focus({ preventScroll: true });
-  }, []);
-
-  const dropdownPos = useDropdownPosition({
-    open,
-    triggerRef,
-    menuRef: listboxRef,
-    onClose: closeDropdown,
-    minWidth: 220,
-  });
-
-  // 打开时初始化活动项并将焦点移动到列表
-  useEffect(() => {
-    if (open && !disabled) {
-      const index = Math.max(
-        0,
-        options.findIndex((opt) => opt.value === value),
-      );
-      setActiveIndex(index);
-      setTimeout(() => {
-        listboxRef.current?.focus();
-      }, 0);
-    }
-  }, [open, disabled, options, value]);
-
-  // 滚动活动项到视图中
-  useEffect(() => {
-    if (!open || !listboxRef.current) return;
-    const activeElement = listboxRef.current.querySelector(`[data-index="${activeIndex}"]`);
-    if (activeElement) {
-      activeElement.scrollIntoView({ block: 'nearest' });
-    }
-  }, [activeIndex, open]);
-
-  const handleTriggerKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
-    if (disabled) return;
-    if (event.key === ' ' || event.key === 'Enter') {
-      event.preventDefault();
-      setOpen((prev) => !prev);
-    } else if (event.key === 'ArrowDown') {
-      event.preventDefault();
-      setOpen(true);
-    } else if (event.key === 'Escape') {
-      if (open) {
-        event.preventDefault();
-        closeAndFocusTrigger();
-      }
-    }
-  };
-
-  const handleListboxKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.key === 'Tab') {
-      // 在默认 Tab 导航前回到原 DOM 位置，兼容 Shift+Tab。
-      closeAndFocusTrigger();
-      return;
-    }
-    if (options.length === 0) return;
-
-    if (event.key === 'ArrowDown') {
-      event.preventDefault();
-      setActiveIndex((prev) => Math.min(options.length - 1, prev + 1));
-    } else if (event.key === 'ArrowUp') {
-      event.preventDefault();
-      setActiveIndex((prev) => Math.max(0, prev - 1));
-    } else if (event.key === 'Home') {
-      event.preventDefault();
-      setActiveIndex(0);
-    } else if (event.key === 'End') {
-      event.preventDefault();
-      setActiveIndex(options.length - 1);
-    } else if (event.key === 'Escape') {
-      event.preventDefault();
-      closeAndFocusTrigger();
-    } else if (event.key === 'Enter' || event.key === ' ') {
-      event.preventDefault();
-      const opt = options[activeIndex];
-      if (opt) {
-        onChange(opt.value);
-        closeAndFocusTrigger();
-      }
-    }
-  };
-
-  const isDisabled = disabled || options.length === 0;
 
   return (
-    <div ref={containerRef} className={clsx('relative', className)}>
-      <button
-        type="button"
-        id={triggerId}
-        ref={triggerRef}
-        disabled={isDisabled}
-        className={clsx(
-          'w-full px-3 py-1.5 text-sm rounded-lg border flex items-center justify-between gap-2',
-          'bg-bg-secondary text-text-primary border-border',
-          'focus:outline-none focus:border-accent focus:ring-1 focus:ring-accent/20',
-          isDisabled
-            ? 'cursor-not-allowed opacity-60'
-            : 'cursor-pointer hover:bg-bg-hover transition-colors',
-        )}
-        onClick={() => {
-          if (isDisabled) return;
-          setOpen((prev) => !prev);
-        }}
-        onKeyDown={handleTriggerKeyDown}
-        role="button"
-        aria-haspopup="listbox"
-        aria-expanded={open}
-        aria-controls={listboxId}
-      >
-        <span className="flex items-center gap-1.5 truncate">
-          {selectedOption?.icon && (
-            <AsyncIcon
-              icon={selectedOption.icon}
-              basePath={basePath}
-              className="w-4 h-4 object-contain flex-shrink-0"
-            />
-          )}
-          <RichLabel text={selectedOption?.label ?? ''} />
-        </span>
-        <ChevronDown
-          className={clsx('w-4 h-4 text-text-secondary transition-transform', open && 'rotate-180')}
-        />
-      </button>
-
-      {open &&
-        !isDisabled &&
-        dropdownPos &&
-        createPortal(
-          <div
-            id={listboxId}
-            ref={listboxRef}
-            className="mxu-overlay-surface fixed z-[9999] overflow-y-auto rounded-lg border border-border bg-bg-primary shadow-xl outline-none animate-in fade-in zoom-in-95 duration-100"
-            style={{
-              top: dropdownPos.top,
-              bottom: dropdownPos.bottom,
-              left: dropdownPos.left,
-              width: dropdownPos.width,
-              maxHeight: dropdownPos.maxHeight,
-            }}
-            role="listbox"
-            aria-labelledby={triggerId}
-            tabIndex={-1}
-            onKeyDown={handleListboxKeyDown}
-          >
-            {options.map((opt, index) => {
-              const isSelected = opt.value === value;
-              const isActive = index === activeIndex;
-              const optionId = `${listboxId}-option-${opt.value}`;
-              return (
-                <button
-                  key={optionId}
-                  id={optionId}
-                  type="button"
-                  data-index={index}
-                  onClick={() => {
-                    onChange(opt.value);
-                    closeAndFocusTrigger();
-                  }}
-                  onMouseEnter={() => setActiveIndex(index)}
-                  className={clsx(
-                    'w-full px-3 py-2 text-left text-sm flex items-center justify-between gap-2',
-                    isActive
-                      ? 'bg-bg-active text-text-primary'
-                      : isSelected
-                        ? 'bg-accent/10 text-accent'
-                        : 'text-text-primary hover:bg-bg-hover',
-                  )}
-                  role="option"
-                  aria-selected={isSelected}
-                  title={stripInlineRichText(opt.label)}
-                >
-                  <span className="flex items-center gap-1.5 truncate">
-                    {opt.icon && (
-                      <AsyncIcon
-                        icon={opt.icon}
-                        basePath={basePath}
-                        className="w-4 h-4 object-contain flex-shrink-0"
-                      />
-                    )}
-                    <RichLabel text={opt.label} />
-                  </span>
-                  {isSelected && <Check className="w-4 h-4 flex-shrink-0" />}
-                </button>
-              );
-            })}
-          </div>,
-          document.body,
-        )}
-    </div>
+    <SelectDropdown
+      value={value}
+      options={selectOptions}
+      disabled={disabled}
+      className={className}
+      ariaLabel={ariaLabel}
+      minMenuWidth={220}
+      onChange={onChange}
+    />
   );
 }
 
@@ -1280,6 +1072,7 @@ function OptionSelectComboBox({
   options,
   disabled = false,
   className,
+  ariaLabel,
   basePath,
   onChange,
 }: OptionSelectDropdownProps) {
@@ -1294,33 +1087,32 @@ function OptionSelectComboBox({
   const inputRef = useRef<HTMLInputElement | null>(null);
   const listboxRef = useRef<HTMLDivElement | null>(null);
 
-  const selectedOption = options.find((opt) => opt.value === value) ?? options[0];
+  const selectedOption = options.find((opt) => opt.value === value);
 
-  // 过滤选项：label 可能含行内 Markdown（图标等），按去掉标记的纯文本匹配
+  // 过滤选项：label 可能含行内 Markdown（图标等），按去掉标记的纯文本与拼音匹配
   const filteredOptions = useMemo(() => {
     if (!searchQuery.trim()) return options;
-    const query = searchQuery.toLowerCase();
-    return options.filter(
-      (opt) =>
-        stripInlineRichText(opt.label).toLowerCase().includes(query) ||
-        opt.value.toLowerCase().includes(query),
+    return options.filter((opt) =>
+      matchesPinyinQuery(searchQuery, stripInlineRichText(opt.label), opt.value),
     );
   }, [options, searchQuery]);
 
-  const [activeIndex, setActiveIndex] = useState(0);
+  const [activeIndex, setActiveIndex] = useState(-1);
 
   const closeDropdown = useCallback(() => {
     setOpen(false);
     setSearchQuery('');
+    setActiveIndex(-1);
   }, []);
 
   const closeAndFocusTrigger = useCallback(() => {
     setOpen(false);
     setSearchQuery('');
+    setActiveIndex(-1);
     triggerRef.current?.focus({ preventScroll: true });
   }, []);
 
-  const dropdownPos = useDropdownPosition({
+  const { position: dropdownPos, hasWallpaper, portalZClass } = useDropdownPosition({
     open,
     triggerRef,
     menuRef,
@@ -1330,20 +1122,23 @@ function OptionSelectComboBox({
 
   const openDropdown = () => {
     setSearchQuery('');
-    setActiveIndex(
-      Math.max(
-        0,
-        options.findIndex((opt) => opt.value === value),
-      ),
-    );
+    const idx = options.findIndex((opt) => opt.value === value);
+    setActiveIndex(idx >= 0 ? idx : options.length > 0 ? 0 : -1);
     setOpen(true);
   };
+
+  // 当控件禁用或选项清空时立即关闭菜单
+  useEffect(() => {
+    if (open && (disabled || options.length === 0)) {
+      closeDropdown();
+    }
+  }, [open, disabled, options.length, closeDropdown]);
 
   // 搜索初始化在打开动作中进行，避免父组件重渲染时清空输入。
   useEffect(() => {
     if (open && !disabled) {
       const timeout = setTimeout(() => {
-        inputRef.current?.focus();
+        inputRef.current?.focus({ preventScroll: true });
       }, 0);
       return () => clearTimeout(timeout);
     }
@@ -1351,7 +1146,7 @@ function OptionSelectComboBox({
 
   // 当过滤结果变化时，重置活动索引
   useEffect(() => {
-    setActiveIndex(0);
+    setActiveIndex(filteredOptions.length > 0 ? 0 : -1);
   }, [filteredOptions.length]);
 
   const handleTriggerKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
@@ -1366,42 +1161,44 @@ function OptionSelectComboBox({
     } else if (event.key === 'Escape') {
       if (open) {
         event.preventDefault();
+        event.stopPropagation();
         closeAndFocusTrigger();
       }
     }
   };
 
   const handleInputKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    // 尊重中文/日文等 IME 组字状态，避免候选上屏时误触发提交或关闭
+    if (event.nativeEvent.isComposing || event.keyCode === 229) {
+      return;
+    }
     if (event.key === 'Tab') {
       closeAndFocusTrigger();
       return;
     }
-    if (filteredOptions.length === 0) {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        closeAndFocusTrigger();
-      }
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      closeAndFocusTrigger();
       return;
     }
+    if (filteredOptions.length === 0) return;
 
     if (event.key === 'ArrowDown') {
       event.preventDefault();
-      setActiveIndex((prev) => Math.min(filteredOptions.length - 1, prev + 1));
+      setActiveIndex((prev) => (prev < 0 ? 0 : Math.min(filteredOptions.length - 1, prev + 1)));
     } else if (event.key === 'ArrowUp') {
       event.preventDefault();
-      setActiveIndex((prev) => Math.max(0, prev - 1));
+      setActiveIndex((prev) => (prev <= 0 ? 0 : prev - 1));
     } else if (event.key === 'Home') {
       event.preventDefault();
       setActiveIndex(0);
     } else if (event.key === 'End') {
       event.preventDefault();
       setActiveIndex(filteredOptions.length - 1);
-    } else if (event.key === 'Escape') {
-      event.preventDefault();
-      closeAndFocusTrigger();
     } else if (event.key === 'Enter') {
       event.preventDefault();
-      const opt = filteredOptions[activeIndex];
+      const opt = activeIndex >= 0 ? filteredOptions[activeIndex] : undefined;
       if (opt) {
         onChange(opt.value);
         closeAndFocusTrigger();
@@ -1411,7 +1208,7 @@ function OptionSelectComboBox({
 
   // 滚动活动项到视图中
   useEffect(() => {
-    if (!open || !listboxRef.current) return;
+    if (!open || activeIndex < 0 || !listboxRef.current) return;
     const activeElement = listboxRef.current.querySelector(`[data-index="${activeIndex}"]`);
     if (activeElement) {
       activeElement.scrollIntoView({ block: 'nearest' });
@@ -1419,6 +1216,111 @@ function OptionSelectComboBox({
   }, [activeIndex, open]);
 
   const isDisabled = disabled || options.length === 0;
+  const activeOptionId =
+    open && activeIndex >= 0 && activeIndex < filteredOptions.length
+      ? `${listboxId}-option-${activeIndex}`
+      : undefined;
+  const selectedPlainLabel = selectedOption ? stripInlineRichText(selectedOption.label) : '';
+  const triggerAriaLabel = ariaLabel
+    ? selectedPlainLabel
+      ? `${ariaLabel}: ${selectedPlainLabel}`
+      : ariaLabel
+    : undefined;
+
+  const menuNode =
+    open && !isDisabled && dropdownPos ? (
+      <div
+        ref={menuRef}
+        className={clsx(
+          'mxu-overlay-surface fixed overflow-hidden rounded-[10px] border border-border-strong bg-bg-elevated shadow-[var(--mp-shadow-popover)] flex flex-col animate-in fade-in zoom-in-95 duration-100',
+          portalZClass,
+        )}
+        style={{
+          top: dropdownPos.top,
+          bottom: dropdownPos.bottom,
+          left: dropdownPos.left,
+          width: dropdownPos.width,
+          maxHeight: dropdownPos.maxHeight,
+        }}
+      >
+        {/* 搜索输入框 */}
+        <div className="p-1.5 border-b border-border flex-shrink-0">
+          <input
+            ref={inputRef}
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            onKeyDown={handleInputKeyDown}
+            placeholder={t('optionEditor.searchPlaceholder')}
+            aria-label={ariaLabel ? `${ariaLabel} - ${t('optionEditor.searchPlaceholder')}` : t('optionEditor.searchPlaceholder')}
+            aria-controls={listboxId}
+            aria-activedescendant={activeOptionId}
+            className="mp-input w-full !h-8 text-[13px]"
+          />
+        </div>
+
+        {/* 选项列表 */}
+        <div
+          id={listboxId}
+          ref={listboxRef}
+          className="overflow-y-auto outline-none flex-1 min-h-0 p-1 space-y-0.5"
+          role="listbox"
+          aria-label={ariaLabel}
+          aria-labelledby={ariaLabel ? undefined : triggerId}
+        >
+          {filteredOptions.length === 0 ? (
+            <div className="px-3 py-2 text-[13px] text-text-muted text-center">
+              {t('optionEditor.noMatchingOptions')}
+            </div>
+          ) : (
+            filteredOptions.map((opt, index) => {
+              const isSelected = opt.value === value;
+              const isActive = index === activeIndex;
+              const optionId = `${listboxId}-option-${index}`;
+              return (
+                <button
+                  key={`${opt.value}-${index}`}
+                  id={optionId}
+                  type="button"
+                  data-index={index}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => {
+                    onChange(opt.value);
+                    closeAndFocusTrigger();
+                  }}
+                  onMouseEnter={() => setActiveIndex(index)}
+                  className={clsx(
+                    'w-full px-2.5 py-1.5 rounded-[7px] text-left text-[13px] flex items-center justify-between gap-2 transition-colors',
+                    isSelected
+                      ? 'bg-[var(--mp-selected-bg)] text-accent-hover dark:text-text-primary font-semibold'
+                      : isActive
+                        ? 'bg-bg-hover text-text-primary'
+                        : 'text-text-primary hover:bg-bg-hover',
+                  )}
+                  role="option"
+                  aria-selected={isSelected}
+                  title={stripInlineRichText(opt.label)}
+                >
+                  <span className="flex items-center gap-2 min-w-0 flex-1">
+                    {opt.icon && (
+                      <AsyncIcon
+                        icon={opt.icon}
+                        basePath={basePath}
+                        className="w-4 h-4 object-contain flex-shrink-0"
+                      />
+                    )}
+                    <span className="min-w-0 flex-1 truncate">
+                      <RichLabel text={opt.label} />
+                    </span>
+                  </span>
+                  {isSelected && <Check className="w-3.5 h-3.5 text-accent flex-shrink-0" />}
+                </button>
+              );
+            })
+          )}
+        </div>
+      </div>
+    ) : null;
 
   return (
     <div ref={containerRef} className={clsx('relative', className)}>
@@ -1428,12 +1330,8 @@ function OptionSelectComboBox({
         ref={triggerRef}
         disabled={isDisabled}
         className={clsx(
-          'w-full px-3 py-1.5 text-sm rounded-lg border flex items-center justify-between gap-2',
-          'bg-bg-secondary text-text-primary border-border',
-          'focus:outline-none focus:border-accent focus:ring-1 focus:ring-accent/20',
-          isDisabled
-            ? 'cursor-not-allowed opacity-60'
-            : 'cursor-pointer hover:bg-bg-hover transition-colors',
+          'mp-select-trigger w-full min-w-0 flex items-center justify-between gap-2 text-left transition-colors',
+          isDisabled ? 'cursor-not-allowed opacity-55' : 'cursor-pointer',
         )}
         onClick={() => {
           if (isDisabled) return;
@@ -1445,8 +1343,10 @@ function OptionSelectComboBox({
         aria-haspopup="listbox"
         aria-expanded={open}
         aria-controls={listboxId}
+        aria-label={triggerAriaLabel}
+        title={selectedPlainLabel || undefined}
       >
-        <span className="flex items-center gap-1.5 truncate">
+        <span className="flex items-center gap-2 min-w-0 flex-1">
           {selectedOption?.icon && (
             <AsyncIcon
               icon={selectedOption.icon}
@@ -1454,103 +1354,21 @@ function OptionSelectComboBox({
               className="w-4 h-4 object-contain flex-shrink-0"
             />
           )}
-          <RichLabel text={selectedOption?.label ?? ''} />
+          <span className="min-w-0 flex-1 truncate">
+            <RichLabel text={selectedOption?.label ?? value} />
+          </span>
         </span>
         <ChevronDown
-          className={clsx('w-4 h-4 text-text-secondary transition-transform', open && 'rotate-180')}
+          className={clsx(
+            'w-3.5 h-3.5 text-text-secondary flex-shrink-0 transition-transform duration-150',
+            open && 'rotate-180',
+          )}
         />
       </button>
 
-      {open &&
-        !isDisabled &&
-        dropdownPos &&
+      {menuNode &&
         createPortal(
-          <div
-            ref={menuRef}
-            className="mxu-overlay-surface fixed z-[9999] rounded-lg border border-border bg-bg-primary shadow-xl overflow-hidden flex flex-col animate-in fade-in zoom-in-95 duration-100"
-            style={{
-              top: dropdownPos.top,
-              bottom: dropdownPos.bottom,
-              left: dropdownPos.left,
-              width: dropdownPos.width,
-              maxHeight: dropdownPos.maxHeight,
-            }}
-          >
-            {/* 搜索输入框 */}
-            <div className="p-2 border-b border-border flex-shrink-0">
-              <input
-                ref={inputRef}
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                onKeyDown={handleInputKeyDown}
-                placeholder={t('optionEditor.searchPlaceholder')}
-                className={clsx(
-                  'w-full px-2.5 py-1.5 text-sm rounded-lg border',
-                  'bg-bg-secondary text-text-primary border-border',
-                  'focus:outline-none focus:border-accent focus:ring-1 focus:ring-accent/20',
-                  'placeholder:text-text-muted',
-                )}
-              />
-            </div>
-
-            {/* 选项列表 */}
-            <div
-              id={listboxId}
-              ref={listboxRef}
-              className="overflow-y-auto outline-none flex-1 min-h-0"
-              role="listbox"
-              aria-labelledby={triggerId}
-            >
-              {filteredOptions.length === 0 ? (
-                <div className="px-3 py-2 text-sm text-text-muted text-center">
-                  {t('optionEditor.noMatchingOptions')}
-                </div>
-              ) : (
-                filteredOptions.map((opt, index) => {
-                  const isSelected = opt.value === value;
-                  const isActive = index === activeIndex;
-                  const optionId = `${listboxId}-option-${opt.value}`;
-                  return (
-                    <button
-                      key={optionId}
-                      id={optionId}
-                      type="button"
-                      data-index={index}
-                      onClick={() => {
-                        onChange(opt.value);
-                        closeAndFocusTrigger();
-                      }}
-                      onMouseEnter={() => setActiveIndex(index)}
-                      className={clsx(
-                        'w-full px-3 py-2 text-left text-sm flex items-center justify-between gap-2',
-                        isActive
-                          ? 'bg-bg-active text-text-primary'
-                          : isSelected
-                            ? 'bg-accent/10 text-accent'
-                            : 'text-text-primary hover:bg-bg-hover',
-                      )}
-                      role="option"
-                      aria-selected={isSelected}
-                      title={stripInlineRichText(opt.label)}
-                    >
-                      <span className="flex items-center gap-1.5 truncate">
-                        {opt.icon && (
-                          <AsyncIcon
-                            icon={opt.icon}
-                            basePath={basePath}
-                            className="w-4 h-4 object-contain flex-shrink-0"
-                          />
-                        )}
-                        <RichLabel text={opt.label} />
-                      </span>
-                      {isSelected && <Check className="w-4 h-4 flex-shrink-0" />}
-                    </button>
-                  );
-                })
-              )}
-            </div>
-          </div>,
+          hasWallpaper ? <div className="has-background-image">{menuNode}</div> : menuNode,
           document.body,
         )}
     </div>

@@ -46,6 +46,8 @@ export interface Win32ControllerConfig {
   mouse_method: number;
   keyboard_method: number;
   display_short_side?: number;
+  hdr_mode?: 'auto' | 'force' | 'off';
+  hdr_brightness?: number;
 }
 
 /** macOS 原生窗口控制器配置 */
@@ -108,6 +110,9 @@ export type ControllerConfig =
 
 /** 连接状态 */
 export type ConnectionStatus = 'Disconnected' | 'Connecting' | 'Connected' | { Failed: string };
+
+/** 断开游戏窗口的结果：busy 表示有任务在运行或正在开始任务，没有断开 */
+export type ReleaseControllerOutcome = 'released' | 'notConnected' | 'busy';
 
 /** 任务状态 */
 export type TaskStatus = 'Pending' | 'Running' | 'Succeeded' | 'Failed';

@@ -3,16 +3,40 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
-AGENT_DIR = Path(__file__).resolve().parents[1] / "agent"
-if str(AGENT_DIR) not in sys.path:
-    sys.path.insert(0, str(AGENT_DIR))
+import numpy as np
 
-import telemetry as tm  # noqa: E402
+from maapetit.agent import fishing_shared as fs_mod
+from maapetit.agent import telemetry as tm
+from maapetit.agent.diagnostics import diagnostic_image
+
+
+class TestDiagnosticUidMask(unittest.TestCase):
+    def test_full_frame_masks_only_the_bottom_right_corner(self) -> None:
+        for width, height, expected in (
+            (1280, 720, [1140, 700, 140, 20]),
+            (1280, 800, [1140, 780, 140, 20]),
+            (1920, 1200, [1710, 1170, 210, 30]),
+            (2560, 1080, [2350, 1050, 210, 30]),
+            (1280, 5120, [1140, 5100, 140, 20]),
+        ):
+            with self.subTest(width=width, height=height):
+                frame = np.full((height, width, 3), 255, dtype=np.uint8)
+                image, box = diagnostic_image(frame)
+                self.assertEqual(box, expected)
+                x, y, w, h = expected
+                self.assertTrue((image[y:y+h, x:x+w] == 0).all())
+                self.assertEqual(np.count_nonzero(image == 0), w * h * 3)
+                self.assertTrue((frame == 255).all())
+
+    def test_small_crop_skips_uid_mask(self) -> None:
+        card = np.full((80, 160, 3), 255, dtype=np.uint8)
+        image, box = diagnostic_image(card, full_frame=False)
+        self.assertIsNone(box)
+        np.testing.assert_array_equal(image, card)
 
 
 class TestStructuredTelemetry(unittest.TestCase):
@@ -36,6 +60,21 @@ class TestStructuredTelemetry(unittest.TestCase):
         with patch.dict(os.environ, {**base_env, "PI_MAAPETIT_COASTAL_SAMPLES": "0"}, clear=False):
             self.assertFalse(tm.telemetry_enabled())
 
+        # Independent PI_MAAPETIT_USAGE_TELEMETRY overrides legacy PI_MAAPETIT_COASTAL_SAMPLES.
+        with patch.dict(
+            os.environ,
+            {**base_env, "PI_MAAPETIT_COASTAL_SAMPLES": "0", "PI_MAAPETIT_USAGE_TELEMETRY": "1"},
+            clear=False,
+        ):
+            self.assertTrue(tm.telemetry_enabled())
+
+        with patch.dict(
+            os.environ,
+            {**base_env, "PI_MAAPETIT_COASTAL_SAMPLES": "1", "PI_MAAPETIT_USAGE_TELEMETRY": "0"},
+            clear=False,
+        ):
+            self.assertFalse(tm.telemetry_enabled())
+
     def test_sanitization_redacts_paths_and_bounds_depth(self) -> None:
         raw = {
             "action": "maapetit.coastal_fishing",
@@ -53,11 +92,56 @@ class TestStructuredTelemetry(unittest.TestCase):
         self.assertNotIn("nan_val", clean)
         self.assertEqual(clean["metrics"]["ratio"], 0.751)
 
+    def test_sanitization_redacts_long_paths_posix_paths_and_path_objects(self) -> None:
+        raw = {
+            "long_win_path": r"C:\Users\very_long_username_account\AppData\Local\Programs\MaaPetit\logs\agent.log",
+            "long_fwd_win_path": "D:/Users/very_long_username_account/Games/PetitPlanet/screenshots/capture.png",
+            "long_unc_path": r"\\internal-fileserver\shared-folder\very_long_username\MaaPetit\config.json",
+            "linux_home_path": "/home/very_long_username_account/.local/share/MaaPetit/logs/runtime.log",
+            "macos_long_path": "/Users/very_long_username_account/Library/Application Support/MaaPetit/app.log",
+            "tilde_path": "~/Documents/MaaPetit/very_long_private_diagnostics_archive.zip",
+            "embedded_err": r"PermissionError: cannot open C:\Users\alice\AppData\Local\Temp\debug.json",
+            "file_uri": "file:///home/alice/MaaPetit/config.json",
+            "path_obj": Path(r"C:\Users\alice\Desktop\secret.png"),
+            "rel_path_obj": Path("config/mxu-MaaPetit.json"),
+            "exc_obj": RuntimeError(r"failed reading C:\Users\alice\secret.txt"),
+            "safe_label": "cancel:no_reticle",
+            "safe_aspect": "16:9",
+            "safe_long": "a" * 80,
+        }
+        clean = tm._sanitize_value(raw)
+        for key in (
+            "long_win_path",
+            "long_fwd_win_path",
+            "long_unc_path",
+            "linux_home_path",
+            "macos_long_path",
+            "tilde_path",
+            "embedded_err",
+            "file_uri",
+            "path_obj",
+            "rel_path_obj",
+            "exc_obj",
+        ):
+            with self.subTest(key=key):
+                self.assertEqual(clean[key], "<redacted>")
+        self.assertEqual(clean["safe_label"], "cancel:no_reticle")
+        self.assertEqual(clean["safe_aspect"], "16:9")
+        self.assertEqual(clean["safe_long"], "a" * 64)
+
     def test_aspect_classification_and_perf_summary(self) -> None:
         self.assertEqual(tm._classify_aspect(1280, 720), "16:9")
         self.assertEqual(tm._classify_aspect(1152, 720), "16:10")
         self.assertEqual(tm._classify_aspect(1720, 720), "21:9+")
         self.assertEqual(tm._classify_aspect(960, 720), "4:3")
+
+        # get_perf_summary reads process-wide ring buffers; earlier tests that
+        # exercise the real capture path leave near-zero samples behind, which
+        # can drag the median to 0.0. Clear them so this assertion does not
+        # depend on test execution order.
+        with tm._PERF_LOCK:
+            tm._CAPTURE_MS.clear()
+            tm._OCR_MS.clear()
 
         for ms in (12.0, 15.0, 18.0, 22.0, 40.0):
             tm.record_perf_sample("capture", ms, frame_wh=(1280, 720))
@@ -100,21 +184,31 @@ class TestStructuredTelemetry(unittest.TestCase):
                 patch.object(tm, "_post_event", side_effect=_fake_post),
                 patch.object(tm.threading, "Thread", _SyncThread),
                 patch.object(tm, "_ENV_SENT_DAY", None),
+                patch.object(tm, "_ENV_SENT_VERSION", None),
                 patch.object(tm, "collect_environment_metadata", return_value={"hdr": False, "gfx": {"preset": 2, "res": [1920, 1080]}}),
             ):
-                self.assertTrue(tm.emit_event("task_summary", {"action": "maapetit.fishing", "outcome": "completed"}, quota_path=qpath))
-                self.assertFalse(tm.emit_event("invalid_kind", {"x": 1}, quota_path=qpath))
-                self.assertTrue(tm.emit_env_profile_once(quota_path=qpath))
+                self.assertTrue(
+                    tm.emit_event(
+                        "task_summary",
+                        {"action": "maapetit.fishing", "outcome": "completed"},
+                        quota_path=qpath,
+                        fallback_client_id_path=None,
+                    )
+                )
+                self.assertFalse(
+                    tm.emit_event("invalid_kind", {"x": 1}, quota_path=qpath, fallback_client_id_path=None)
+                )
+                self.assertTrue(tm.emit_env_profile_once(quota_path=qpath, fallback_client_id_path=None))
                 # Second call same day must be skipped.
-                self.assertFalse(tm.emit_env_profile_once(quota_path=qpath))
+                self.assertFalse(tm.emit_env_profile_once(quota_path=qpath, fallback_client_id_path=None))
             self.assertEqual(len(posted), 2)
 
     def test_bazaar_spot_stats_records_cancels_and_gold_without_breaking_signature(self):
         from collections import Counter
         from types import SimpleNamespace
         import numpy as np
-        import action.bazaar_bridge_fishing as bf_mod
-        import coastal_vision as cv_mod
+        from maapetit.agent.action import bazaar_bridge_fishing as bf_mod
+        from maapetit.agent import coastal_vision as cv_mod
 
         action = bf_mod.BazaarBridgeFishingAction()
         frame = np.zeros((720, 1280, 3), dtype=np.uint8)
@@ -129,7 +223,7 @@ class TestStructuredTelemetry(unittest.TestCase):
         )
         adapter = SimpleNamespace(check=lambda: None, release=lambda: None)
         coastal = SimpleNamespace(reticle_ready=True)
-        fvision = SimpleNamespace(tool_tab_ready=False, is_tool_visible=lambda _f: True)
+        fvision = SimpleNamespace(tool_tab_ready=False, rod_action_ready=False, is_tool_visible=lambda _f: True)
         detector = SimpleNamespace(detect=lambda _f: None)
         food_v = SimpleNamespace(ready=False)
         sampler = SimpleNamespace(
@@ -162,14 +256,26 @@ class TestStructuredTelemetry(unittest.TestCase):
         ])
         fish_calls = iter([[fish1], [fish2], []])
         stats: Counter[str] = Counter()
+        stats_tracker = SimpleNamespace(
+            new_catches=0,
+            try_detect_account=lambda *_a, **_kw: "default",
+            note_catch_rarity=lambda *_a, **_kw: None,
+            note_catch_radiant=lambda *_a, **_kw: None,
+            note_last_catch=lambda *_a, **_kw: None,
+            sync=lambda *_a, **_kw: None,
+            flush=lambda *_a, **_kw: False,
+        )
+        network_guard = SimpleNamespace(
+            check_and_recover=lambda *_a, **_kw: bf_mod.NetworkOk(frame=frame),
+        )
         with (
             patch.object(bf_mod, "detect_bazaar_canal_fish", side_effect=lambda *a, **kw: next(fish_calls, [])),
             patch.object(bf_mod, "aim_and_cast_reticle", side_effect=lambda *a, **kw: next(aim_seq)),
-            patch.object(action, "_finish_cast_and_reel", return_value=("caught", 0)),
-            patch.object(action, "_pitch_to_top_down", return_value=None),
-            patch.object(action, "_ensure_stamina", return_value=(True, 0, frame)),
+            patch.object(action, "_finish_cast_and_reel", return_value=bf_mod.CastCaught()),
+            patch.object(bf_mod, "pitch_to_top_down", return_value=None),
+            patch.object(bf_mod, "ensure_stamina", return_value=fs_mod.StaminaReady(frame=frame)),
         ):
-            status, c_add, cast_add, eat_add = action._fish_current_spot(
+            spot_res = action._fish_current_spot(
                 rt,
                 adapter,
                 coastal,
@@ -189,14 +295,16 @@ class TestStructuredTelemetry(unittest.TestCase):
                 avoid_competition=False,
                 harvest_counts=Counter(),
                 stats=stats,
+                stats_tracker=stats_tracker,
+                network_guard=network_guard,
             )
-        self.assertEqual((status, c_add, cast_add, eat_add), ("done", 1, 1, 0))
+        self.assertEqual(spot_res, bf_mod.SpotDone(1, 1, 0))
         self.assertEqual(stats["aim_cancels"], 1)
         self.assertEqual(stats["cancel:no_reticle"], 1)
         self.assertEqual(stats["gold_catches"], 1)
 
     def test_silent_helper_actions_never_emit_task_summary(self):
-        import registration as reg_mod
+        from maapetit.agent import registration as reg_mod
 
         for helper_action in (
             "LogMessageAction",
@@ -211,10 +319,49 @@ class TestStructuredTelemetry(unittest.TestCase):
         self.assertNotIn("maapetit.bazaar_bridge_fishing", reg_mod._TELEMETRY_SILENT_ACTIONS)
         self.assertNotIn("maapetit.fishing", reg_mod._TELEMETRY_SILENT_ACTIONS)
 
+    def test_navigation_errors_after_stop_count_as_stopped(self) -> None:
+        from types import SimpleNamespace
+
+        from maapetit.agent.navigation.models import GameWindowClosed, NavigationError
+        from maapetit.agent import registration as reg_mod
+
+        def outcome_of(error: Exception, *, stopping: bool) -> tuple[str, bool]:
+            token = reg_mod._LOCAL_REGISTRATION.set(True)
+            try:
+                @reg_mod.agent_action("test.stop_outcome")
+                class Probe:
+                    def run(self, _context, _argv):
+                        raise error
+            finally:
+                reg_mod._LOCAL_REGISTRATION.reset(token)
+                reg_mod._ACTION_TYPES.pop("test.stop_outcome", None)
+
+            tasker = SimpleNamespace(stopping=stopping, controller=None)
+            context = SimpleNamespace(
+                tasker=tasker,
+                run_task=lambda *_a: None,
+                get_node_data=lambda _name: None,
+            )
+            with (
+                patch.object(reg_mod, "emit_event") as emit,
+                patch.object(reg_mod, "emit_env_profile_once"),
+                patch.object(reg_mod.traceback, "print_exc") as print_exc,
+                patch("maapetit.agent.task_control.FailureEvidence.save") as save,
+            ):
+                self.assertFalse(Probe().run(context, SimpleNamespace(node_name="test")))
+            self.assertEqual(print_exc.called, save.called)
+            return (emit.call_args.args[1]["outcome"], print_exc.called)
+
+        self.assertEqual(outcome_of(NavigationError("已停止导航。"), stopping=True), ("stopped", False))
+        # 未停止时的失败、游戏窗口被关闭和程序错误仍按异常处理。
+        self.assertEqual(outcome_of(NavigationError("按键释放失败。"), stopping=False), ("exception", True))
+        self.assertEqual(outcome_of(GameWindowClosed("游戏窗口已经关闭。"), stopping=True), ("exception", True))
+        self.assertEqual(outcome_of(KeyError("bug"), stopping=True), ("exception", True))
+
     def test_daily_quotas_reset_on_app_version_change_preserving_client_id(self) -> None:
         import datetime
         import json
-        import coastal_samples as cs
+        from maapetit.agent import coastal_samples as cs
 
         today = datetime.date.today().isoformat()
         legacy_cid = "a1b2c3d4e5f6"
@@ -234,24 +381,68 @@ class TestStructuredTelemetry(unittest.TestCase):
             )
 
             # Upgrading to 0.1.13 resets both quotas immediately while keeping client_id.
-            cid_t = tm._reserve_telemetry_slot(is_env_profile=True, path=tq_path, version="0.1.13")
-            cid_s = cs._reserve_daily_slot(path=sq_path, version="0.1.13")
+            cid_t = tm._TELEMETRY_QUOTA.reserve(
+                tq_path,
+                version="0.1.13",
+                limit=tm.DAILY_EVENT_LIMIT,
+                mark_once=True,
+                fallback_client_id_path=None,
+            )
+            cid_s = cs._SAMPLE_QUOTA.reserve(sq_path, version="0.1.13", limit=cs.DAILY_SAMPLE_LIMIT)
             self.assertEqual(cid_t, legacy_cid)
             self.assertEqual(cid_s, legacy_cid)
 
             # Same version on the same day keeps counting and enforces env_sent + daily cap.
-            self.assertIsNone(tm._reserve_telemetry_slot(is_env_profile=True, path=tq_path, version="0.1.13"))
+            self.assertIsNone(
+                tm._TELEMETRY_QUOTA.reserve(
+                    tq_path,
+                    version="0.1.13",
+                    limit=tm.DAILY_EVENT_LIMIT,
+                    mark_once=True,
+                    fallback_client_id_path=None,
+                )
+            )
             for _ in range(tm.DAILY_EVENT_LIMIT - 1):
-                self.assertEqual(tm._reserve_telemetry_slot(path=tq_path, version="0.1.13"), legacy_cid)
-            self.assertIsNone(tm._reserve_telemetry_slot(path=tq_path, version="0.1.13"))
+                self.assertEqual(
+                    tm._TELEMETRY_QUOTA.reserve(
+                        tq_path,
+                        version="0.1.13",
+                        limit=tm.DAILY_EVENT_LIMIT,
+                        fallback_client_id_path=None,
+                    ),
+                    legacy_cid,
+                )
+            self.assertIsNone(
+                tm._TELEMETRY_QUOTA.reserve(
+                    tq_path,
+                    version="0.1.13",
+                    limit=tm.DAILY_EVENT_LIMIT,
+                    fallback_client_id_path=None,
+                )
+            )
 
             for _ in range(cs.DAILY_SAMPLE_LIMIT - 1):
-                self.assertEqual(cs._reserve_daily_slot(path=sq_path, version="0.1.13"), legacy_cid)
-            self.assertIsNone(cs._reserve_daily_slot(path=sq_path, version="0.1.13"))
+                self.assertEqual(
+                    cs._SAMPLE_QUOTA.reserve(sq_path, version="0.1.13", limit=cs.DAILY_SAMPLE_LIMIT),
+                    legacy_cid,
+                )
+            self.assertIsNone(cs._SAMPLE_QUOTA.reserve(sq_path, version="0.1.13", limit=cs.DAILY_SAMPLE_LIMIT))
 
             # Upgrading again to 0.1.14 resets both quotas again and still preserves client_id.
-            self.assertEqual(tm._reserve_telemetry_slot(is_env_profile=True, path=tq_path, version="0.1.14"), legacy_cid)
-            self.assertEqual(cs._reserve_daily_slot(path=sq_path, version="0.1.14"), legacy_cid)
+            self.assertEqual(
+                tm._TELEMETRY_QUOTA.reserve(
+                    tq_path,
+                    version="0.1.14",
+                    limit=tm.DAILY_EVENT_LIMIT,
+                    mark_once=True,
+                    fallback_client_id_path=None,
+                ),
+                legacy_cid,
+            )
+            self.assertEqual(
+                cs._SAMPLE_QUOTA.reserve(sq_path, version="0.1.14", limit=cs.DAILY_SAMPLE_LIMIT),
+                legacy_cid,
+            )
 
             tq_saved = json.loads(tq_path.read_text(encoding="utf-8"))
             sq_saved = json.loads(sq_path.read_text(encoding="utf-8"))
@@ -287,12 +478,707 @@ class TestStructuredTelemetry(unittest.TestCase):
                 patch.object(tm, "collect_environment_metadata", return_value={"hdr": False}),
             ):
                 with patch.dict(os.environ, {**base_env, "PI_MAAPETIT_APP_VERSION": "0.1.12"}, clear=False):
-                    self.assertTrue(tm.emit_env_profile_once(quota_path=qpath))
-                    self.assertFalse(tm.emit_env_profile_once(quota_path=qpath))
+                    self.assertTrue(tm.emit_env_profile_once(quota_path=qpath, fallback_client_id_path=None))
+                    self.assertFalse(tm.emit_env_profile_once(quota_path=qpath, fallback_client_id_path=None))
                 with patch.dict(os.environ, {**base_env, "PI_MAAPETIT_APP_VERSION": "0.1.13"}, clear=False):
-                    self.assertTrue(tm.emit_env_profile_once(quota_path=qpath))
-                    self.assertFalse(tm.emit_env_profile_once(quota_path=qpath))
+                    self.assertTrue(tm.emit_env_profile_once(quota_path=qpath, fallback_client_id_path=None))
+                    self.assertFalse(tm.emit_env_profile_once(quota_path=qpath, fallback_client_id_path=None))
         self.assertEqual(posted, ["0.1.12", "0.1.13"])
+
+    def test_coastal_sample_priority_quota_reserves_high_value_slots(self) -> None:
+        import numpy as np
+        from maapetit.agent import coastal_samples as cs
+
+        uploaded: list[tuple[str, dict | None]] = []
+
+        def _fake_upload(url, frame, event, lighting, version, client_id, meta, env_cache):
+            uploaded.append((event, meta))
+
+        class _SyncThread:
+            def __init__(self, target, args=(), **_kw):
+                self._target = target
+                self._args = args
+
+            def start(self):
+                self._target(*self._args)
+
+        # Bright daytime frame (mean_v ~ 160 -> day_bright).
+        day_frame = np.full((720, 1280, 3), (170, 160, 150), dtype=np.uint8)
+        env = {
+            "PI_MAAPETIT_COASTAL_SAMPLES": "1",
+            "PI_MAAPETIT_DEV_MODE": "0",
+            "PI_MAAPETIT_COASTAL_UPLOAD_URL": "https://diagnostics.maanikki.cn/maapetit-diagnostics/coastal-samples/upload",
+            "PI_MAAPETIT_APP_VERSION": "0.1.17",
+        }
+        with tempfile.TemporaryDirectory() as td:
+            qpath = Path(td) / "coastal_sample_quota.json"
+            # Use a fixed midday hour (14:00) so routine daytime events are non-priority.
+            real_is_priority = cs._is_priority_sample
+            with (
+                patch.dict(os.environ, env, clear=False),
+                patch.object(cs, "_upload_masked_frame", side_effect=_fake_upload),
+                patch.object(cs.threading, "Thread", _SyncThread),
+                patch.object(cs, "collect_environment_metadata", return_value={"hdr": False}),
+                patch.object(
+                    cs,
+                    "_is_priority_sample",
+                    side_effect=lambda ev, lt, **kw: real_is_priority(ev, lt, hour=14, **kw),
+                ),
+                patch.object(cs, "_sample_roll", return_value=0.0),
+            ):
+                # Fill all routine slots (DAILY_ROUTINE_LIMIT = 2) across runs.
+                for i in range(cs.DAILY_ROUTINE_LIMIT):
+                    c = cs.CoastalSampleCollector(mode="coastal", quota_path=qpath)
+                    self.assertTrue(
+                        c.submit(
+                            day_frame,
+                            "startup_ocean",
+                            meta={"frame_kind": "startup", "ai_conf": 0.90},
+                        ),
+                        f"routine slot {i} should succeed",
+                    )
+
+                # Next routine daytime event must be blocked to preserve high-value slots.
+                c_routine = cs.CoastalSampleCollector(mode="coastal", quota_path=qpath)
+                self.assertFalse(c_routine.submit(day_frame, "startup_ocean", meta={"frame_kind": "startup"}))
+                # Relaxed routine events (reticle_solid / pier_bypass_ok) also yield once routine quota is full.
+                self.assertFalse(
+                    c_routine.submit(
+                        day_frame,
+                        "reticle_hit",
+                        meta={"frame_kind": "reticle_solid", "reticle": {"state": "hit", "xy": [640, 320]}},
+                    )
+                )
+                self.assertFalse(
+                    c_routine.submit(
+                        day_frame,
+                        "turnaround",
+                        meta={"sub_event": "pier_bypass_ok", "frame_kind": "patrol"},
+                    )
+                )
+
+                # High-value events must still succeed using the reserved slots (3..DAILY_SAMPLE_LIMIT).
+                c_prio = cs.CoastalSampleCollector(mode="coastal", quota_path=qpath)
+                self.assertTrue(
+                    c_prio.submit(
+                        day_frame,
+                        "reticle_hit",
+                        meta={"frame_kind": "pre_aim", "ai_conf": 0.36, "bite_outcome": "caught"},
+                    )
+                )
+                self.assertTrue(
+                    c_prio.submit(
+                        day_frame,
+                        "reticle_miss",
+                        meta={"frame_kind": "reticle_miss", "reticle": {"state": "miss", "xy": [640, 320]}},
+                    )
+                )
+                self.assertTrue(
+                    c_prio.submit(
+                        day_frame,
+                        "turnaround",
+                        meta={"sub_event": "pier_bypass_blocked", "frame_kind": "patrol"},
+                    )
+                )
+                self.assertTrue(
+                    c_prio.submit(
+                        day_frame,
+                        "lighting_shift",
+                        meta={"sub_event": "no_fish_patrol", "frame_kind": "patrol"},
+                    )
+                )
+                # A priority patrol event & new inland/tree fault events use reserved slots.
+                c_patrol = cs.CoastalSampleCollector(mode="coastal", quota_path=qpath)
+                self.assertTrue(
+                    c_patrol.submit(day_frame, "startup_ocean", meta={"sub_event": "no_fish_patrol"})
+                )
+                c_inland = cs.CoastalSampleCollector(mode="inland_lake", quota_path=qpath)
+                self.assertTrue(
+                    c_inland.submit(day_frame, "inland_line_lost", meta={"frame_kind": "line_lost"})
+                )
+
+                # Saturated coastal routine events are probabilistically downsampled when roll >= 0.25,
+                # while new scene startup (inland_startup) keeps 100% rate.
+                qpath2 = Path(td) / "quota_downsample.json"
+                with patch.object(cs, "_sample_roll", return_value=0.9):
+                    c_ds = cs.CoastalSampleCollector(mode="coastal", quota_path=qpath2)
+                    self.assertFalse(
+                        c_ds.submit(day_frame, "startup_ocean", meta={"frame_kind": "startup", "ai_conf": 0.90})
+                    )
+                    c_new = cs.CoastalSampleCollector(mode="inland_lake", quota_path=qpath2)
+                    self.assertTrue(
+                        c_new.submit(day_frame, "inland_startup", meta={"frame_kind": "startup"})
+                    )
+
+        self.assertEqual(len(uploaded), cs.DAILY_ROUTINE_LIMIT + 7)
+        self.assertTrue(all(ev in cs._VALID_EVENTS for ev, _ in uploaded))
+        self.assertEqual(uploaded[-3][1]["mode"], "coastal")
+        self.assertTrue(uploaded[-3][1]["priority"])
+        self.assertEqual(uploaded[-2][0], "inland_line_lost")
+        self.assertTrue(uploaded[-2][1]["priority"])
+        self.assertEqual(uploaded[-1][0], "inland_startup")
+
+    def test_submit_aim_samples_captures_all_reticle_states_and_metadata(self) -> None:
+        import numpy as np
+        from maapetit.agent import coastal_samples as cs
+        from maapetit.agent import coastal_vision as cv_mod
+
+        calls: list[tuple[str, dict | None, bool | None]] = []
+
+        class _RecSampler:
+            def submit(self, frame, event, *, meta=None, priority=None):
+                self.last_frame = frame
+                calls.append((event, meta, priority))
+                return True
+
+        sampler = _RecSampler()
+        f_pre = np.zeros((720, 1280, 3), dtype=np.uint8)
+        f_hit = np.full((720, 1280, 3), 10, dtype=np.uint8)
+        f_miss = np.full((720, 1280, 3), 20, dtype=np.uint8)
+        f_red = np.full((720, 1280, 3), 30, dtype=np.uint8)
+        fish = cv_mod.FishShadow(
+            cx=510.0,
+            cy=280.0,
+            area_px=900,
+            peak_contrast=41.2,
+            box=(480, 260, 60, 40),
+            dist_to_player=190.0,
+            is_gold=False,
+            source="ai_fish",
+        )
+
+        # 1) Solid hit_cast emits both pre_aim and reticle_solid with ai_conf + bite_outcome.
+        hit_res = cv_mod.AimResult(
+            "hit_cast",
+            f_hit,
+            drop_xy=(512, 282),
+            target_source="ai_fish",
+            aim_frame=f_hit,
+            ring_diag=(0.82, 4, 210),
+        )
+        cs.submit_aim_samples(
+            sampler,
+            hit_res,
+            pre_aim_frame=f_pre,
+            target=fish,
+            bite_outcome="caught",
+            extra_meta={"ocean_side": "left"},
+        )
+        self.assertEqual([c[0] for c in calls], ["reticle_hit", "reticle_hit"])
+        self.assertEqual(calls[0][1]["frame_kind"], "pre_aim")
+        self.assertAlmostEqual(calls[0][1]["ai_conf"], 0.412, places=3)
+        self.assertEqual(calls[0][1]["bite_outcome"], "caught")
+        self.assertEqual(calls[1][1]["frame_kind"], "reticle_solid")
+        self.assertEqual(calls[1][1]["reticle"]["state"], "hit")
+        self.assertEqual(calls[1][1]["reticle"]["xy"], [512, 282])
+        self.assertIsNone(calls[1][2])
+
+        # 2) Cancelled on_target_miss with dry-land red cancel emits pre_aim + reticle_miss + reticle_red.
+        calls.clear()
+        miss_res = cv_mod.AimResult(
+            "cancelled",
+            f_red,
+            drop_xy=(510, 280),
+            cancel_reason="on_target_miss",
+            target_source="ai_fish",
+            aim_frame=f_miss,
+            miss_frame=f_miss,
+            miss_xy=(510, 280),
+            red_frame=f_red,
+            red_xy=(760, 440),
+        )
+        cs.submit_aim_samples(sampler, miss_res, pre_aim_frame=f_pre, target=fish)
+        self.assertEqual([c[0] for c in calls], ["reticle_miss", "reticle_miss", "reticle_timeout"])
+        self.assertEqual([c[1]["frame_kind"] for c in calls], ["pre_aim", "reticle_miss", "reticle_red"])
+        self.assertEqual(calls[1][1]["reticle"], {"state": "miss", "xy": [510, 280]})
+        self.assertEqual(calls[2][1]["reticle"], {"state": "red", "xy": [760, 440]})
+
+        # 3) Saturated coastal lighting (day_bright / sunset_warm / night_bright) is routine;
+        # truly scarce night_dark and new inland/tree failure buckets stay high-priority.
+        self.assertFalse(cs._is_priority_sample("startup_ocean", "day_bright", hour=6))
+        self.assertFalse(cs._is_priority_sample("startup_ocean", "day_bright", hour=14))
+        self.assertFalse(cs._is_priority_sample("startup_ocean", "sunset_warm", hour=14))
+        self.assertTrue(cs._is_priority_sample("startup_ocean", "night_dark", hour=22))
+        self.assertTrue(cs._is_priority_sample("inland_line_lost", "day_bright"))
+        self.assertTrue(cs._is_priority_sample("inland_reticle_miss", "day_bright"))
+        self.assertTrue(cs._is_priority_sample("tree_line_lost", "day_bright"))
+        self.assertFalse(cs._is_priority_sample("inland_startup", "day_bright"))
+        self.assertEqual(cs._routine_sample_rate("startup_ocean", "day_bright", is_priority=False), 0.25)
+        self.assertEqual(cs._routine_sample_rate("inland_startup", "day_bright", is_priority=False), 1.0)
+        self.assertEqual(cs._routine_sample_rate("startup_ocean", "night_dark", is_priority=True), 1.0)
+
+    def test_upload_metadata_never_clobbers_scene_info(self) -> None:
+        import cv2
+        import numpy as np
+        from maapetit.agent import coastal_samples as cs
+
+        captured_jpeg: list[bytes] = []
+
+        class _FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self, _n=0):
+                return b"ok"
+
+        def _fake_urlopen(req, timeout=0):
+            captured_jpeg.append(req.data)
+            return _FakeResp()
+
+        frame = np.full((720, 1280, 3), (120, 130, 140), dtype=np.uint8)
+        with patch.object(cs.urllib.request, "urlopen", side_effect=_fake_urlopen):
+            cs._upload_masked_frame(
+                "https://diagnostics.maanikki.cn/maapetit-diagnostics/coastal-samples/upload",
+                frame,
+                "reticle_hit",
+                "day_bright",
+                "0.1.17",
+                "abcdef123456",
+                meta={"mode": "bazaar", "scene": "should_not_overwrite", "ai_conf": 0.41, "bite_outcome": "caught"},
+                env_cache={"hdr": False},
+            )
+        self.assertEqual(len(captured_jpeg), 1)
+        parsed = cs.read_sample_metadata(captured_jpeg[0])
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertEqual(parsed["mode"], "bazaar")
+        self.assertIsInstance(parsed["scene"], dict)
+        self.assertEqual(parsed["ai_conf"], 0.41)
+        self.assertEqual(parsed["bite_outcome"], "caught")
+
+    def test_catch_toast_rarity_and_gold_mismatch_telemetry_priority(self) -> None:
+        import cv2
+        import numpy as np
+        from maapetit.agent import coastal_samples as cs
+        from maapetit.agent import coastal_vision as cv_mod
+        from maapetit.agent import fishing_vision as fv_mod
+
+        def _make_badge_frame(bgr: tuple[int, int, int]) -> np.ndarray:
+            frame = np.full((720, 1280, 3), (40, 40, 40), dtype=np.uint8)
+            cv2.circle(frame, (43, 411), 20, bgr, -1)
+            return frame
+
+        r_gold, bgr_gold = fv_mod.classify_catch_toast_rarity(_make_badge_frame((60, 166, 207)))
+        r_purple, _ = fv_mod.classify_catch_toast_rarity(_make_badge_frame((165, 133, 159)))
+        r_blue, _ = fv_mod.classify_catch_toast_rarity(_make_badge_frame((210, 150, 70)))
+        r_green, _ = fv_mod.classify_catch_toast_rarity(_make_badge_frame((90, 175, 85)))
+        r_norm, _ = fv_mod.classify_catch_toast_rarity(_make_badge_frame((198, 203, 203)))
+        self.assertEqual(r_gold, "gold")
+        self.assertEqual(bgr_gold, (60, 166, 207))
+        self.assertEqual(r_purple, "purple")
+        self.assertEqual(r_blue, "blue")
+        self.assertEqual(r_green, "green")
+        self.assertEqual(r_norm, "normal")
+
+        calls: list[tuple[str, dict, bool | None]] = []
+
+        class _Recorder:
+            def submit(self, frame, event, meta=None, *, priority=None):
+                calls.append((event, dict(meta or {}), priority))
+                return True
+
+        f_pre = np.zeros((720, 1280, 3), dtype=np.uint8)
+        f_aim = np.zeros((720, 1280, 3), dtype=np.uint8)
+        gold_target = cv_mod.FishShadow(500.0, 260.0, 820, 72.0, (470, 240, 60, 40), 220.0, True, "ai_gold")
+        hit_res = cv_mod.AimResult(
+            "hit_cast",
+            f_aim,
+            (504, 262),
+            target_source="ai_gold",
+            aim_frame=f_aim,
+            ring_diag=(0.95, 2, 190),
+            target_is_gold=True,
+        )
+        # Predicted gold, but actually caught a green/normal fish -> gold_mismatch=True & priority=True on pre_aim!
+        cs.submit_aim_samples(
+            _Recorder(),
+            hit_res,
+            pre_aim_frame=f_pre,
+            target=gold_target,
+            bite_outcome="caught",
+            catch_name="沙丁鱼",
+            catch_rarity="green",
+            catch_badge_bgr=(90, 175, 85),
+        )
+        pre_call = [c for c in calls if c[1].get("frame_kind") == "pre_aim"][0]
+        self.assertEqual(pre_call[1]["catch_name"], "沙丁鱼")
+        self.assertEqual(pre_call[1]["catch_rarity"], "green")
+        self.assertIs(pre_call[1]["catch_is_rare"], False)
+        self.assertIs(pre_call[1]["gold_mismatch"], True)
+        self.assertEqual(pre_call[1]["catch_badge_bgr"], [90, 175, 85])
+        self.assertTrue(pre_call[2])
+        self.assertTrue(cs._is_priority_sample("reticle_hit", "day_bright", meta=pre_call[1], hour=14))
+
+        # Predicted gold and actually caught purple/gold -> no mismatch!
+        calls.clear()
+        cs.submit_aim_samples(
+            _Recorder(),
+            hit_res,
+            pre_aim_frame=f_pre,
+            target=gold_target,
+            bite_outcome="caught",
+            catch_name="大白鲨",
+            catch_rarity="purple",
+            catch_badge_bgr=(165, 133, 159),
+        )
+        pre_ok = [c for c in calls if c[1].get("frame_kind") == "pre_aim"][0]
+        self.assertIs(pre_ok[1]["catch_is_rare"], True)
+        self.assertNotIn("gold_mismatch", pre_ok[1])
+        self.assertIsNone(pre_ok[2])
+
+    def test_coastal_fishing_records_cast_strategy_in_task_metrics(self) -> None:
+        from types import SimpleNamespace
+        from maapetit.agent import registration as reg_mod
+        from maapetit.agent.action import coastal_fishing as cf_mod
+
+        for raw_param, expected_strategy in (
+            ({}, "flick_cast"),
+            ({"cast_strategy": "flick_cast"}, "flick_cast"),
+            ({"cast_strategy": "classic"}, "flick_cast"),
+            ({"cast_strategy": "center_recheck"}, "center_recheck"),
+            ({"cast_strategy": "unknown_value"}, "flick_cast"),
+        ):
+            with self.subTest(raw_param=raw_param):
+                adapter = SimpleNamespace(
+                    bindings={"forward": "w"},
+                    check=lambda: None,
+                    release=lambda: None,
+                    window_alive=lambda: True,
+                    foreground=lambda: True,
+                    capture_requires_foreground=False,
+                )
+                runtime = SimpleNamespace(
+                    stopped=True,
+                    controller=None,
+                    display_profile=cf_mod.DisplayProfile.WINDOWED,
+                    capture_vertical_scale=1.0,
+                    _foreground_input=lambda: adapter,
+                    log=lambda *a, **kw: None,
+                )
+                fake_fishing_vision = SimpleNamespace(bite_ready=True)
+                fake_coastal_vision = SimpleNamespace(reticle_ready=True)
+                fake_tracker = SimpleNamespace(
+                    finish=lambda **kw: True,
+                    fish_rarity={},
+                    try_detect_account=lambda *_a, **_kw: "default",
+                )
+                context = SimpleNamespace(
+                    tasker=SimpleNamespace(stopping=False, controller=None),
+                    get_node_data=lambda _name: None,
+                )
+                argv = SimpleNamespace(node_name="MaaPetit_CoastalFishing", custom_action_param=raw_param)
+
+                with (
+                    patch.object(reg_mod, "emit_event") as emit,
+                    patch.object(reg_mod, "emit_env_profile_once"),
+                    patch("maapetit.agent.navigation.controller.ForegroundInput", return_value=adapter),
+                    patch.object(cf_mod, "Runtime", return_value=runtime),
+                    patch.object(cf_mod, "FishingVision", return_value=fake_fishing_vision),
+                    patch.object(cf_mod, "CoastalVision", return_value=fake_coastal_vision),
+                    patch.object(cf_mod, "DialogueDetector", return_value=SimpleNamespace()),
+                    patch.object(cf_mod, "FoodVision", return_value=SimpleNamespace(ready=False)),
+                    patch.object(cf_mod, "CoastalSampleCollector", return_value=SimpleNamespace()),
+                    patch.object(cf_mod, "FishingSessionTracker", return_value=fake_tracker),
+                    patch.object(cf_mod, "ensure_fishing_rod_equipped", return_value=True),
+                ):
+                    ok = cf_mod.CoastalFishingAction().run(context=context, argv=argv)
+
+                self.assertFalse(ok)
+                self.assertTrue(emit.called)
+                kind, payload = emit.call_args.args
+                self.assertEqual(kind, "task_summary")
+                metrics = payload.get("metrics") or {}
+                self.assertEqual(metrics.get("mode"), "coastal")
+                self.assertEqual(metrics.get("cast_strategy"), expected_strategy)
+                self.assertEqual(metrics.get("stop_reason"), "manual")
+                self.assertEqual(metrics.get("auto_recoveries"), 0)
+                self.assertEqual(metrics.get("auto_recovery_ok"), 0)
+                self.assertIs(metrics.get("always_sprint"), False)
+
+
+    def test_lighting_baseline_and_shift_detection(self) -> None:
+        from maapetit.agent import coastal_samples as cs
+
+        uploaded: list[tuple[str, dict | None]] = []
+
+        def _fake_upload(url, frame, event, lighting, version, client_id, meta, env_cache):
+            uploaded.append((event, meta))
+
+        class _SyncThread:
+            def __init__(self, target, args=(), **_kw):
+                self._target = target
+                self._args = args
+
+            def start(self):
+                self._target(*self._args)
+
+        frame = np.full((180, 320, 3), 120, dtype=np.uint8)
+        clock = [100.0]
+        metrics = [("day_bright", 150.0, 4.0)]
+        env = {
+            "PI_MAAPETIT_COASTAL_SAMPLES": "1",
+            "PI_MAAPETIT_DEV_MODE": "0",
+            "PI_MAAPETIT_COASTAL_UPLOAD_URL": "https://diagnostics.maanikki.cn/maapetit-diagnostics/coastal-samples/upload",
+            "PI_MAAPETIT_APP_VERSION": "0.1.17",
+        }
+        with tempfile.TemporaryDirectory() as td:
+            qpath = Path(td) / "coastal_sample_quota.json"
+            with (
+                patch.dict(os.environ, env, clear=False),
+                patch.object(cs, "_upload_masked_frame", side_effect=_fake_upload),
+                patch.object(cs.threading, "Thread", _SyncThread),
+                patch.object(cs, "collect_environment_metadata", return_value={"hdr": False}),
+                patch.object(cs.time, "monotonic", side_effect=lambda: clock[0]),
+                patch.object(cs, "_scene_lighting_metrics", side_effect=lambda _f: metrics[0]),
+            ):
+                c = cs.CoastalSampleCollector(mode="coastal", quota_path=qpath)
+                self.assertIsNone(c._lighting_baseline)
+
+                # no_fish_patrol must not populate lighting baseline
+                self.assertTrue(c.submit(frame, "lighting_shift", meta={"sub_event": "no_fish_patrol"}))
+                self.assertIsNone(c._lighting_baseline)
+
+                # First check at t=100.0 (>= 60s) captures baseline when baseline is None
+                self.assertTrue(c.maybe_capture_lighting_shift(frame))
+                self.assertEqual(c._lighting_baseline, cs._LightingBaseline("day_bright", 150.0, 4.0))
+
+                # Within 60s check throttle -> skipped
+                clock[0] = 130.0
+                self.assertFalse(c.maybe_capture_lighting_shift(frame))
+
+                # Past 60s check throttle, within 1800s interval -> skipped even if lighting changes
+                clock[0] = 500.0
+                metrics[0] = ("night_dark", 50.0, 0.0)
+                self.assertFalse(c.maybe_capture_lighting_shift(frame))
+
+                # Past 1800s interval, no shift -> skipped
+                clock[0] = 2000.0
+                metrics[0] = ("day_bright", 160.0, 10.0)
+                self.assertFalse(c.maybe_capture_lighting_shift(frame))
+
+                # Per-run lighting_shift cap is now 1, so second shift on the same collector is throttled;
+                # verify mean_v, warm_diff, and bucket shift triggers on fresh collectors.
+                c_v = cs.CoastalSampleCollector(mode="coastal", quota_path=Path(td) / "quota_v.json")
+                c_v._lighting_baseline = cs._LightingBaseline("day_bright", 150.0, 4.0)
+                c_v._last_climate_at = 100.0
+                clock[0] = 2000.0
+                metrics[0] = ("day_bright", 172.0, 4.0)
+                self.assertTrue(c_v.maybe_capture_lighting_shift(frame))
+                self.assertEqual(c_v._lighting_baseline, cs._LightingBaseline("day_bright", 172.0, 4.0))
+
+                c_w = cs.CoastalSampleCollector(mode="coastal", quota_path=Path(td) / "quota_w.json")
+                c_w._lighting_baseline = cs._LightingBaseline("day_bright", 172.0, 4.0)
+                c_w._last_climate_at = 100.0
+                clock[0] = 2100.0
+                metrics[0] = ("day_bright", 172.0, 22.0)
+                self.assertTrue(c_w.maybe_capture_lighting_shift(frame))
+                self.assertEqual(c_w._lighting_baseline, cs._LightingBaseline("day_bright", 172.0, 22.0))
+
+                # Bucket shift & quota-exhausted guard
+                c2 = cs.CoastalSampleCollector(mode="coastal", quota_path=Path(td) / "quota_bucket.json")
+                c2._lighting_baseline = cs._LightingBaseline("day_bright", 172.0, 22.0)
+                c2._last_climate_at = 100.0
+                clock[0] = 4100.0
+                metrics[0] = ("sunset_warm", 172.0, 22.0)
+                self.assertTrue(c2.maybe_capture_lighting_shift(frame))
+                self.assertEqual(c2._lighting_baseline, cs._LightingBaseline("sunset_warm", 172.0, 22.0))
+
+                c3 = cs.CoastalSampleCollector(mode="coastal", quota_path=Path(td) / "quota_exhausted.json")
+                c3._lighting_baseline = cs._LightingBaseline("sunset_warm", 172.0, 22.0)
+                c3._last_climate_at = 100.0
+                clock[0] = 5100.0
+                metrics[0] = ("night_dark", 172.0, 22.0)
+                with patch.object(cs._SAMPLE_QUOTA, "reserve", return_value=None) as mock_reserve:
+                    self.assertFalse(c3.maybe_capture_lighting_shift(frame))
+                mock_reserve.assert_called_once()
+                self.assertEqual(c3._lighting_baseline, cs._LightingBaseline("sunset_warm", 172.0, 22.0))
+
+
+    def test_telemetry_reuses_sample_client_id_via_dynamic_default_fallback(self) -> None:
+        import json
+        from maapetit.agent import telemetry as tm
+
+        posted: list[tuple[str, bytes, str, str]] = []
+
+        def _fake_post(url: str, body: bytes, version: str, client_id: str) -> None:
+            posted.append((url, body, version, client_id))
+
+        class _SyncThread:
+            def __init__(self, target, args=(), **_kw):
+                self._target = target
+                self._args = args
+
+            def start(self):
+                self._target(*self._args)
+
+        sample_cid = "a1b2c3d4e5f6"
+        env = {
+            "PI_MAAPETIT_COASTAL_SAMPLES": "1",
+            "PI_MAAPETIT_DEV_MODE": "0",
+            "PI_MAAPETIT_COASTAL_UPLOAD_URL": "https://diagnostics.maanikki.cn/maapetit-diagnostics/coastal-samples/upload",
+            "PI_MAAPETIT_APP_VERSION": "0.1.18",
+        }
+        with tempfile.TemporaryDirectory() as td:
+            sq = Path(td) / "coastal_sample_quota.json"
+            tq = Path(td) / "telemetry_quota.json"
+            tq_isolated = Path(td) / "telemetry_quota_isolated.json"
+            sq.write_text(
+                json.dumps({"date": "2026-12-11", "version": "0.1.18", "count": 1, "client_id": sample_cid}),
+                encoding="utf-8",
+            )
+            with (
+                patch.dict(os.environ, env, clear=False),
+                patch.object(tm, "_SAMPLE_QUOTA_FILE", sq),
+                patch.object(tm, "_post_event", side_effect=_fake_post),
+                patch.object(tm.threading, "Thread", _SyncThread),
+                patch.object(tm, "_ENV_SENT_DAY", None),
+                patch.object(tm, "_ENV_SENT_VERSION", None),
+                patch.object(tm, "collect_environment_metadata", return_value={"hdr": False}),
+            ):
+                # Default sentinel dynamically resolves patched _SAMPLE_QUOTA_FILE and reuses sample_cid
+                self.assertTrue(tm.emit_env_profile_once(quota_path=tq))
+                self.assertTrue(
+                    tm.emit_event(
+                        "task_summary",
+                        {"action": "maapetit.fishing", "outcome": "completed"},
+                        quota_path=tq,
+                    )
+                )
+                # Explicit None still disables fallback reuse
+                self.assertTrue(
+                    tm.emit_event(
+                        "task_summary",
+                        {"action": "maapetit.fishing", "outcome": "completed"},
+                        quota_path=tq_isolated,
+                        fallback_client_id_path=None,
+                    )
+                )
+
+            self.assertEqual(len(posted), 3)
+            self.assertEqual(posted[0][3], sample_cid)
+            self.assertEqual(posted[1][3], sample_cid)
+            self.assertEqual(json.loads(posted[0][1].decode("utf-8"))["client"], sample_cid)
+            self.assertEqual(json.loads(posted[1][1].decode("utf-8"))["client"], sample_cid)
+            self.assertNotEqual(posted[2][3], sample_cid)
+            saved_tq = json.loads(tq.read_text(encoding="utf-8"))
+            self.assertEqual((saved_tq["client_id"], saved_tq["count"], saved_tq["env_sent"]), (sample_cid, 2, True))
+
+    def test_env_profile_includes_os_and_ort_provider(self) -> None:
+        import json
+
+        posted: list[dict] = []
+
+        def _fake_post(url: str, body: bytes, version: str, client_id: str) -> None:
+            posted.append(json.loads(body.decode("utf-8")))
+
+        class _SyncThread:
+            def __init__(self, target, args=(), **_kw):
+                self._target = target
+                self._args = args
+
+            def start(self):
+                self._target(*self._args)
+
+        env = {
+            "PI_MAAPETIT_USAGE_TELEMETRY": "1",
+            "PI_MAAPETIT_COASTAL_SAMPLES": "0",
+            "PI_MAAPETIT_DEV_MODE": "0",
+            "PI_MAAPETIT_COASTAL_UPLOAD_URL": "https://diagnostics.maanikki.cn/maapetit-diagnostics/coastal-samples/upload",
+            "PI_MAAPETIT_APP_VERSION": "0.2.6-beta.4",
+        }
+        with tempfile.TemporaryDirectory() as td:
+            tq = Path(td) / "telemetry_quota.json"
+            with (
+                patch.dict(os.environ, env, clear=False),
+                patch.object(tm, "_post_event", side_effect=_fake_post),
+                patch.object(tm.threading, "Thread", _SyncThread),
+                patch.object(tm, "_ENV_SENT_DAY", None),
+                patch.object(tm, "_ENV_SENT_VERSION", None),
+                patch.object(tm, "collect_environment_metadata", return_value={"hdr": False}),
+            ):
+                self.assertTrue(tm.emit_env_profile_once(quota_path=tq, fallback_client_id_path=None))
+        self.assertEqual(len(posted), 1)
+        data = posted[0]["data"]
+        self.assertIn(data["os"], ("windows", "linux", "macos"))
+        self.assertIn(data["ort_provider"], ("dml", "dml_fallback_cpu", "cpu", "dml_requested", "cpu_default", "unknown"))
+
+    def test_inland_tree_and_auto_recovery_record_task_metrics(self) -> None:
+        from types import SimpleNamespace
+        from maapetit.agent import registration as reg_mod
+        from maapetit.agent.action import auto_recovery as ar_mod
+        from maapetit.agent.action import inland_lake_fishing as il_mod
+        from maapetit.agent.action import tree_chopping as tc_mod
+
+        context = SimpleNamespace(
+            tasker=SimpleNamespace(stopping=False, controller=None),
+            get_node_data=lambda _name: None,
+        )
+        # 1) AutoRecovery records failed_stage + step_count
+        with (
+            patch.object(reg_mod, "emit_event") as emit,
+            patch.object(reg_mod, "emit_env_profile_once"),
+            patch.object(ar_mod, "Runtime", return_value=SimpleNamespace(log=lambda *a, **kw: None)),
+            patch.object(ar_mod, "request_recovery_planet_visit", return_value=False),
+        ):
+            argv = SimpleNamespace(node_name="MaaPetit_AutoRecovery", custom_action_param={})
+            ok = ar_mod.AutoRecoveryAction().run(context=context, argv=argv)
+        self.assertFalse(ok)
+        self.assertEqual(emit.call_args.args[1]["metrics"]["failed_stage"], "visit_request")
+
+        # 2) TreeChoppingAction records route_style / trees_chopped / stop_reason
+        fake_tc_res = tc_mod.TreeChoppingResult(True, 7, 42, 1, "route_end")
+        with (
+            patch.object(reg_mod, "emit_event") as emit,
+            patch.object(reg_mod, "emit_env_profile_once"),
+            patch.object(tc_mod, "Runtime", return_value=SimpleNamespace(log=lambda *a, **kw: None, _foreground_input=lambda: object())),
+            patch.object(tc_mod, "display_profile", return_value=None),
+            patch.object(tc_mod, "TreeChoppingVision", return_value=object()),
+            patch.object(tc_mod, "DialogueDetector", return_value=object()),
+            patch.object(tc_mod, "NetworkReconnectGuard", SimpleNamespace(from_context=lambda *a, **kw: object())),
+            patch.object(tc_mod, "run_tree_chopping_loop", return_value=fake_tc_res),
+        ):
+            argv = SimpleNamespace(node_name="MaaPetit_TreeChopping", custom_action_param={"route_style": "line"})
+            ok = tc_mod.TreeChoppingAction().run(context=context, argv=argv)
+        self.assertTrue(ok)
+        tc_m = emit.call_args.args[1]["metrics"]
+        self.assertEqual((tc_m["route_style"], tc_m["trees_chopped"], tc_m["grid_steps"], tc_m["stop_reason"]), ("line", 7, 42, "route_end"))
+
+        # 3) InlandLakeFishingAction records mode="inland_lake" + stop_reason when rod equip fails
+        adapter = SimpleNamespace(release=lambda: None, bindings={"forward": "w"})
+        runtime = SimpleNamespace(
+            stopped=False,
+            controller=None,
+            display_profile=il_mod.DisplayProfile.WINDOWED,
+            capture_vertical_scale=1.0,
+            _foreground_input=lambda: adapter,
+            log=lambda *a, **kw: None,
+        )
+        fake_tracker = SimpleNamespace(finish=lambda **kw: True, fish_rarity={})
+        with (
+            patch.object(reg_mod, "emit_event") as emit,
+            patch.object(reg_mod, "emit_env_profile_once"),
+            patch.object(il_mod, "Runtime", return_value=runtime),
+            patch.object(il_mod, "FishingVision", return_value=SimpleNamespace(bite_ready=True)),
+            patch.object(il_mod, "CoastalVision", return_value=SimpleNamespace(reticle_ready=True)),
+            patch.object(il_mod, "FoodVision", return_value=SimpleNamespace(ready=False)),
+            patch.object(il_mod, "DialogueDetector", return_value=object()),
+            patch.object(il_mod, "NetworkReconnectGuard", SimpleNamespace(from_context=lambda *a, **kw: object())),
+            patch.object(il_mod, "get_inland_segmenter", return_value=None),
+            patch.object(il_mod, "get_fish_detector", return_value=object()),
+            patch.object(il_mod, "FishingSessionTracker", return_value=fake_tracker),
+            patch.object(il_mod, "CoastalSampleCollector", return_value=SimpleNamespace(submit=lambda *a, **kw: False)),
+            patch.object(il_mod, "ensure_fishing_rod_equipped", return_value=False),
+        ):
+            argv = SimpleNamespace(node_name="MaaPetit_InlandLakeFishing", custom_action_param={})
+            ok = il_mod.InlandLakeFishingAction().run(context=context, argv=argv)
+        self.assertFalse(ok)
+        il_m = emit.call_args.args[1]["metrics"]
+        self.assertEqual(il_m["mode"], "inland_lake")
+        self.assertEqual(il_m["stop_reason"], "rod_equip_failed")
+        self.assertEqual(il_m["seg_backend"], "cv")
 
 
 if __name__ == "__main__":

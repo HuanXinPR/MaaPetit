@@ -110,11 +110,26 @@ export type UpdateChannel = 'stable' | 'beta';
 export type ScreenshotFrameRate = 'unlimited' | '5' | '1' | '0.2' | '0.033';
 
 // MirrorChyan 设置
+//
+// 这里只保留非敏感元数据：完整 CDK / GitHub PAT 由 Rust `CredentialService`
+// 存入操作系统凭据库（Windows Credential Manager / macOS Keychain /
+// Linux Secret Service），不会出现在配置文件、备份或导出包中。
 export interface MirrorChyanSettings {
-  cdk: string; // MirrorChyan CDK（内存中为明文，仅用于运行时）
-  cdkEncrypted?: string; // 加密后的 CDK（持久化用，XOR + Base64）
   channel: UpdateChannel; // 更新频道：stable(正式版) / beta(公测版)
-  githubPat?: string; // GitHub Personal Access Token（支持 classic 和 fine-grained）
+  autoUpdate?: boolean;
+  autoCheckIntervalMinutes?: number;
+  /** CDK 是否已写入系统凭据库（只用于 UI 状态展示） */
+  cdkConfigured?: boolean;
+  /** CDK 末四位（仅用于界面提示，不可还原完整 CDK） */
+  cdkLast4?: string;
+  /** GitHub PAT 是否已写入系统凭据库 */
+  githubPatConfigured?: boolean;
+  /** GitHub PAT 末四位（仅用于界面提示） */
+  githubPatLast4?: string;
+  /** 凭据存储类型；当前仅支持操作系统凭据库 */
+  credentialStorage?: 'os';
+  /** 凭据存储格式版本，便于后续迁移 */
+  credentialVersion?: number;
   /** 用户自定义的 GitHub 镜像前缀列表（持久化在用户配置中，更新软件不会被覆盖） */
   customMirrors?: string[];
   /** 关闭并发测速与 GitHub 直连，仅按顺序使用用户填写的自定义镜像站 */
@@ -124,6 +139,98 @@ export interface MirrorChyanSettings {
 // 代理设置
 export interface ProxySettings {
   url: string; // 代理地址，格式：http://host:port 或 socks5://host:port
+}
+
+// 调试信息悬浮窗配置（完全独立于钓鱼数据悬浮窗）
+export type DebugOverlayPosition =
+  | 'top-left'
+  | 'top-center'
+  | 'top-right'
+  | 'bottom-left'
+  | 'bottom-center'
+  | 'bottom-right'
+  | 'custom';
+
+export type DebugOverlayShowMode = 'always' | 'whenRunning';
+
+export interface DebugOverlaySettings {
+  enabled: boolean;
+  showMode: DebugOverlayShowMode;
+  position: DebugOverlayPosition;
+  customX?: number;
+  customY?: number;
+  collapsed: boolean;
+  clickThroughLocked: boolean;
+  /** 背景不透明度百分比（35–100，默认 86） */
+  opacity: number;
+  /** 是否显示 detail=True 的详细调试日志 */
+  showDetailLogs: boolean;
+  /** 悬浮窗内最多展示的日志行数（20–200，默认 60） */
+  maxLogLines: number;
+}
+
+export const defaultDebugOverlaySettings: DebugOverlaySettings = {
+  enabled: false,
+  showMode: 'always',
+  position: 'top-left',
+  collapsed: false,
+  clickThroughLocked: false,
+  opacity: 86,
+  showDetailLogs: true,
+  maxLogLines: 60,
+};
+
+const VALID_DEBUG_OVERLAY_POSITIONS: readonly DebugOverlayPosition[] = [
+  'top-left',
+  'top-center',
+  'top-right',
+  'bottom-left',
+  'bottom-center',
+  'bottom-right',
+  'custom',
+];
+
+export function normalizeDebugOverlaySettings(
+  raw?: Partial<DebugOverlaySettings> | null,
+): DebugOverlaySettings {
+  const pos = VALID_DEBUG_OVERLAY_POSITIONS.includes(raw?.position as DebugOverlayPosition)
+    ? (raw!.position as DebugOverlayPosition)
+    : defaultDebugOverlaySettings.position;
+  const showMode: DebugOverlayShowMode =
+    raw?.showMode === 'whenRunning' || raw?.showMode === 'always'
+      ? raw.showMode
+      : defaultDebugOverlaySettings.showMode;
+  const opacity =
+    typeof raw?.opacity === 'number' && Number.isFinite(raw.opacity)
+      ? Math.max(35, Math.min(100, Math.round(raw.opacity)))
+      : defaultDebugOverlaySettings.opacity;
+  const maxLogLines =
+    typeof raw?.maxLogLines === 'number' && Number.isFinite(raw.maxLogLines)
+      ? Math.max(20, Math.min(200, Math.round(raw.maxLogLines)))
+      : defaultDebugOverlaySettings.maxLogLines;
+  const customX =
+    typeof raw?.customX === 'number' && Number.isFinite(raw.customX)
+      ? Math.round(raw.customX)
+      : undefined;
+  const customY =
+    typeof raw?.customY === 'number' && Number.isFinite(raw.customY)
+      ? Math.round(raw.customY)
+      : undefined;
+  return {
+    enabled: Boolean(raw?.enabled),
+    showMode,
+    position: pos,
+    customX,
+    customY,
+    collapsed: Boolean(raw?.collapsed),
+    clickThroughLocked: Boolean(raw?.clickThroughLocked),
+    opacity,
+    showDetailLogs:
+      typeof raw?.showDetailLogs === 'boolean'
+        ? raw.showDetailLogs
+        : defaultDebugOverlaySettings.showDetailLogs,
+    maxLogLines,
+  };
 }
 
 // 快捷键设置
@@ -137,6 +244,144 @@ export interface HotkeySettings {
   /** 全局快捷键（窗口失焦时也生效） */
   globalEnabled?: boolean;
 }
+
+// 外部通知渠道配置（移植自 MAA 的外部通知设置模型：多渠道列表 + 投递条件）
+// 运行时为明文；落盘由 Rust 使用系统凭据库中的密钥加密。
+export interface CustomWebhookNotificationConfig {
+  id: string;
+  /** Automatic delivery is enabled when omitted. */
+  enabled?: boolean;
+  type: 'customWebhook';
+  url: string;
+  /** 每行一个 "名称: 值" 形式的请求头，可为空 */
+  headers: string;
+  /** 请求体模板，支持 {title} / {content} / {time} 占位符 */
+  body: string;
+}
+
+/**
+ * QQ 官方机器人（OpenClaw 扫码绑定的个人机器人）：绑定流程回填 appId / appSecret /
+ * userOpenid（扫码用户本人的 openid），任务结束时向该用户私聊主动发送。
+ * 仅支持 C2C 私聊；群聊需网关事件发现 group_openid，后续实现。
+ */
+export interface QqBotNotificationConfig {
+  id: string;
+  /** Automatic delivery is enabled when omitted. */
+  enabled?: boolean;
+  type: 'qqBot';
+  format?: 'plain' | 'markdown';
+  appId: string;
+  /** 机器人 ClientSecret（落盘加密） */
+  appSecret: string;
+  /** 扫码绑定用户的 openid，即通知接收人 */
+  userOpenid: string;
+}
+
+export type ExternalNotificationConfig = CustomWebhookNotificationConfig | QqBotNotificationConfig;
+
+// 外部通知投递条件
+export interface ExternalNotificationDeliverySettings {
+  enable: boolean; // 总开关
+  sendWhenComplete: boolean; // 运行结束且未记录失败证据时发送
+  sendWhenStopped: boolean;
+  sendWhenError: boolean; // 有任务失败时发送
+  /** Include coastal radiant catches in external notifications. Missing legacy values default to true. */
+  sendOnRadiantCatch?: boolean;
+  detailLevel: 'compact' | 'detailed';
+  includeFishingStats: boolean;
+}
+
+// 外部通知设置
+export interface ExternalNotificationSettings {
+  delivery: ExternalNotificationDeliverySettings;
+  configs: ExternalNotificationConfig[];
+}
+
+export const defaultExternalNotificationSettings: ExternalNotificationSettings = {
+  delivery: {
+    enable: false,
+    sendWhenComplete: true,
+    sendWhenStopped: false,
+    sendWhenError: true,
+    sendOnRadiantCatch: true,
+    detailLevel: 'detailed',
+    includeFishingStats: true,
+  },
+  configs: [],
+};
+
+/** Windows HDR 画面兼容采集模式（仅影响助手内部采集，不修改系统或游戏 HDR）。 */
+export type HdrCaptureMode = 'auto' | 'force' | 'off';
+
+/** 钓鱼悬浮窗位置预设（custom 表示用户自由拖动后的自定义偏移） */
+export type FishingOverlayPosition =
+  | 'top-right'
+  | 'top-left'
+  | 'bottom-right'
+  | 'bottom-left'
+  | 'top-center'
+  | 'bottom-center'
+  | 'custom';
+
+/** 钓鱼悬浮窗显示时机 */
+export type FishingOverlayShowMode = 'fishing' | 'always';
+
+/** 钓鱼数据悬浮窗设置 */
+export interface FishingOverlaySettings {
+  /** 是否启用屏幕钓鱼数据悬浮窗（默认关闭） */
+  enabled: boolean;
+  /** 显示时机：仅钓鱼挂机时显示 / 游戏运行时常驻 */
+  showMode: FishingOverlayShowMode;
+  /** 停靠位置预设或自由拖动自定义位置 */
+  position: FishingOverlayPosition;
+  /** 自定义位置下相对游戏窗口客户区左上角的逻辑像素 X 偏移 */
+  customX?: number;
+  /** 自定义位置下相对游戏窗口客户区左上角的逻辑像素 Y 偏移 */
+  customY?: number;
+  /** 是否收起为单行紧凑条 */
+  collapsed: boolean;
+  /** 鼠标穿透锁定：true 全窗穿透（按住 Alt 悬停抬头临时解锁）；false 智能抬头交互 */
+  clickThroughLocked: boolean;
+  /** 背景不透明度百分比（45-95，默认 84） */
+  opacity: number;
+}
+
+export const defaultFishingOverlaySettings: FishingOverlaySettings = {
+  enabled: false,
+  showMode: 'fishing',
+  position: 'top-right',
+  collapsed: false,
+  clickThroughLocked: false,
+  opacity: 84,
+};
+
+/**
+ * 主窗口置顶（Pin）设置。
+ *
+ * 只有「置顶窗口点击穿透」会被持久化（`settings.windowPinClickThrough`）；
+ * 置顶本身与透明度属于「临时摆一下」的显示态，跨会话残留会让用户下次启动时
+ * 面对一个自己没印象的置顶/半透明窗口，因此只作为运行期状态使用。
+ */
+export interface WindowPinSettings {
+  /** 是否让主窗口常驻最前（浮在窗口化/无边框全屏的游戏之上） */
+  enabled: boolean;
+  /** 置顶态整窗不透明度百分比（40-100，100 表示不透明） */
+  opacity: number;
+  /** 置顶时整窗点击穿透（持久化偏好，默认开启）；按住 Alt 临时恢复交互 */
+  clickThrough: boolean;
+  /** 透明度是否被用户手动调过（仅本次会话有效，用于「首次自动套用 80%」） */
+  opacityCustomized: boolean;
+}
+
+export const defaultWindowPinSettings: WindowPinSettings = {
+  enabled: false,
+  opacity: 100,
+  clickThrough: true,
+  opacityCustomized: false,
+};
+
+/** 开启点击穿透后自动套用的默认不透明度（用户未手动调整过时使用） */
+export const DEFAULT_PIN_CLICK_THROUGH_OPACITY = 80;
 
 // 应用设置
 export interface AppSettings {
@@ -154,7 +399,10 @@ export interface AppSettings {
   maxLogsPerInstance?: number;
   autoClearLogsOnLaunch?: boolean;
   logRetentionDays?: number;
+  /** 区分旧版默认 0 与用户主动选择的保留策略，用于一次性迁移到默认 7 天 */
+  logRetentionConfigured?: boolean;
   lastLogCleanupAt?: number;
+  lastCacheCleanupAt?: number;
   windowSize?: WindowSize;
   windowPosition?: WindowPosition; // 窗口位置
   mirrorChyan?: MirrorChyanSettings;
@@ -172,26 +420,35 @@ export interface AppSettings {
   onboardingCompleted?: boolean; // 新用户引导是否已完成
   setupVersion?: number; // 已完成的首次设置和使用须知版本
   preflightAcks?: string[]; // 运行前检查中选择不再提示的项目
-  runResultWebhook?: string; // 运行结束后推送结果的地址
+  externalNotification?: ExternalNotificationSettings; // 外部通知设置（多渠道 + 投递条件）
   hotkeys?: HotkeySettings; // 快捷键设置
   tcpCompatMode?: boolean; // 通信兼容模式，强制使用 TCP 而非 IPC
-  webServerEnabled?: boolean; // Web 服务器是否启用（默认 true，重启生效）
+  webServerEnabled?: boolean; // Web 服务器是否启用（默认 false，重启生效）
   allowLanAccess?: boolean; // Web UI 允许局域网访问（绑定 0.0.0.0，重启生效）
   webServerPort?: number; // Web 服务器监听端口（默认 12701，重启生效）
   minimizeToTray?: boolean; // 关闭时最小化到托盘（默认 false）
+  releaseWindowWhenIdle?: boolean; // 没有任务时断开游戏窗口，开始任务时再连接（默认 true）
   autoStartInstanceId?: string; // 启动后自动执行的实例 ID（为空或 undefined 表示不自动执行）
   autoRunOnLaunch?: boolean; // 非开机自启动的手动启动场景下，是否也自动执行选定的实例（默认 false）
   autoStartRemovedInstanceName?: string; // 被删除的自动执行配置名称（用于提示用户）
   /** 前置动作轮询设备就绪后、连接前的额外延迟秒数（默认 5，仅通过编辑 mxu.json 修改） */
   preActionConnectDelaySec?: number;
-  /** 是否开启错误与运行诊断上报（帮助改进软件），默认 true；调试 / 开发版本强制关闭 */
+  /** 是否开启错误与崩溃诊断上报（帮助改进软件），默认 true；调试 / 开发版本强制关闭 */
   helpImproveSoftware?: boolean;
-  /** 是否开启路线与坐标调优数据上报（帮助改进软件），默认 true；调试 / 开发版本强制关闭 */
-  helpImproveRouteTelemetry?: boolean;
-  /** 是否开启海岸与天气视觉采样上报（帮助改进软件），默认 true；调试 / 开发版本强制关闭 */
+  /** 是否开启匿名功能与性能统计上报（帮助改进软件），默认 true；调试 / 开发版本强制关闭 */
+  helpImproveUsageTelemetry?: boolean;
+  /** Windows HDR 画面兼容模式：自动识别 / 强制浮点采集 / 关闭（默认 auto） */
+  hdrCaptureMode?: HdrCaptureMode;
+  /** Windows HDR 色调映射亮度补偿百分比（50-150，默认 100） */
+  hdrBrightness?: number;
+  /** 钓鱼数据悬浮窗设置（屏幕半透明 HUD） */
+  fishingOverlay?: FishingOverlaySettings;
+  /** 置顶窗口是否点击穿透（本功能唯一持久化的字段，默认开启） */
+  windowPinClickThrough?: boolean;
+  /** 是否开启视觉场景采样上报（钓鱼与白线路线，自动遮罩 UID），默认 true；调试 / 开发版本强制关闭 */
   helpImproveCoastalSamples?: boolean;
-  /** 是否开启祝福闪光匿名统计上报（帮助改进软件），默认 true */
-  helpImproveBlessingStats?: boolean;
+  /** 独立调试信息悬浮窗配置（默认关闭） */
+  debugOverlay?: DebugOverlaySettings;
 }
 
 // MXU 配置文件完整结构
@@ -216,15 +473,21 @@ export interface MxuConfig {
 
 // 默认窗口大小
 export const defaultWindowSize: WindowSize = {
-  width: 1000,
-  height: 618,
+  width: 1280,
+  height: 800,
 };
 
 // 默认 MirrorChyan 设置
 export const defaultMirrorChyanSettings: MirrorChyanSettings = {
-  cdk: '',
   channel: 'stable',
+  autoUpdate: true,
+  autoCheckIntervalMinutes: 30,
 };
+
+export const AUTO_UPDATE_INTERVALS = [15, 30, 60, 360] as const;
+export function normalizeAutoUpdateInterval(minutes: number | undefined): number {
+  return AUTO_UPDATE_INTERVALS.includes(minutes as typeof AUTO_UPDATE_INTERVALS[number]) ? minutes! : 30;
+}
 
 // 默认截图帧率
 export const defaultScreenshotFrameRate: ScreenshotFrameRate = '1';
@@ -267,14 +530,15 @@ export const defaultConfig: MxuConfig = {
     confirmBeforeDelete: false,
     maxLogsPerInstance: DEFAULT_MAX_LOGS_PER_INSTANCE,
     autoClearLogsOnLaunch: true,
-    logRetentionDays: 0,
+    logRetentionDays: 7,
+    logRetentionConfigured: false,
     lastLogCleanupAt: 0,
+    lastCacheCleanupAt: 0,
     windowSize: defaultWindowSize,
     mirrorChyan: defaultMirrorChyanSettings,
     helpImproveSoftware: true,
-    helpImproveRouteTelemetry: true,
+    helpImproveUsageTelemetry: true,
     helpImproveCoastalSamples: true,
-    helpImproveBlessingStats: true,
   },
 };
 

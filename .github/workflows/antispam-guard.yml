@@ -1,0 +1,192 @@
+name: Anti-Spam Malware Guard
+
+on:
+  issue_comment:
+    types: [created, edited]
+  pull_request_review_comment:
+    types: [created, edited]
+
+permissions:
+  issues: write
+  pull-requests: write
+
+jobs:
+  guard-comment:
+    name: Guard against malware dropper comments
+    if: >-
+      github.repository_owner == 'architect9331' &&
+      github.event.comment.user.type != 'Bot' &&
+      !contains(fromJSON('["OWNER","MEMBER","COLLABORATOR","CONTRIBUTOR"]'), github.event.comment.author_association)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Detect and remove remote-execution dropper comments
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const comment = context.payload.comment;
+            const body = typeof comment?.body === 'string' ? comment.body : '';
+            if (!body.trim()) return;
+
+            // Strip markdown blockquotes so users quoting a warning never trip the guard.
+            const stripQuotes = (raw) =>
+              raw
+                .replace(/\r\n?/g, '\n')
+                .split('\n')
+                .filter((line) => !/^\s*>/.test(line))
+                .join('\n');
+
+            // Remove zero-width, soft-hyphen, and Unicode tag characters used to evade filters.
+            const stripInvisible = (s) =>
+              s
+                .replace(/[\u200B-\u200D\u2060\uFEFF\u00AD]/g, '')
+                .replace(/[\u{E0000}-\u{E007F}]/gu, '');
+
+            // Resolve simple PowerShell format strings (`"a{0}b" -f "x"`) and string concatenation.
+            const deobfuscate = (s) => {
+              let out = s.replace(/`/g, '');
+              out = out.replace(
+                /["']([^"'\n]{1,120})["']\s*-f\s*((?:["'][^"'\n]{0,60}["']\s*,?\s*){1,8})/gi,
+                (_m, tpl, argList) => {
+                  const args = [];
+                  const re = /["']([^"'\n]{0,60})["']/g;
+                  let match;
+                  while ((match = re.exec(argList)) !== null) args.push(match[1]);
+                  return tpl.replace(/\{(\d+)\}/g, (orig, idx) =>
+                    args[Number(idx)] !== undefined ? args[Number(idx)] : orig
+                  );
+                }
+              );
+              for (let i = 0; i < 4; i++) {
+                out = out.replace(/(["'])\s*\+\s*\1/g, '');
+              }
+              return out;
+            };
+
+            const ALLOWLIST_PIPE_HOSTS = [
+              'sh.rustup.rs',
+              'astral.sh',
+              'get.pnpm.io',
+              'raw.githubusercontent.com/nvm-sh/',
+            ];
+
+            const detectRules = (rawBody) => {
+              const cleaned = stripInvisible(stripQuotes(rawBody));
+              const collapsed = deobfuscate(cleaned);
+              const samples = [cleaned, collapsed];
+              const reasons = [];
+
+              // 1. PowerShell remote download-and-execute (e.g. iex + irm/iwr/DownloadString/Base64).
+              const hasIex = /(?:^|[\s;|&`(])(?:iex|invoke-expression)\b/i;
+              const hasRemoteOrB64 =
+                /(?:\b(?:irm|iwr|invoke-restmethod|invoke-webrequest|downloadstring|downloadfile|frombase64string)\b|net\.webclient)/i;
+              if (samples.some((s) => hasIex.test(s) && hasRemoteOrB64.test(s))) {
+                reasons.push('ps_iex_remote');
+              }
+
+              // 2. PowerShell encoded command or hidden-window launcher.
+              const psEncodedOrHidden =
+                /\b(?:powershell|pwsh)(?:\.exe)?\b[^\n]{0,120}(?:-(?:e|en|enc|encodedcommand)\s+[A-Za-z0-9+/=]{24,}|-(?:w|win|windowstyle)\s+hid(?:den)?\b)/i;
+              if (samples.some((s) => psEncodedOrHidden.test(s))) {
+                reasons.push('ps_encoded_or_hidden');
+              }
+
+              // 3. Windows LOLBin remote execution (mshta / certutil -urlcache / bitsadmin /transfer).
+              const lolbin =
+                /(?:\bmshta(?:\.exe)?\s+["']?(?:https?:\/\/|javascript:|vbscript:)|\bcertutil(?:\.exe)?\b[^\n]{0,120}-urlcache\b|\bbitsadmin(?:\.exe)?\b[^\n]{0,120}\/transfer\b)/i;
+              if (samples.some((s) => lolbin.test(s))) {
+                reasons.push('lolbin_remote_exec');
+              }
+
+              // 4. Known botnet dropper domain observed targeting this repository.
+              if (samples.some((s) => /syscore\.sbs/i.test(s))) {
+                reasons.push('known_c2_domain');
+              }
+
+              // 5. Untrusted curl/wget piped directly into a shell.
+              const pipeRe = /(?:^|[\s;|&])(?:curl|wget)\b[^\n|]{6,}\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b/gi;
+              for (const s of samples) {
+                for (const m of s.matchAll(pipeRe)) {
+                  const snippet = m[0].toLowerCase();
+                  if (!ALLOWLIST_PIPE_HOSTS.some((h) => snippet.includes(h))) {
+                    reasons.push('shell_pipe_exec_untrusted');
+                    break;
+                  }
+                }
+                if (reasons.includes('shell_pipe_exec_untrusted')) break;
+              }
+
+              return reasons;
+            };
+
+            const reasons = detectRules(body);
+            if (reasons.length === 0) {
+              core.info(`Comment ${comment.id} by @${comment.user.login} passed anti-spam check.`);
+              return;
+            }
+
+            const { owner, repo } = context.repo;
+            const author = comment.user.login;
+            core.warning(
+              `Deleting suspected malware dropper comment ${comment.id} by @${author} (rules: ${reasons.join(', ')})`
+            );
+
+            if (context.eventName === 'pull_request_review_comment') {
+              await github.rest.pulls.deleteReviewComment({
+                owner,
+                repo,
+                comment_id: comment.id,
+              });
+            } else {
+              await github.rest.issues.deleteComment({
+                owner,
+                repo,
+                comment_id: comment.id,
+              });
+            }
+
+            const issueNumber =
+              context.payload.issue?.number ?? context.payload.pull_request?.number;
+            const issueAuthor =
+              context.payload.issue?.user?.login ?? context.payload.pull_request?.user?.login;
+            if (!issueNumber) return;
+
+            // Avoid posting duplicate warnings on the same thread within 15 minutes.
+            const MARKER = '<!-- maapetit-antispam-warning -->';
+            const recent = await github.rest.issues.listComments({
+              owner,
+              repo,
+              issue_number: issueNumber,
+              per_page: 20,
+              direction: 'desc',
+            });
+            const cutoff = Date.now() - 15 * 60 * 1000;
+            const alreadyWarned = recent.data.some(
+              (c) =>
+                typeof c.body === 'string' &&
+                c.body.includes(MARKER) &&
+                Date.parse(c.created_at) >= cutoff
+            );
+            if (alreadyWarned) {
+              core.info(`Recent warning already present on #${issueNumber}; skipping duplicate post.`);
+              return;
+            }
+
+            const mention =
+              issueAuthor && issueAuthor !== author ? `（@${issueAuthor}）` : '';
+            const warningBody = [
+              MARKER,
+              `⚠️ **自动安全拦截提醒**${mention}：`,
+              '',
+              `系统已自动删除账号 \`@${author}\` 刚发布的疑似恶意脚本投毒评论。如果 GitHub 已将那条评论同步发送到你的邮箱，**请勿复制或运行其中任何 PowerShell / 终端下载执行命令**（MaaPetit 官方不会要求用户运行外部脚本下载器）。`,
+              '',
+              '- 如未运行：直接忽略该邮件即可。',
+              '- 如不慎运行过：请立即断网并使用 Windows 安全中心执行脱机扫描，同时在另一台干净设备上修改浏览器保存密码、游戏及邮箱等重要账号密码。',
+            ].join('\n');
+
+            await github.rest.issues.createComment({
+              owner,
+              repo,
+              issue_number: issueNumber,
+              body: warningBody,
+            });

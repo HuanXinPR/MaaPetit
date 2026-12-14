@@ -255,7 +255,7 @@ class TestNpcChatRealGameRegressions(unittest.TestCase):
 
     def test_map_selected_name_roi_covers_friendship_and_service_npcs(self):
         # 复现实机地图追踪：有亲密度栏的友邻名字被顶至 y≈315..365，功能 NPC 名字在 y≈444..482。
-        from navigation import beacon_nav
+        from maapetit.agent.navigation import beacon_nav
         rx, ry, rw, rh = beacon_nav.MAP_SELECTED_NAME_ROI
         self.assertLessEqual(rx, 1000)
         self.assertGreaterEqual(rx + rw, 1240)
@@ -455,7 +455,7 @@ class TestNpcChatRealGameRegressions(unittest.TestCase):
 
     def test_beacon_nav_start_align_and_settle_overshoot_guard(self):
         # 9) 起步朝向门限（err_x=-200 先转向不按 W）与停稳防过冲（松 W 后 [F] 消失不误返 True 且抑冲）。
-        from navigation import beacon_nav
+        from maapetit.agent.navigation import beacon_nav
 
         class FakeAdapter:
             def __init__(self):
@@ -520,7 +520,9 @@ class TestNpcChatRealGameRegressions(unittest.TestCase):
             mock.patch.object(beacon_nav, "_is_dialogue_open", return_value=False),
             mock.patch.object(beacon_nav, "_has_jump_prompt", return_value=False),
             mock.patch.object(beacon_nav, "_compute_pitch_dy", return_value=0),
-            mock.patch.object(beacon_nav, "relative_camera", side_effect=lambda ctrl, dx, dy: cam_moves_a.append((dx, dy))),
+            mock.patch.object(
+                beacon_nav, "relative_camera", side_effect=lambda ctrl, dx, dy, **_kw: cam_moves_a.append((dx, dy)),
+            ),
             mock.patch.object(beacon_nav.wall_time, "monotonic", side_effect=clock_a),
             mock.patch.object(beacon_nav.wall_time, "sleep", side_effect=clock_a.advance),
             mock.patch.object(beacon_nav.task_time, "monotonic", side_effect=clock_a),
@@ -945,7 +947,7 @@ class TestNpcChatRealGameRegressions(unittest.TestCase):
 
     def test_beacon_nav_rejects_other_resident_open_dialogue(self):
         # HIGH-2b：BeaconNavigator 遇已开对话时，名牌为非目标友邻必须松键返回 False；目标或空 OCR 返回 True。
-        from navigation import beacon_nav
+        from maapetit.agent.navigation import beacon_nav
 
         class FakeAdapter:
             def __init__(self):
@@ -1062,7 +1064,7 @@ class TestNpcChatRealGameRegressions(unittest.TestCase):
 
     def test_beacon_nav_tap_key_releases_key_on_exception(self):
         # MEDIUM-2b：_tap_key 在按住等待期间抛异常时，finally 仍必须抬起按键且保留原始异常。
-        from navigation import beacon_nav
+        from maapetit.agent.navigation import beacon_nav
 
         events = []
 
@@ -1093,7 +1095,7 @@ class TestNpcChatRealGameRegressions(unittest.TestCase):
 
     def test_beacon_nav_cancels_active_sprint_before_walking_in_suppress_window(self):
         # MEDIUM-3：过冲进入抑冲窗口后若仍处于冲刺态，重新按 W 前必须先轻点 Shift 解除冲刺。
-        from navigation import beacon_nav
+        from maapetit.agent.navigation import beacon_nav
 
         order = []
 
@@ -1154,7 +1156,7 @@ class TestNpcChatRealGameRegressions(unittest.TestCase):
         with (
             mock.patch.object(beacon_nav, "_is_dialogue_open", return_value=False),
             mock.patch.object(beacon_nav, "_has_jump_prompt", return_value=False),
-            mock.patch.object(beacon_nav, "_is_sprinting", side_effect=lambda f: sprint_state["active"]),
+            mock.patch.object(beacon_nav, "_is_sprinting", side_effect=lambda f, **_kw: sprint_state["active"]),
             mock.patch.object(beacon_nav, "_compute_pitch_dy", return_value=0),
             mock.patch.object(beacon_nav, "_scene_motion", return_value=6.0),
             mock.patch.object(beacon_nav, "_shoreline_water_metrics", return_value=(0.0, 0.0, 0.0)),

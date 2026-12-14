@@ -19,7 +19,7 @@ jobs:
   prepare:
     if: >-
       github.event_name == 'workflow_dispatch' &&
-      (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || github.ref == 'refs/heads/main')
+      (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/'))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -28,20 +28,30 @@ jobs:
       should_build: ${{ steps.prepare.outputs.should_build }}
       sha: ${{ steps.prepare.outputs.sha }}
       version: ${{ steps.prepare.outputs.version }}
+      mirror_enabled: ${{ steps.mirror-cfg.outputs.enabled }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           ref: ${{ github.ref }}
           fetch-depth: 0
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12.10'
+          filter: blob:none
+      - uses: astral-sh/setup-uv@v6
       - name: Prepare release version and changelog
         id: prepare
         env:
           GH_TOKEN: ${{ github.token }}
           INPUT_VERSION: ${{ inputs.version || '' }}
-        run: python scripts/publish_release.py prepare
+        run: uv run --no-project python scripts/publish_release.py prepare
+      - name: Check mirror sync configuration
+        id: mirror-cfg
+        run: |
+          uv run --no-project python - <<'PY'
+          import json, os
+          cfg = json.load(open("build/update-mirrors.json", encoding="utf-8"))
+          enabled = bool(cfg.get("sourceforge_project"))
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"enabled={str(enabled).lower()}\n")
+          PY
 
   build:
     needs: prepare
@@ -49,119 +59,142 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           ref: ${{ needs.prepare.outputs.sha }}
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12.10'
-      - name: Restore prebuilt desktop client cache
-        id: client-cache
-        uses: actions/cache@v4
-        with:
-          path: .build/client-cache
-          key: client-prebuilt-v1-${{ runner.os }}-${{ hashFiles('client/**', '.node-version', 'rust-toolchain.toml', 'scripts/release.py') }}
-      - name: Verify prebuilt desktop client cache
-        id: verify-client-cache
+          persist-credentials: false
+      - name: Exclude build directories from Windows Defender
         shell: pwsh
         run: |
-          $valid = 'false'
-          python scripts/release.py check-client-cache --dir .build/client-cache
-          if ($LASTEXITCODE -eq 0) {
-            $valid = 'true'
+          try {
+            $paths = @(
+              $env:GITHUB_WORKSPACE,
+              (Join-Path $env:USERPROFILE '.cargo')
+            ) | Where-Object { $_ }
+            foreach ($p in $paths) {
+              Add-MpPreference -ExclusionPath $p -ErrorAction SilentlyContinue
+            }
+          } catch {
+            Write-Warning "Skipping Windows Defender exclusion: $_"
           }
-          Add-Content -Path $env:GITHUB_OUTPUT -Value "valid=$valid"
-          exit 0
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - name: Restore prebuilt desktop client cache
+        id: client-cache
+        uses: actions/cache@v5
+        with:
+          path: .build/client-cache
+          key: client-prebuilt-v3-${{ runner.os }}-${{ hashFiles('client/**', '.node-version', 'rust-toolchain.toml', 'build/update-mirrors.json', 'resource/data/diagnostic_images.json') }}
       - name: Restore runtime download cache
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: .build/downloads
           key: runtime-downloads-v1-${{ runner.os }}-${{ hashFiles('build/runtime.lock.json') }}
-      - uses: actions/setup-node@v4
-        if: steps.verify-client-cache.outputs.valid != 'true'
+      - uses: pnpm/action-setup@v4
+        if: steps.client-cache.outputs.cache-hit != 'true'
+        with:
+          package_json_file: client/package.json
+      - uses: actions/setup-node@v6
+        if: steps.client-cache.outputs.cache-hit != 'true'
         with:
           node-version-file: .node-version
-      - name: Restore pnpm cache
-        if: steps.verify-client-cache.outputs.valid != 'true'
-        uses: actions/cache@v4
-        with:
-          path: |
-            .build/pnpm-store
-            .build/build-tools
-          key: pnpm-v1-${{ runner.os }}-${{ hashFiles('client/pnpm-lock.yaml', 'client/package.json') }}
-          restore-keys: |
-            pnpm-v1-${{ runner.os }}-
+          cache: pnpm
+          cache-dependency-path: client/pnpm-lock.yaml
       - name: Install pinned Rust toolchain
-        if: steps.verify-client-cache.outputs.valid != 'true'
+        if: steps.client-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: rustup show
       - name: Restore Rust compilation cache
-        if: steps.verify-client-cache.outputs.valid != 'true'
+        if: steps.client-cache.outputs.cache-hit != 'true'
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: client/src-tauri
           prefix-key: v1-rust
+          cache-on-failure: false
       - name: Build and verify release packages
         shell: pwsh
-        run: ./scripts/build.ps1 -Action Package -ClientCache .build/client-cache -SaveClientCache .build/client-cache -PnpmStore .build/pnpm-store
-      - name: Upload npm diagnostics on failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: MaaPetit-build-npm-logs
-          path: .build/npm-cache/_logs/*.log
-          include-hidden-files: true
-          if-no-files-found: ignore
-          retention-days: 7
-      - uses: actions/upload-artifact@v4
+        env:
+          CARGO_INCREMENTAL: '0'
+        run: |
+          $compiler = uv run --no-project python -c "import sys; sys.path.insert(0, 'scripts'); import release; print(release.find_makensis() or '')"
+          if ($compiler) {
+            & $compiler /VERSION
+            if ($LASTEXITCODE -ne 0) { throw 'NSIS compiler verification failed' }
+          } else {
+            Write-Warning 'NSIS 3 makensis.exe is unavailable; Auto mode will skip the optional setup package.'
+          }
+          ./scripts/build.ps1 -Action Package -InstallerMode Auto -ClientCache .build/client-cache -SaveClientCache .build/client-cache
+      - uses: actions/upload-artifact@v6
         with:
           name: MaaPetit-Windows-x64
           path: artifacts/*
           if-no-files-found: error
+          retention-days: 14
 
   publish:
     needs: [prepare, build]
     if: >-
       needs.prepare.outputs.should_build == 'true' &&
       github.event_name == 'workflow_dispatch' &&
-      (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || github.ref == 'refs/heads/main')
+      (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/'))
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
       contents: write
       actions: write
+    outputs:
+      published: ${{ steps.publish.outputs.published }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           ref: ${{ needs.prepare.outputs.sha }}
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: astral-sh/setup-uv@v6
         with:
-          python-version: '3.12.10'
-      - uses: actions/download-artifact@v4
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - uses: actions/download-artifact@v7
         with:
           name: MaaPetit-Windows-x64
           path: artifacts
+      - name: Render release announcement card
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends fonts-noto-cjk
+          version=$(uv run --no-project python -c 'import json; print(json.load(open("interface.json", encoding="utf-8-sig"))["version"])')
+          uv run --frozen --only-group release python scripts/render_release_card.py --version "$version" --output "artifacts/MaaPetit-v${version}-release-card.png"
       - name: Publish a new project version
         id: publish
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_SHA: ${{ needs.prepare.outputs.sha }}
-        run: python scripts/publish_release.py publish
+        run: uv run --no-project python scripts/publish_release.py publish
       - name: Trigger MirrorChyanUploading
         if: steps.publish.outputs.published == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tag=$(python -c 'import json; print("v" + json.load(open("interface.json", encoding="utf-8-sig"))["version"])')
+          tag=$(uv run --no-project python -c 'import json; print("v" + json.load(open("interface.json", encoding="utf-8-sig"))["version"])')
           gh workflow run --repo "$GITHUB_REPOSITORY" mirrorchyan_release.yml -f "tag=$tag"
           gh workflow run --repo "$GITHUB_REPOSITORY" mirrorchyan_release_note.yml -f "tag=$tag"
 
   mirrors:
     needs: [prepare, publish]
-    if: needs.prepare.outputs.should_build == 'true'
+    if: needs.prepare.outputs.should_build == 'true' && needs.prepare.outputs.mirror_enabled == 'true'
     uses: ./.github/workflows/sync-update-mirrors.yml
     with:
       ref: ${{ needs.prepare.outputs.sha }}
       tag: v${{ needs.prepare.outputs.version }}
     secrets: inherit
+
+  linux:
+    needs: [prepare, publish]
+    if: needs.prepare.outputs.should_build == 'true' && needs.publish.outputs.published == 'true'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/build-linux.yml
+    with:
+      ref: ${{ needs.prepare.outputs.sha }}
+      release_tag: v${{ needs.prepare.outputs.version }}

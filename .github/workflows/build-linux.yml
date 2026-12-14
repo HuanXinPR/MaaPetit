@@ -1,0 +1,147 @@
+name: Build Linux x86_64
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        required: false
+        type: string
+      release_tag:
+        required: false
+        type: string
+        default: ''
+      create_release:
+        required: false
+        type: boolean
+        default: false
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional GitHub Release tag (e.g. v0.2.5-beta.1) to attach the Linux tar.gz archive. Leave blank for artifact only.'
+        required: false
+        default: ''
+      create_release:
+        description: 'If release_tag does not exist yet, create a GitHub prerelease for it.'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-linux-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build portable Linux x86_64 tar.gz
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          persist-credentials: false
+
+      - name: Install Linux Tauri & OpenCV system libraries
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            libsoup-3.0-dev \
+            build-essential \
+            pkg-config \
+            libgl1
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Install standalone pinned Python runtime
+        run: |
+          py_ver="$(tr -d '[:space:]' < .python-version)"
+          uv python install --managed-python "$py_ver"
+          uv python find --managed-python "$py_ver"
+
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: client/package.json
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+          cache-dependency-path: client/pnpm-lock.yaml
+
+      - name: Install pinned Rust toolchain
+        run: rustup show
+
+      - name: Restore Rust compilation cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: client/src-tauri
+          prefix-key: v1-rust-linux-release
+          cache-on-failure: false
+
+      - name: Build Linux desktop client binary (no-bundle)
+        env:
+          CARGO_INCREMENTAL: '0'
+        run: |
+          pnpm --dir client install --frozen-lockfile
+          pnpm --dir client run build:app
+          ls -lh client/src-tauri/target/release/mxu
+
+      - name: Package and verify portable Linux tar.gz
+        run: |
+          uv run --no-project python scripts/package_linux.py package
+          ls -lh artifacts/
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: MaaPetit-Linux-x86_64
+          path: artifacts/MaaPetit-*-linux-x86_64.tar.gz*
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Attach Linux tar.gz to GitHub Release
+    needs: [build]
+    if: >-
+      inputs.release_tag != '' &&
+      (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: MaaPetit-Linux-x86_64
+          path: artifacts
+
+      - name: Upload Linux archive to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          CREATE_RELEASE: ${{ inputs.create_release }}
+        run: |
+          ls -lh artifacts/
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" artifacts/MaaPetit-*-linux-x86_64.tar.gz* \
+              --repo "$GITHUB_REPOSITORY" --clobber
+          elif [ "$CREATE_RELEASE" = "true" ]; then
+            gh release create "$RELEASE_TAG" artifacts/MaaPetit-*-linux-x86_64.tar.gz* \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --prerelease \
+              --title "MaaPetit $RELEASE_TAG (Linux Preview)" \
+              --notes "Linux x86_64 预编译便携包（tar.gz）。解压后运行 \`./MaaPetit.sh\` 启动。"
+          else
+            echo "::error::Release $RELEASE_TAG does not exist yet. Wait for Build Windows x64 to publish it, or set create_release=true."
+            exit 1
+          fi

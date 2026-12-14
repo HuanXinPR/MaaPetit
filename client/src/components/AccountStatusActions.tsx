@@ -1,15 +1,19 @@
-import { useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
 import { useTranslation } from 'react-i18next';
 import clsx from 'clsx';
 import {
+  Bug,
   ChefHat,
   ChevronRight,
   Clock,
+  Compass,
   Flower2,
+  LibraryBig,
   SlidersHorizontal,
   Sparkles,
   Sprout,
   Store,
+  Users,
 } from 'lucide-react';
 import {
   cropMarketWindowInfo,
@@ -25,11 +29,31 @@ import {
 import { explorationFeatures } from '@/types/exploration';
 import { isTauri } from '@/utils/paths';
 import type { FlowerColorId, FlowerFamilyId } from '@/utils/flowerHybrid';
-import { CookingWorkbenchModal } from './CookingWorkbenchModal';
-import { CropWorkbenchModal, type CropWorkbenchTab } from './CropWorkbenchModal';
-import { FlowerWorkbenchModal } from './FlowerWorkbenchModal';
+import type { CropWorkbenchTab } from './CropWorkbenchModal';
 import { ASSIST_ITEMS, ResidentAssistModal } from './ResidentAssistModal';
 import { SwitchTrack } from './ui/SwitchTrack';
+
+const FlowerWorkbenchModal = lazy(() => import('./FlowerWorkbenchModal').then((module) => ({ default: module.FlowerWorkbenchModal })));
+const CropWorkbenchModal = lazy(() => import('./CropWorkbenchModal').then((module) => ({ default: module.CropWorkbenchModal })));
+const CookingWorkbenchModal = lazy(() => import('./CookingWorkbenchModal').then((module) => ({ default: module.CookingWorkbenchModal })));
+const NeighborWorkbenchModal = lazy(() => import('./NeighborWorkbenchModal').then((module) => ({ default: module.NeighborWorkbenchModal })));
+const CreatureWorkbenchModal = lazy(() => import('./CreatureWorkbenchModal').then((module) => ({ default: module.CreatureWorkbenchModal })));
+const StarseaWorkbenchModal = lazy(() => import('./StarseaWorkbenchModal').then((module) => ({ default: module.StarseaWorkbenchModal })));
+
+type Workbench =
+  | { type: 'flower'; target?: { family: FlowerFamilyId; color: FlowerColorId; openDetail?: boolean } }
+  | { type: 'crop'; tab: CropWorkbenchTab }
+  | { type: 'cooking' | 'neighbor' | 'creature'; id?: string }
+  | { type: 'starsea'; id?: string; highlight?: string };
+
+const workbenches = [
+  { type: 'flower', icon: Flower2, title: 'quickAssist.flowerTileTitle' },
+  { type: 'crop', icon: Sprout, title: 'quickAssist.cropTileTitle' },
+  { type: 'cooking', icon: ChefHat, title: 'quickAssist.cookingTileTitle' },
+  { type: 'neighbor', icon: Users, title: 'handbook.neighbors' },
+  { type: 'creature', icon: Bug, title: 'handbook.creatures' },
+  { type: 'starsea', icon: Compass, title: 'handbook.starsea' },
+] as const;
 
 export interface AccountStatusActionsProps {
   compact?: boolean;
@@ -50,25 +74,26 @@ export function AccountStatusActions({ compact = false }: AccountStatusActionsPr
   const { enabled: assistEnabled, status: assistStatus, error: assistError } = useExplorationStore();
   const [now, setNow] = useState(() => Date.now());
   const [assistModalOpen, setAssistModalOpen] = useState(false);
-  const [flowerOpen, setFlowerOpen] = useState(false);
-  const [flowerJumpTarget, setFlowerJumpTarget] = useState<{
-    family: FlowerFamilyId;
-    color: FlowerColorId;
-  } | null>(null);
-  const [cropOpen, setCropOpen] = useState(false);
-  const [cropInitialTab, setCropInitialTab] = useState<CropWorkbenchTab>('radiant');
-  const [cookingOpen, setCookingOpen] = useState(false);
+  const [workbench, setWorkbench] = useState<Workbench | null>(null);
+  const [opened, setOpened] = useState<Set<Workbench['type']>>(() => new Set());
+  const origin = useRef<HTMLElement | null>(null);
+  const closeWorkbench = useCallback(() => {
+    setWorkbench(null);
+    requestAnimationFrame(() => origin.current?.focus());
+  }, []);
 
-  const openCropWorkbench = (tab: CropWorkbenchTab = 'radiant') => {
-    setCropInitialTab(tab);
-    setCropOpen(true);
+  const openWorkbench = (next: Workbench) => {
+    if (!workbench && document.activeElement instanceof HTMLElement) origin.current = document.activeElement;
+    setOpened((previous) => previous.has(next.type) ? previous : new Set([...previous, next.type]));
+    setWorkbench(next);
   };
-
-  const handleJumpToFlower = (family: FlowerFamilyId, color: FlowerColorId) => {
-    setCropOpen(false);
-    setFlowerJumpTarget({ family, color });
-    setFlowerOpen(true);
-  };
+  const openTile = (type: Workbench['type']) => openWorkbench(type === 'crop' ? { type, tab: 'radiant' } : { type });
+  const jumpToFlower = (family: FlowerFamilyId, color: FlowerColorId) =>
+    openWorkbench({ type: 'flower', target: { family, color, openDetail: true } });
+  const jumpToRecipe = (id: string) => openWorkbench({ type: 'cooking', id });
+  const jumpToNeighbor = (id: string) => openWorkbench({ type: 'neighbor', id });
+  const jumpToStarsea = (id: string, highlight?: string) => openWorkbench({ type: 'starsea', id, highlight });
+  const jumpToCreature = (id: string) => openWorkbench({ type: 'creature', id });
 
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 30000);
@@ -103,9 +128,36 @@ export function AccountStatusActions({ compact = false }: AccountStatusActionsPr
     setExplorationEnabled(true);
   };
 
+  const loading = workbench && <div role="status" className="fixed inset-0 z-[130] grid place-items-center bg-black/60 text-white">{t('handbook.loading')}</div>;
+  const dialogs = (
+    <>
+      <Suspense fallback={workbench?.type === 'flower' ? loading : null}>
+        {opened.has('flower') && <FlowerWorkbenchModal open={workbench?.type === 'flower'} onClose={closeWorkbench}
+          initialTarget={workbench?.type === 'flower' ? workbench.target : null} onJumpToNeighbor={jumpToNeighbor} onJumpToStarsea={jumpToStarsea} />}
+      </Suspense>
+      <Suspense fallback={workbench?.type === 'crop' ? loading : null}>
+        {opened.has('crop') && <CropWorkbenchModal open={workbench?.type === 'crop'} onClose={closeWorkbench}
+          initialTab={workbench?.type === 'crop' ? workbench.tab : 'radiant'} onJumpToFlower={jumpToFlower} onJumpToRecipe={jumpToRecipe} />}
+      </Suspense>
+      <Suspense fallback={workbench?.type === 'cooking' ? loading : null}>
+        {opened.has('cooking') && <CookingWorkbenchModal open={workbench?.type === 'cooking'} onClose={closeWorkbench}
+          initialRecipeId={workbench?.type === 'cooking' ? workbench.id : null} onJumpToNeighbor={jumpToNeighbor} />}
+      </Suspense>
+      <Suspense fallback={loading}>
+        {workbench?.type === 'neighbor' && <NeighborWorkbenchModal open onClose={closeWorkbench}
+          initialNeighborId={workbench.id} onJumpToRecipe={jumpToRecipe} onJumpToStarsea={jumpToStarsea} />}
+        {workbench?.type === 'creature' && <CreatureWorkbenchModal open onClose={closeWorkbench}
+          initialCreatureId={workbench.id} onJumpToStarsea={jumpToStarsea} />}
+        {workbench?.type === 'starsea' && <StarseaWorkbenchModal open onClose={closeWorkbench}
+          initialIsletId={workbench.id} initialHighlightCreatureId={workbench.highlight} onJumpToCreature={jumpToCreature}
+          onJumpToFlower={jumpToFlower} onJumpToNeighbor={jumpToNeighbor} />}
+      </Suspense>
+    </>
+  );
+
   if (compact) {
     return (
-      <div className="flex items-center gap-1.5 px-1">
+      <div className="flex min-w-0 flex-wrap items-center gap-1.5 px-1">
         <span
           className="inline-flex items-center gap-1.5 rounded-md border border-border bg-bg-secondary px-2.5 py-1 text-xs text-text-secondary tabular-nums"
           title={t('quickAssist.resetTooltip', { dayKey, countdown: resetCountdown })}
@@ -113,36 +165,24 @@ export function AccountStatusActions({ compact = false }: AccountStatusActionsPr
           <Clock className="h-3.5 w-3.5 text-accent" />
           {t('quickAssist.resetCompact', { countdown: resetCountdown })}
         </span>
-        <button
-          type="button"
-          onClick={() => {
-            setFlowerJumpTarget(null);
-            setFlowerOpen(true);
-          }}
-          className="inline-flex items-center gap-1.5 rounded-md border border-border bg-bg-secondary px-2.5 py-1 text-xs font-medium text-text-primary transition-colors hover:border-accent/40 hover:bg-accent/10 hover:text-accent"
-          title={t('quickAssist.flowerWorkbenchTooltip')}
-        >
-          <Flower2 className="h-3.5 w-3.5 text-accent" />
-          {t('quickAssist.flowerWorkbenchShort')}
-        </button>
-        <button
-          type="button"
-          onClick={() => openCropWorkbench('radiant')}
-          className="inline-flex items-center gap-1.5 rounded-md border border-border bg-bg-secondary px-2.5 py-1 text-xs font-medium text-text-primary transition-colors hover:border-accent/40 hover:bg-accent/10 hover:text-accent"
-          title={t('quickAssist.cropWorkbenchTooltip')}
-        >
-          <Sprout className="h-3.5 w-3.5 text-accent" />
-          {t('quickAssist.cropWorkbenchShort')}
-        </button>
-        <button
-          type="button"
-          onClick={() => setCookingOpen(true)}
-          className="inline-flex items-center gap-1.5 rounded-md border border-border bg-bg-secondary px-2.5 py-1 text-xs font-medium text-text-primary transition-colors hover:border-accent/40 hover:bg-accent/10 hover:text-accent"
-          title={t('quickAssist.cookingWorkbenchTooltip')}
-        >
-          <ChefHat className="h-3.5 w-3.5 text-accent" />
-          {t('quickAssist.cookingWorkbenchShort')}
-        </button>
+        <details className="relative shrink-0">
+          <summary className="flex cursor-pointer list-none items-center gap-1 rounded-md border border-border bg-bg-secondary px-2 py-1 text-text-primary"
+            aria-label={t('handbook.menu')} title={t('handbook.menu')}>
+            <LibraryBig className="h-4 w-4 text-accent" />
+          </summary>
+          <div className="absolute right-0 top-full z-50 mt-1 min-w-44 space-y-1 rounded-lg border border-border bg-bg-secondary p-1.5 shadow-xl">
+            {workbenches.map(({ type, icon: Icon, title }) => <button key={type} type="button"
+              onClick={(event: MouseEvent<HTMLButtonElement>) => {
+                const details = event.currentTarget.closest('details');
+                details?.querySelector('summary')?.focus();
+                if (details) details.open = false;
+                openTile(type);
+              }}
+              className="flex w-full items-center gap-2 rounded-md p-2 text-left text-sm text-text-primary hover:bg-bg-hover">
+              <Icon size={15} className="shrink-0 text-accent" /> {t(title)}
+            </button>)}
+          </div>
+        </details>
         {isTauri() && (
           <>
             <button
@@ -197,18 +237,7 @@ export function AccountStatusActions({ compact = false }: AccountStatusActionsPr
           onClose={() => setAssistModalOpen(false)}
           hotkeyLabel={dialogueHotkey}
         />
-        <FlowerWorkbenchModal
-          open={flowerOpen}
-          onClose={() => setFlowerOpen(false)}
-          initialTarget={flowerJumpTarget}
-        />
-        <CropWorkbenchModal
-          open={cropOpen}
-          onClose={() => setCropOpen(false)}
-          initialTab={cropInitialTab}
-          onJumpToFlower={handleJumpToFlower}
-        />
-        <CookingWorkbenchModal open={cookingOpen} onClose={() => setCookingOpen(false)} />
+        {dialogs}
       </div>
     );
   }
@@ -242,7 +271,7 @@ export function AccountStatusActions({ compact = false }: AccountStatusActionsPr
 
         <button
           type="button"
-          onClick={() => openCropWorkbench('market')}
+          onClick={() => openWorkbench({ type: 'crop', tab: 'market' })}
           className="flex flex-col justify-between gap-1 rounded-xl border border-border/70 bg-bg-primary/70 px-2.5 py-2 text-left transition-colors hover:border-accent/45 hover:bg-accent/10 group"
           title={`${t('quickAssist.marketNextCountdown', {
             next: market.nextLabel,
@@ -272,61 +301,15 @@ export function AccountStatusActions({ compact = false }: AccountStatusActionsPr
         </button>
       </div>
 
-      {/* 三大工作台：紧凑 3 列图标磁贴 */}
+      {/* 六大工作台 */}
       <div className="grid grid-cols-3 gap-2">
-        <button
-          type="button"
-          onClick={() => {
-            setFlowerJumpTarget(null);
-            setFlowerOpen(true);
-          }}
-          className="flex flex-col items-center gap-1.5 rounded-xl border border-border/70 bg-bg-primary/70 px-2 py-2.5 text-center transition-colors hover:border-accent/45 hover:bg-accent/10 group"
-          title={t('quickAssist.flowerWorkbenchTooltip')}
-        >
-          <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-pink-500/16 text-pink-600 dark:text-pink-300 transition-transform group-hover:scale-105">
-            <Flower2 className="h-4 w-4" />
-          </span>
-          <span className="max-w-full truncate text-[12.5px] font-semibold leading-tight text-text-primary group-hover:text-accent transition-colors">
-            {t('quickAssist.flowerTileTitle')}
-          </span>
-          <span className="max-w-full truncate text-[11.5px] leading-tight text-text-secondary">
-            {t('quickAssist.flowerTileSub')}
-          </span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => openCropWorkbench('radiant')}
-          className="flex flex-col items-center gap-1.5 rounded-xl border border-border/70 bg-bg-primary/70 px-2 py-2.5 text-center transition-colors hover:border-accent/45 hover:bg-accent/10 group"
-          title={t('quickAssist.cropWorkbenchTooltip')}
-        >
-          <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-500/16 text-emerald-700 dark:text-emerald-300 transition-transform group-hover:scale-105">
-            <Sprout className="h-4 w-4" />
-          </span>
-          <span className="max-w-full truncate text-[12.5px] font-semibold leading-tight text-text-primary group-hover:text-accent transition-colors">
-            {t('quickAssist.cropTileTitle')}
-          </span>
-          <span className="max-w-full truncate text-[11.5px] leading-tight text-text-secondary">
-            {t('quickAssist.cropTileSub')}
-          </span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setCookingOpen(true)}
-          className="flex flex-col items-center gap-1.5 rounded-xl border border-border/70 bg-bg-primary/70 px-2 py-2.5 text-center transition-colors hover:border-accent/45 hover:bg-accent/10 group"
-          title={t('quickAssist.cookingWorkbenchTooltip')}
-        >
-          <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-amber-500/16 text-amber-700 dark:text-amber-300 transition-transform group-hover:scale-105">
-            <ChefHat className="h-4 w-4" />
-          </span>
-          <span className="max-w-full truncate text-[12.5px] font-semibold leading-tight text-text-primary group-hover:text-accent transition-colors">
-            {t('quickAssist.cookingTileTitle')}
-          </span>
-          <span className="max-w-full truncate text-[11.5px] leading-tight text-text-secondary">
-            {t('quickAssist.cookingTileSub')}
-          </span>
-        </button>
+        {workbenches.map(({ type, icon: Icon, title }) => (
+          <button key={type} type="button" onClick={() => openTile(type)} title={t(title)} aria-haspopup="dialog"
+            className="group flex min-w-0 flex-col items-center gap-1.5 rounded-xl border border-border/70 bg-bg-primary px-1 py-2.5 text-center hover:border-accent/50 hover:bg-accent/10">
+            <span className="grid h-8 w-8 place-items-center rounded-lg bg-accent/10 text-accent"><Icon size={16} /></span>
+            <span className="max-w-full text-[12px] font-semibold leading-tight text-text-primary [overflow-wrap:anywhere]">{t(title)}</span>
+          </button>
+        ))}
       </div>
 
       {/* 常驻辅助：上下通栏结构 */}
@@ -463,18 +446,7 @@ export function AccountStatusActions({ compact = false }: AccountStatusActionsPr
         onClose={() => setAssistModalOpen(false)}
         hotkeyLabel={dialogueHotkey}
       />
-      <FlowerWorkbenchModal
-        open={flowerOpen}
-        onClose={() => setFlowerOpen(false)}
-        initialTarget={flowerJumpTarget}
-      />
-      <CropWorkbenchModal
-        open={cropOpen}
-        onClose={() => setCropOpen(false)}
-        initialTab={cropInitialTab}
-        onJumpToFlower={handleJumpToFlower}
-      />
-      <CookingWorkbenchModal open={cookingOpen} onClose={() => setCookingOpen(false)} />
+      {dialogs}
     </div>
   );
 }
