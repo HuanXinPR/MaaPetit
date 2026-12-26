@@ -1,0 +1,1032 @@
+"""离线单元测试：二阶段定位、缩放滑块、象限剪枝、三级配准（含 16×16 网格差）、高台视差与 12 块环投票。"""
+from __future__ import annotations
+
+import math
+from pathlib import Path
+import tempfile
+
+import cv2
+import numpy as np
+import pytest
+
+from maapetit.agent.navigation.action_guard import ReversibleActionGuard
+from maapetit.agent.navigation.coordinates import IslandCoordinateMapper, IslandElevationProvider
+from maapetit.agent.navigation.game_cache import WorldGrid
+from maapetit.agent.navigation.grid_diff_localizer import (
+    AtlasMeta,
+    AtlasRegistration,
+    ELEVATION_PARALLAX_CELLS_PER_LAYER,
+    GridDiffCalibrator,
+    GridPoint,
+    LocalizationError,
+    MapPanOdometry,
+    MapSearchBounds,
+    MapZoomEndpoint,
+    MapZoomReader,
+    MaxZoomProjection,
+    apply_elevation_parallax,
+    elevation_tier_to_parallax_layer,
+    estimate_avatar_motion_from_ring,
+    remove_elevation_parallax,
+    resolve_with_elevation_parallax,
+)
+from maapetit.agent.navigation.island_cache import IslandCacheStore
+from maapetit.agent.navigation.models import PlayerPositionCalibrator
+from maapetit.agent.navigation.positioning import (
+    PositionCalibrationMode,
+    get_position_calibrator,
+    list_position_calibrators,
+    query_player_position,
+    resolve_position_calibration_mode,
+)
+from maapetit.agent.navigation.terrain_cost import TERRAIN_CLIFF_1, TERRAIN_FLAT, TERRAIN_WATER_DEEP
+from maapetit.agent.navigation.weighted_grid import WeightedTraversableGrid
+from maapetit.agent.task_control import TaskStopped
+
+
+# ---------------------------------------------------------------------------
+# 合成底图与视角渲染工具
+# ---------------------------------------------------------------------------
+
+
+def _make_rich_atlas(
+    w_cells: int = 128, h_cells: int = 96, ppc: int = 16, seed: int = 202604
+) -> np.ndarray:
+    """构造无全局重复的高纹理彩色合成岛屿底图。"""
+    rng = np.random.default_rng(seed)
+    aw, ah = w_cells * ppc, h_cells * ppc
+    atlas = np.full((ah, aw, 3), (62, 114, 78), dtype=np.uint8)
+    for _ in range(1800):
+        cx = int(rng.integers(12, aw - 12))
+        cy = int(rng.integers(12, ah - 12))
+        rad = int(rng.integers(6, 26))
+        col = (
+            int(rng.integers(25, 220)),
+            int(rng.integers(35, 225)),
+            int(rng.integers(25, 220)),
+        )
+        shape = int(rng.integers(0, 3))
+        if shape == 0:
+            cv2.circle(atlas, (cx, cy), rad, col, -1)
+            cv2.circle(atlas, (cx, cy), max(2, rad // 2), (24, 34, 42), 2)
+        elif shape == 1:
+            cv2.rectangle(atlas, (cx - rad, cy - rad // 2), (cx + rad, cy + rad // 2), col, -1)
+            cv2.rectangle(atlas, (cx - rad, cy - rad // 2), (cx + rad, cy + rad // 2), (235, 225, 195), 2)
+        else:
+            pts = np.array(
+                [[cx, cy - rad], [cx + rad, cy + rad // 2], [cx - rad, cy + rad // 3]],
+                dtype=np.int32,
+            )
+            cv2.fillConvexPoly(atlas, pts, col)
+    # 叠加中低频色彩变化避免局部平滑区
+    noise = rng.integers(-14, 15, size=(ah // 4, aw // 4, 3), dtype=np.int16)
+    noise_up = cv2.resize(noise.astype(np.float32), (aw, ah), interpolation=cv2.INTER_LINEAR)
+    return np.clip(atlas.astype(np.float32) + noise_up, 0, 255).astype(np.uint8)
+
+
+def _render_max_zoom_frame(
+    atlas: np.ndarray,
+    atlas_meta: AtlasMeta,
+    proj: MaxZoomProjection,
+    true_cell: GridPoint,
+    anchor_uv: tuple[float, float],
+    *,
+    draw_grid: bool = False,
+    nameplate_box: tuple[float, float, float, float] | None = None,
+) -> np.ndarray:
+    """按单尺度投影从底图精确采样合成最大缩放视口帧，可选叠加 16×16 绿色 chunk 网格线与名牌遮挡。"""
+    fw, fh = proj.viewport_width, proj.viewport_height
+    ppc = atlas_meta.pixels_per_cell
+    ax_anchor = (true_cell.col - atlas_meta.grid_at_pixel_zero.col) * ppc
+    ay_anchor = (true_cell.row - atlas_meta.grid_at_pixel_zero.row) * ppc
+
+    span_w = proj.atlas_pixels_per_screen_width
+    span_h = proj.atlas_pixels_per_screen_height * proj.scale_y_ratio
+
+    xs = (np.arange(fw, dtype=np.float32) / float(fw) - anchor_uv[0]) * span_w + ax_anchor
+    ys = (np.arange(fh, dtype=np.float32) / float(fh) - anchor_uv[1]) * span_h + ay_anchor
+    map_x = np.broadcast_to(xs[None, :], (fh, fw)).copy()
+    map_y = np.broadcast_to(ys[:, None], (fh, fw)).copy()
+    frame = cv2.remap(atlas, map_x, map_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+
+    if nameplate_box is not None:
+        x0 = int(round(nameplate_box[0] * fw))
+        y0 = int(round(nameplate_box[1] * fh))
+        x1 = int(round(nameplate_box[2] * fw))
+        y1 = int(round(nameplate_box[3] * fh))
+        cv2.rectangle(frame, (x0, y0), (x1, y1), (248, 245, 232), -1)
+        cv2.rectangle(frame, (x0, y0), (x1, y1), (42, 32, 26), 4)
+
+    if draw_grid:
+        # 按真实 16×16 区块边界绘制 3px 绿色加载网格线，确保帧差精确锁定 (col % 16, row % 16)
+        col_min = int(math.floor((xs[0] / ppc + atlas_meta.grid_at_pixel_zero.col) / 16.0))
+        col_max = int(math.ceil((xs[-1] / ppc + atlas_meta.grid_at_pixel_zero.col) / 16.0))
+        row_min = int(math.floor((ys[0] / ppc + atlas_meta.grid_at_pixel_zero.row) / 16.0))
+        row_max = int(math.ceil((ys[-1] / ppc + atlas_meta.grid_at_pixel_zero.row) / 16.0))
+
+        for k in range(col_min, col_max + 1):
+            c_atlas = (k * 16.0 - atlas_meta.grid_at_pixel_zero.col) * ppc
+            ux = (c_atlas - ax_anchor) / span_w + anchor_uv[0]
+            px = int(round(ux * fw))
+            if 0 <= px < fw:
+                cv2.line(frame, (px, 0), (px, fh - 1), (40, 235, 60), 3)
+        for m in range(row_min, row_max + 1):
+            r_atlas = (m * 16.0 - atlas_meta.grid_at_pixel_zero.row) * ppc
+            uy = (r_atlas - ay_anchor) / span_h + anchor_uv[1]
+            py = int(round(uy * fh))
+            if 0 <= py < fh:
+                cv2.line(frame, (0, py), (fw - 1, py), (40, 235, 60), 3)
+
+    return frame
+
+
+def _make_zoom_slider_frame(
+    fw: int, fh: int, norm_y: float | None, *, bgr: tuple[int, int, int] = (35, 210, 245), bottom_bar: bool = True
+) -> np.ndarray:
+    """合成带左侧黄色平顶滑块与底部浅色栏的 M 地图测试帧。"""
+    frame = np.full((fh, fw, 3), (42, 46, 52), dtype=np.uint8)
+    if norm_y is not None:
+        # 滑块宽约 0.018*fw，位于 ROI (0.020..0.055) 内部不触边
+        x0 = int(round(fw * 0.027))
+        x1 = int(round(fw * 0.047))
+        y0 = int(round(fh * norm_y))
+        y1 = min(fh - 1, y0 + max(8, int(round(fh * 0.020))))
+        frame[y0:y1, x0:x1] = bgr
+    if bottom_bar:
+        bx0, by0 = int(round(fw * 0.08)), int(round(fh * 0.72))
+        bx1, by1 = int(round(fw * 0.25)), int(round(fh * 0.75))
+        frame[by0:by1, bx0:bx1] = (225, 228, 232)
+    return frame
+
+
+# ---------------------------------------------------------------------------
+# 1. MapZoomReader
+# ---------------------------------------------------------------------------
+
+
+def test_map_zoom_reader_endpoints_and_two_frame_confirmation() -> None:
+    reader = MapZoomReader()
+    f_max = _make_zoom_slider_frame(1280, 720, MapZoomReader.TRACK_TOP_NORM_Y)
+    f_mid = _make_zoom_slider_frame(
+        2560, 1440, 0.5 * (MapZoomReader.TRACK_TOP_NORM_Y + MapZoomReader.TRACK_BOTTOM_NORM_Y)
+    )
+    f_min = _make_zoom_slider_frame(1280, 720, MapZoomReader.TRACK_BOTTOM_NORM_Y)
+    f_night_min = _make_zoom_slider_frame(1280, 720, MapZoomReader.TRACK_BOTTOM_NORM_Y, bgr=(18, 102, 118))
+    f_none = _make_zoom_slider_frame(1280, 720, None)
+
+    r_max = reader.read(f_max)
+    r_mid = reader.read(f_mid)
+    r_min = reader.read(f_min)
+    r_night = reader.read(f_night_min)
+    r_none = reader.read(f_none)
+
+    assert r_max.fraction is not None and r_max.fraction >= 0.95
+    assert r_max.endpoint == MapZoomEndpoint.MAX and r_max.bottom_bar_detected is True
+    assert r_mid.fraction is not None and abs(r_mid.fraction - 0.50) <= 0.03
+    assert r_mid.endpoint == MapZoomEndpoint.MID
+    assert r_min.fraction is not None and r_min.fraction <= 0.05
+    assert r_min.endpoint == MapZoomEndpoint.MIN
+    assert r_night.fraction is not None and r_night.endpoint == MapZoomEndpoint.MIN
+    assert r_none.fraction is None and r_none.endpoint == MapZoomEndpoint.UNKNOWN
+
+    # 连续 2 帧确认逻辑
+    assert MapZoomReader.is_two_frame_min_confirmed(r_min.fraction, r_night.fraction)
+    assert not MapZoomReader.is_two_frame_min_confirmed(r_min.fraction, r_mid.fraction)
+    assert not MapZoomReader.is_two_frame_min_confirmed(None, r_min.fraction)
+    assert MapZoomReader.is_two_frame_max_confirmed(r_max.fraction, 0.96)
+    assert not MapZoomReader.is_two_frame_max_confirmed(0.94, 0.99)
+
+
+# ---------------------------------------------------------------------------
+# 2. MapPanOdometry 象限剪枝与重叠缓冲带
+# ---------------------------------------------------------------------------
+
+
+def test_map_pan_odometry_quadrant_pruning_and_center_buffer() -> None:
+    odo = MapPanOdometry(208.0, 144.0)
+    # 未平移居中时应保持无剪枝
+    b0 = odo.build_search_bounds((0.50, 0.43), is_max_zoom=True)
+    assert b0.quadrant_label == "Center"
+    assert not b0.is_constrained(208.0, 144.0)
+
+    # 向西北平移（Min 缩放对角线 0.78 衰减）：应物理剪除东南反象限，但保留中轴重叠缓冲带
+    odo.record_pan("AW", 140, is_max_zoom=False)
+    b_nw = odo.build_search_bounds((0.50, 0.43), is_max_zoom=True)
+    assert b_nw.quadrant_label == "NW"
+    assert b_nw.min_col == 0.0 and b_nw.min_row == 0.0
+    # buffer_x = clamp(208*0.12, 10..24) = 24.0; buffer_y = clamp(144*0.12, 10..24) = 17.28
+    assert b_nw.max_col == pytest.approx(104.0 + 24.0, abs=1e-6)
+    assert b_nw.max_row == pytest.approx(72.0 + 17.28, abs=1e-6)
+    assert b_nw.contains(115.0, 80.0)  # 中轴缓冲带内不误剪
+    assert not b_nw.contains(165.0, 115.0)  # 东南反象限被物理剪除
+
+    # Max 缩放向东南平移
+    odo_se = MapPanOdometry(208.0, 144.0)
+    odo_se.record_pan("D", 160, is_max_zoom=True)
+    odo_se.record_pan("S", 160, is_max_zoom=True)
+    b_se = odo_se.build_search_bounds((0.50, 0.43), is_max_zoom=True)
+    assert b_se.quadrant_label == "SE"
+    assert b_se.min_col == pytest.approx(104.0 - 24.0, abs=1e-6)
+    assert b_se.min_row == pytest.approx(72.0 - 17.28, abs=1e-6)
+    assert not b_se.contains(40.0, 20.0)
+
+
+# ---------------------------------------------------------------------------
+# 3. AtlasRegistration 三级单尺度配准 + 昼夜抗性 + 16×16 网格差 + 海洋惩罚与先验偏好
+# ---------------------------------------------------------------------------
+
+
+def test_atlas_registration_three_stages_day_night_and_grid_diff() -> None:
+    atlas = _make_rich_atlas(128, 96, ppc=16, seed=7771)
+    atlas_meta = AtlasMeta(pixels_per_cell=16.0, width_cells=128.0, height_cells=96.0)
+    reg = AtlasRegistration(atlas_downsample=0.25)
+
+    fw, fh = 1280, 720
+    proj = AtlasRegistration.build_aspect_normalized_default_projection(fw, fh, atlas_meta)
+    true_cell = GridPoint(col=54.35, row=41.70)
+    anchor_uv = (0.50, 0.43)
+    plate_box = (0.45, 0.37, 0.55, 0.44)
+
+    # 拒绝错配视口分辨率（严禁多尺度盲搜）
+    with pytest.raises(LocalizationError) as bad_vp:
+        reg.register(np.zeros((1080, 1920, 3), np.uint8), atlas, atlas_meta, proj, anchor_uv)
+    assert bad_vp.value.reason == "projection_missing"
+
+    # Stage 1: 带名牌均值遮蔽的纯 RGB 单尺度配准
+    plain_day = _render_max_zoom_frame(atlas, atlas_meta, proj, true_cell, anchor_uv, nameplate_box=plate_box)
+    res1 = reg.register(plain_day, atlas, atlas_meta, proj, anchor_uv, nameplate_box=plate_box)
+    assert res1.stage == "rgb"
+    assert math.hypot(res1.point.col - true_cell.col, res1.point.row - true_cell.row) <= 0.8
+
+    # Stage 2: 模拟剧烈昼夜偏色 + 局部重装块（保持正常灰度纹理方差 >= 8，但压低纯 RGB NCC 至 Stage 1 阈值以下）
+    # -> 触发 0.55*RGB + 0.45*SobelGradMag 抗光照配准
+    night = plain_day.astype(np.float32)
+    # 通道轮换 + 夜晚冷蓝偏移 + 非线性对比度，使纯 RGB 颜色相关性骤降而地形边缘轮廓仍强一致
+    night_b = np.clip(night[:, :, 2] * 0.70 + 65.0, 0, 255)
+    night_g = np.clip(night[:, :, 0] * 0.72 + 20.0, 0, 255)
+    night_r = np.clip(night[:, :, 1] * 0.65 + 15.0, 0, 255)
+    night_u8 = np.stack([night_b, night_g, night_r], axis=2).astype(np.uint8)
+    # 局部重装色块进一步压低纯 RGB 分数
+    cv2.rectangle(night_u8, (310, 140), (470, 270), (145, 80, 185), -1)
+    bounds = MapSearchBounds(min_col=20.0, max_col=90.0, min_row=15.0, max_row=75.0, quadrant_label="NW")
+    res2 = reg.register(
+        night_u8,
+        atlas,
+        atlas_meta,
+        proj,
+        anchor_uv,
+        nameplate_box=plate_box,
+        search_bounds=bounds,
+        min_score=0.92,
+    )
+    assert res2.stage == "rgb_grad_fused"
+    assert math.hypot(res2.point.col - true_cell.col, res2.point.row - true_cell.row) <= 1.2
+
+    # Stage 3: 16×16 加载网格开关帧差分锁死精确子 chunk 偏移 (col % 16, row % 16)
+    grid_frame = _render_max_zoom_frame(
+        atlas, atlas_meta, proj, true_cell, anchor_uv, draw_grid=True, nameplate_box=plate_box
+    )
+    cal_proj = AtlasRegistration.try_calibrate_projection_from_grid_diff(
+        plain_day, grid_frame, atlas_meta, reference_projection=proj
+    )
+    assert cal_proj is not None
+    assert cal_proj.projection_id == "grid-diff-calibrated"
+    assert abs(cal_proj.atlas_pixels_per_screen_width / proj.atlas_pixels_per_screen_width - 1.0) <= 0.05
+
+    res3 = reg.try_resolve_from_grid_diff(
+        plain_day,
+        grid_frame,
+        atlas,
+        atlas_meta,
+        cal_proj,
+        anchor_uv,
+        nameplate_box=plate_box,
+        prior_cell=GridPoint(true_cell.col + 1.5, true_cell.row - 1.2),
+        max_prior_radius_cells=14.0,
+        search_bounds=bounds,
+        world_size_cells=(128.0, 96.0),
+    )
+    assert res3 is not None and res3.used_perspective_grid is True and res3.stage == "grid_diff"
+    # 验证亚块偏移 (col % 16, row % 16) 与绝对坐标精度
+    assert abs((res3.point.col % 16.0) - (true_cell.col % 16.0)) <= 0.35
+    assert abs((res3.point.row % 16.0) - (true_cell.row % 16.0)) <= 0.35
+    assert math.hypot(res3.point.col - true_cell.col, res3.point.row - true_cell.row) <= 0.40
+
+
+def test_grid_diff_ocean_penalty_and_symmetric_prior_preference() -> None:
+    """验证两个相距 32 格的完全对称区块：海洋格惩罚 `-0.18` 与先验距离偏好 `-0.08 * distRatio^2` 精准破局。"""
+    ppc = 16
+    atlas = _make_rich_atlas(128, 96, ppc=ppc, seed=8822)
+    # 将 chunk (2, 2) 周围 48×48 格区域原样复制到 chunk (4, 2)（整整偏移 +32 格），制造对称双胞胎区块
+    src_x0, src_y0 = 16 * ppc, 16 * ppc
+    dst_x0, dst_y0 = 48 * ppc, 16 * ppc
+    span_px = 48 * ppc
+    patch = atlas[src_y0 : src_y0 + span_px, src_x0 : src_x0 + span_px].copy()
+    # 略微避开重叠：直接把 (16..48, 16..64) 复制到 (64..96, 16..64)，整偏移 +48 格（3 个 chunk）
+    src_w, src_h = 44 * ppc, 48 * ppc
+    patch = atlas[16 * ppc : 16 * ppc + src_h, 16 * ppc : 16 * ppc + src_w].copy()
+    atlas[16 * ppc : 16 * ppc + src_h, 64 * ppc : 64 * ppc + src_w] = patch
+
+    atlas_meta = AtlasMeta(pixels_per_cell=float(ppc), width_cells=128.0, height_cells=96.0)
+    reg = AtlasRegistration(atlas_downsample=0.25)
+    proj = AtlasRegistration.build_aspect_normalized_default_projection(1280, 720, atlas_meta)
+
+    twin_left = GridPoint(col=37.4, row=39.6)
+    twin_right = GridPoint(col=85.4, row=39.6)  # 与 twin_left 相距恰好 +48 格（3*16）且外观完全一致
+    anchor_uv = (0.50, 0.43)
+
+    plain = _render_max_zoom_frame(atlas, atlas_meta, proj, twin_right, anchor_uv)
+    grid = _render_max_zoom_frame(atlas, atlas_meta, proj, twin_right, anchor_uv, draw_grid=True)
+
+    # 1) 海洋格惩罚 -0.18：把左双胞胎标记为不可站立海洋格，右双胞胎可站立 -> 必选右双胞胎
+    res_ocean = reg.try_resolve_from_grid_diff(
+        plain,
+        grid,
+        atlas,
+        atlas_meta,
+        proj,
+        anchor_uv,
+        world_size_cells=(128.0, 96.0),
+        is_plausible_cell=lambda c, _r: c >= 60,
+    )
+    assert res_ocean is not None
+    assert math.hypot(res_ocean.point.col - twin_right.col, res_ocean.point.row - twin_right.row) <= 0.6
+
+    # 2) 对称先验窗口内 -0.08 * distRatio^2：整幅底图按 16 格周期水平平铺，确保相距 16 格的两个候选
+    # 在完整模板视窗内 RGB 与 Sobel 得分完全相同，仅靠先验距离偏好破局
+    tile16 = atlas[:, 16 * ppc : 32 * ppc].copy()
+    for rep in range(8):
+        atlas[:, rep * 16 * ppc : (rep + 1) * 16 * ppc] = tile16
+    p_a = GridPoint(col=43.25, row=40.5)
+    p_b = GridPoint(col=59.25, row=40.5)
+    plain_rep = _render_max_zoom_frame(atlas, atlas_meta, proj, p_a, anchor_uv)
+    grid_rep = _render_max_zoom_frame(atlas, atlas_meta, proj, p_a, anchor_uv, draw_grid=True)
+
+    res_prior_a = reg.try_resolve_from_grid_diff(
+        plain_rep,
+        grid_rep,
+        atlas,
+        atlas_meta,
+        proj,
+        anchor_uv,
+        prior_cell=GridPoint(44.0, 40.5),
+        max_prior_radius_cells=20.0,
+        world_size_cells=(128.0, 96.0),
+    )
+    assert res_prior_a is not None
+    assert math.hypot(res_prior_a.point.col - p_a.col, res_prior_a.point.row - p_a.row) <= 0.6
+
+    res_prior_b = reg.try_resolve_from_grid_diff(
+        plain_rep,
+        grid_rep,
+        atlas,
+        atlas_meta,
+        proj,
+        anchor_uv,
+        prior_cell=GridPoint(58.5, 40.5),
+        max_prior_radius_cells=20.0,
+        world_size_cells=(128.0, 96.0),
+    )
+    assert res_prior_b is not None
+    assert math.hypot(res_prior_b.point.col - p_b.col, res_prior_b.point.row - p_b.row) <= 0.6
+
+
+# ---------------------------------------------------------------------------
+# 4. 27° 高台视差补偿（0.765 格/层）
+# ---------------------------------------------------------------------------
+
+
+def test_elevation_parallax_compensation_and_cliff_rim_lift() -> None:
+    assert ELEVATION_PARALLAX_CELLS_PER_LAYER == pytest.approx(0.765, abs=1e-9)
+
+    p_ground = GridPoint(col=60.0, row=50.0)
+    p_atlas = apply_elevation_parallax(p_ground.col, p_ground.row, 2)
+    assert p_atlas.col == 60.0
+    assert p_atlas.row == pytest.approx(50.0 - 1.53, abs=1e-6)
+
+    p_back = remove_elevation_parallax(p_atlas.col, p_atlas.row, 2)
+    assert p_back.col == pytest.approx(p_ground.col, abs=1e-6)
+    assert p_back.row == pytest.approx(p_ground.row, abs=1e-6)
+
+    # Layer 0 不偏移
+    assert apply_elevation_parallax(10.0, 20.0, 0) == GridPoint(10.0, 20.0)
+    assert remove_elevation_parallax(10.0, 20.0, 0) == GridPoint(10.0, 20.0)
+
+    # 透视网格直算点不再重复补偿；北崖缘格向南抬升至 2 层高台
+    def layer_at(_c: int, r: int) -> int:
+        return 2 if r >= 50 else 0
+
+    pt_grid, ly_grid = resolve_with_elevation_parallax(
+        GridPoint(60.0, 52.0), layer_at=layer_at, used_perspective_grid=True
+    )
+    assert pt_grid == GridPoint(60.0, 52.0) and ly_grid == 2
+
+    pt_lifted, ly_lifted = resolve_with_elevation_parallax(
+        GridPoint(60.0, 49.0),
+        layer_at=layer_at,
+        used_perspective_grid=False,
+        is_cliff_at=lambda _c, r: r == 49,
+    )
+    assert ly_lifted == 2
+    assert pt_lifted.row == pytest.approx(49.0 + 2 * 0.765, abs=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# 5. 无箭头遮挡保底：12 块外围地形环投票 (< 6° 误差)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("true_dc", "true_dr", "pan_px"),
+    [
+        (2.4, -3.2, (18.0, -12.0)),   # 东北向，含视口平移
+        (-3.5, 2.0, (-22.0, 14.0)),   # 西南向
+        (0.4, 4.1, (10.0, 24.0)),     # 偏南向
+        (-2.8, -2.5, (-15.0, -18.0)), # 西北向
+    ],
+)
+def test_estimate_avatar_motion_from_ring_without_arrow_under_6_deg(
+    true_dc: float, true_dr: float, pan_px: tuple[float, float]
+) -> None:
+    sx, sy = 16.0, 16.0
+    world = _make_rich_atlas(120, 90, ppc=16, seed=4242)
+    fw, fh = 1280, 720
+    # 角色在 before 中位于屏幕中心附近，世界坐标对应 (60, 45)
+    cam_before_x, cam_before_y = 60.0 * sx, 45.0 * sy
+    from_xy = (640.0, 360.0)
+    to_xy = (from_xy[0] + pan_px[0], from_xy[1] + pan_px[1])
+
+    # 在 before 中从 world 截取以 cam_before 为中心的视口
+    x0_b = int(round(cam_before_x - from_xy[0]))
+    y0_b = int(round(cam_before_y - from_xy[1]))
+    before = world[y0_b : y0_b + fh, x0_b : x0_b + fw].copy()
+
+    # 角色移动 (true_dc, true_dr) 且屏幕锚点从 from_xy 变到 to_xy，
+    # 则 after 画面上同一点世界像素位于 to_xy - (true_dc*sx, true_dr*sy)
+    cam_after_x = cam_before_x + true_dc * sx
+    cam_after_y = cam_before_y + true_dr * sy
+    x0_a = cam_after_x - to_xy[0]
+    y0_a = cam_after_y - to_xy[1]
+    map_x = (np.arange(fw, dtype=np.float32) + x0_a)[None, :]
+    map_y = (np.arange(fh, dtype=np.float32) + y0_a)[:, None]
+    after = cv2.remap(
+        world,
+        np.broadcast_to(map_x, (fh, fw)).copy(),
+        np.broadcast_to(map_y, (fh, fw)).copy(),
+        interpolation=cv2.INTER_LINEAR,
+    )
+
+    # 完全涂黑角色中心区域（半径 3.5*sx，彻底抹除角色精灵与橙色箭头且不侵占外围 10*sx 环）
+    # 再在 2 个外环扇区叠加遮挡物验证 12 块中位数投票的抗遮挡鲁棒性
+    cv2.circle(before, (int(from_xy[0]), int(from_xy[1])), int(3.5 * sx), (12, 12, 12), -1)
+    cv2.circle(after, (int(to_xy[0]), int(to_xy[1])), int(3.5 * sx), (240, 240, 240), -1)
+    for bad_i in (1, 7):
+        ang = bad_i * (math.pi / 6.0)
+        ox = int(round(to_xy[0] + 10.0 * sx * math.cos(ang)))
+        oy = int(round(to_xy[1] + 10.0 * sy * math.sin(ang)))
+        cv2.rectangle(after, (ox - 40, oy - 40), (ox + 40, oy + 40), (200, 30, 180), -1)
+
+    est = estimate_avatar_motion_from_ring(
+        before,
+        after,
+        from_xy,
+        to_xy,
+        px_per_cell_x=sx,
+        px_per_cell_y=sy,
+        prior_delta_cells=(true_dc + 0.35, true_dr - 0.30),
+    )
+    assert est is not None
+    assert est.vote_count >= 8 and est.support_count >= 8
+    assert math.hypot(est.delta_col - true_dc, est.delta_row - true_dr) <= 0.35
+
+    true_yaw = math.degrees(math.atan2(true_dc, -true_dr)) % 360.0
+    ang_err = abs(((est.world_yaw_deg - true_yaw + 180.0) % 360.0) - 180.0)
+    assert ang_err < 6.0
+
+
+def test_estimate_avatar_motion_from_ring_rejects_flat_or_layer_mismatch() -> None:
+    flat = np.full((720, 1280, 3), 120, dtype=np.uint8)
+    assert estimate_avatar_motion_from_ring(
+        flat, flat, (640.0, 360.0), (640.0, 360.0), px_per_cell_x=16.0, prior_delta_cells=(2.0, 0.0)
+    ) is None
+    assert estimate_avatar_motion_from_ring(
+        flat, flat, (640.0, 360.0), (640.0, 360.0),
+        px_per_cell_x=16.0, prior_delta_cells=(2.0, 0.0), first_layer=0, last_layer=1,
+    ) is None
+
+
+# ---------------------------------------------------------------------------
+# 6. positioning.py grid_diff 模式注册与端到端离线查询
+# ---------------------------------------------------------------------------
+
+
+def test_positioning_grid_diff_mode_registration_and_query() -> None:
+    assert PositionCalibrationMode.GRID_DIFF.value == "grid_diff"
+    assert "grid_diff" in list_position_calibrators()
+    assert "image_recognition" in list_position_calibrators()
+    assert "axis_intersection" in list_position_calibrators()
+
+    cal = get_position_calibrator("grid_diff")
+    assert isinstance(cal, GridDiffCalibrator)
+    assert isinstance(cal, PlayerPositionCalibrator)
+
+    # 别名解析与既有默认行为保持不变
+    assert resolve_position_calibration_mode(explicit_mode="grid_diff") == "grid_diff"
+    assert resolve_position_calibration_mode(explicit_mode="two_stage_grid") == "grid_diff"
+    assert resolve_position_calibration_mode(explicit_mode="atlas_grid_diff") == "grid_diff"
+    assert resolve_position_calibration_mode(explicit_mode="GridDiff") == "grid_diff"
+    assert resolve_position_calibration_mode(explicit_mode="image_recognition") == "image_recognition"
+    assert resolve_position_calibration_mode(explicit_mode="axis_intersection") == "axis_intersection"
+
+    # 端到端离线校准（注入 plain_frame + grid_frame，不触碰真实窗口）
+    ppc = 16
+    wg = WorldGrid(gx_min=320, gz_min=128, width=128, height=96, meters_per_cell=0.6)
+    atlas = _make_rich_atlas(wg.width, wg.height, ppc=ppc, seed=5151)
+    atlas_meta = AtlasMeta(pixels_per_cell=float(ppc), width_cells=float(wg.width), height_cells=float(wg.height))
+    proj = AtlasRegistration.build_aspect_normalized_default_projection(1280, 720, atlas_meta)
+    true_cell = GridPoint(col=61.3, row=44.8)
+    anchor_uv = (0.50, 0.43)
+    plain = _render_max_zoom_frame(atlas, atlas_meta, proj, true_cell, anchor_uv)
+    grid = _render_max_zoom_frame(atlas, atlas_meta, proj, true_cell, anchor_uv, draw_grid=True)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cache_root = Path(tmp) / "islands"
+        store = IslandCacheStore(cache_root)
+        cid = "isle_grid_diff"
+        store.save_pano(cid, atlas)
+        store.save_meta(
+            cid,
+            {
+                "island_id": cid,
+                "planet_name": "测试星",
+                "flat_rectified": True,
+                "grid_resolution_px": ppc,
+                "world_grid": {
+                    "gx_min": wg.gx_min,
+                    "gz_min": wg.gz_min,
+                    "width": wg.width,
+                    "height": wg.height,
+                    "meters_per_cell": wg.meters_per_cell,
+                },
+            },
+        )
+        tc = np.full((wg.height, wg.width), TERRAIN_FLAT, dtype=np.uint8)
+        tc[:8, :] = TERRAIN_WATER_DEEP
+        wgrid = WeightedTraversableGrid(
+            cost=np.ones((wg.height, wg.width), dtype=np.float32),
+            jump_mask=np.zeros((wg.height, wg.width), dtype=np.uint8),
+            terrain_code=tc,
+            resolution_px=ppc,
+        )
+        store.save_grid(cid, wgrid)
+
+        mapper = IslandCoordinateMapper(
+            world_grid=wg,
+            cell_px=float(ppc),
+            elevation_provider=IslandElevationProvider(terrain_code=tc),
+            island_id=cid,
+            planet_name="测试星",
+        )
+        pos = query_player_position(
+            runtime=object(),
+            cache_root=cache_root,
+            island_id=cid,
+            mode="atlas_grid_diff",
+            ensure_map_open=False,
+            close_on_finish=False,
+            coord_mapper=mapper,
+            plain_frame=plain,
+            grid_frame=grid,
+            anchor_uv=anchor_uv,
+            projection=proj,
+        )
+        assert pos is not None
+        assert pos.calibration_mode == "grid_diff"
+        assert pos.meta["used_perspective_grid"] is True
+        assert pos.cell_xy is not None
+        assert math.hypot(pos.cell_xy[0] - true_cell.col, pos.cell_xy[1] - true_cell.row) <= 0.6
+
+
+# ---------------------------------------------------------------------------
+# 7. 盲审回归：紧先验半径网格精修不丢 coarse、真实高程 0-based 视差、开关守卫取消与 min_correlation
+# ---------------------------------------------------------------------------
+
+
+def test_register_with_grid_diff_tight_prior_uses_linear_projector_and_keeps_coarse(monkeypatch) -> None:
+    atlas = _make_rich_atlas(128, 96, ppc=16, seed=9191)
+    atlas_meta = AtlasMeta(pixels_per_cell=16.0, width_cells=128.0, height_cells=96.0)
+    reg = AtlasRegistration(atlas_downsample=0.25)
+    proj = AtlasRegistration.build_aspect_normalized_default_projection(1280, 720, atlas_meta)
+    true_cell = GridPoint(col=58.4, row=43.6)
+    anchor_uv = (0.50, 0.43)
+    plain = _render_max_zoom_frame(atlas, atlas_meta, proj, true_cell, anchor_uv)
+    grid = _render_max_zoom_frame(atlas, atlas_meta, proj, true_cell, anchor_uv, draw_grid=True)
+
+    # 1) 紧先验半径 max_prior_radius_cells=10.0 下，coarse_projector 直接线性映射而不重复调 register
+    calls = {"register": 0}
+    orig_register = reg.register
+
+    def _counted_register(*args, **kwargs):
+        calls["register"] += 1
+        return orig_register(*args, **kwargs)
+
+    monkeypatch.setattr(reg, "register", _counted_register)
+    res = reg.register_with_grid_diff(
+        plain,
+        atlas,
+        atlas_meta,
+        anchor_uv,
+        grid_frame_bgr=grid,
+        projection=proj,
+        prior_cell=GridPoint(true_cell.col + 1.0, true_cell.row - 1.0),
+        max_prior_radius_cells=10.0,
+    )
+    assert calls["register"] == 1
+    assert res.used_perspective_grid is True
+    assert math.hypot(res.point.col - true_cell.col, res.point.row - true_cell.row) <= 0.40
+
+    # 2) 若 try_fit_grid_diff 抛 LocalizationError，必须安全保留已成功的 coarse 结果而非丢弃或重抛
+    monkeypatch.setattr(
+        reg,
+        "try_fit_grid_diff",
+        lambda *_a, **_kw: (_ for _ in ()).throw(LocalizationError("projection_missing", "synthetic fit error")),
+    )
+    fallback = reg.register_with_grid_diff(
+        plain,
+        atlas,
+        atlas_meta,
+        anchor_uv,
+        grid_frame_bgr=grid,
+        projection=proj,
+        prior_cell=GridPoint(true_cell.col + 0.5, true_cell.row + 0.5),
+        max_prior_radius_cells=10.0,
+    )
+    assert fallback.used_perspective_grid is False
+    assert math.hypot(fallback.point.col - true_cell.col, fallback.point.row - true_cell.row) <= 0.80
+
+
+def test_grid_diff_calibrator_real_elevation_provider_zero_parallax_on_flat_and_one_layer_on_plateau() -> None:
+    """使用真实 IslandElevationProvider 验证平地(tier=1)视差为 0、一层高台(tier=2)南移 +0.765 格。"""
+    assert elevation_tier_to_parallax_layer(None) is None
+    assert elevation_tier_to_parallax_layer(0) == 0
+    assert elevation_tier_to_parallax_layer(1) == 0
+    assert elevation_tier_to_parallax_layer(2) == 1
+    assert elevation_tier_to_parallax_layer(3) == 2
+
+    ppc = 16
+    wg = WorldGrid(gx_min=320, gz_min=128, width=128, height=96, meters_per_cell=0.6)
+    atlas = _make_rich_atlas(wg.width, wg.height, ppc=ppc, seed=6262)
+    atlas_meta = AtlasMeta(pixels_per_cell=float(ppc), width_cells=float(wg.width), height_cells=float(wg.height))
+    proj = AtlasRegistration.build_aspect_normalized_default_projection(1280, 720, atlas_meta)
+    anchor_uv = (0.50, 0.43)
+
+    # 构造真实 NavMesh 高程场：左半平地 z=0.0m (tier=1 -> 视差层 0)，右半一层高台 z=0.80m (tier=2 -> 视差层 1)
+    heights = np.full((wg.height, wg.width), 0.0, dtype=np.float32)
+    heights[:, 64:] = 0.80
+    ep_nav = IslandElevationProvider(terrain_height=heights, world_grid_shape=(wg.height, wg.width))
+    assert ep_nav.sample_elevation(40.5, 45.5)[2] == 1
+    assert ep_nav.sample_elevation(85.5, 45.5)[2] == 2
+
+    # 同时验证基于 terrain_code 的 BFS 推断层高：海岸平地 tier=1 -> 0，跨崖台地 tier=2 -> 1
+    tc = np.full((wg.height, wg.width), TERRAIN_FLAT, dtype=np.uint8)
+    tc[:4, :] = TERRAIN_WATER_DEEP
+    tc[25:70, 72:110] = TERRAIN_CLIFF_1
+    tc[28:67, 75:107] = TERRAIN_FLAT
+    ep_tc = IslandElevationProvider(terrain_code=tc, world_grid_shape=(wg.height, wg.width))
+    assert ep_tc.sample_elevation(40.5, 45.5)[2] == 1
+    assert ep_tc.sample_elevation(85.5, 45.5)[2] == 2
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cache_root = Path(tmp) / "islands"
+        store = IslandCacheStore(cache_root)
+        cid = "isle_parallax"
+        store.save_pano(cid, atlas)
+        store.save_meta(
+            cid,
+            {
+                "island_id": cid,
+                "planet_name": "视差测试星",
+                "flat_rectified": True,
+                "grid_resolution_px": ppc,
+                "world_grid": {
+                    "gx_min": wg.gx_min,
+                    "gz_min": wg.gz_min,
+                    "width": wg.width,
+                    "height": wg.height,
+                    "meters_per_cell": wg.meters_per_cell,
+                },
+            },
+        )
+        mapper = IslandCoordinateMapper(
+            world_grid=wg, cell_px=float(ppc), elevation_provider=ep_nav, island_id=cid, planet_name="视差测试星"
+        )
+        cal = GridDiffCalibrator()
+
+        # 1) 平地（不传 grid_frame，走纯 RGB/梯度配准 + 视差还原）：结果 row 不应被误偏 +0.765
+        flat_atlas_pt = GridPoint(col=42.0, row=46.0)
+        plain_flat = _render_max_zoom_frame(atlas, atlas_meta, proj, flat_atlas_pt, anchor_uv)
+        pos_flat = cal.calibrate(
+            object(),
+            cache_root=cache_root,
+            island_id=cid,
+            ensure_map_open=False,
+            close_on_finish=False,
+            coord_mapper=mapper,
+            plain_frame=plain_flat,
+            grid_frame=None,
+            toggle_load_grid=False,
+            anchor_uv=anchor_uv,
+            projection=proj,
+        )
+        assert pos_flat is not None and pos_flat.cell_xy is not None
+        assert pos_flat.meta["parallax_layer"] == 0
+        assert abs(pos_flat.cell_xy[1] - flat_atlas_pt.row) <= 0.35
+
+        # 2) 一层高台（tier=2 -> 视差层 1）：相对全景配准点向南补偿 +0.765 格
+        plateau_atlas_pt = GridPoint(col=86.0, row=46.0)
+        plain_plateau = _render_max_zoom_frame(atlas, atlas_meta, proj, plateau_atlas_pt, anchor_uv)
+        pos_plateau = cal.calibrate(
+            object(),
+            cache_root=cache_root,
+            island_id=cid,
+            ensure_map_open=False,
+            close_on_finish=False,
+            coord_mapper=mapper,
+            plain_frame=plain_plateau,
+            grid_frame=None,
+            toggle_load_grid=False,
+            anchor_uv=anchor_uv,
+            projection=proj,
+        )
+        assert pos_plateau is not None and pos_plateau.cell_xy is not None
+        assert pos_plateau.meta["parallax_layer"] == 1
+        assert pos_plateau.cell_xy[1] - plateau_atlas_pt.row == pytest.approx(
+            ELEVATION_PARALLAX_CELLS_PER_LAYER, abs=0.35
+        )
+
+
+def test_capture_grid_toggle_pair_normal_cancel_and_exception_paths() -> None:
+    cal = GridDiffCalibrator()
+    plain = np.zeros((720, 1280, 3), dtype=np.uint8)
+    grid_img = np.full((720, 1280, 3), 50, dtype=np.uint8)
+
+    class _FakeRuntime:
+        def __init__(self, *, cancel_during_capture: bool = False, exc: BaseException | None = None) -> None:
+            self.stopped = False
+            self.clicks: list[tuple[int, int]] = []
+            self.cancel_during_capture = cancel_during_capture
+            self.exc = exc
+
+        def click(self, x: int, y: int) -> None:
+            self.clicks.append((x, y))
+
+        def sleep(self, _s: float) -> None:
+            return None
+
+        def capture(self) -> np.ndarray:
+            if self.exc is not None:
+                raise self.exc
+            if self.cancel_during_capture:
+                self.stopped = True
+            return grid_img
+
+    # 1) 正常完成：点击开网格 + 点击关网格恢复（共 2 次）
+    rt_ok = _FakeRuntime()
+    got = cal._capture_grid_toggle_pair(rt_ok, plain, settle_s=0.0)
+    assert got is grid_img and len(rt_ok.clicks) == 2
+
+    # 2) 采集中途触发停止标记：不盲目执行第二次反点
+    rt_cancel = _FakeRuntime(cancel_during_capture=True)
+    got_c = cal._capture_grid_toggle_pair(rt_cancel, plain, settle_s=0.0)
+    assert got_c is grid_img and len(rt_cancel.clicks) == 1
+
+    # 3) 采集抛 TaskStopped：向外透传且不盲目反点
+    rt_stop = _FakeRuntime(exc=TaskStopped("aborted"))
+    with pytest.raises(TaskStopped):
+        cal._capture_grid_toggle_pair(rt_stop, plain, settle_s=0.0)
+    assert len(rt_stop.clicks) == 1
+
+    # 4) 采集抛一般异常：安全返回 None 且不盲目反点
+    rt_err = _FakeRuntime(exc=RuntimeError("capture failed"))
+    assert cal._capture_grid_toggle_pair(rt_err, plain, settle_s=0.0) is None
+    assert len(rt_err.clicks) == 1
+
+
+def test_estimate_avatar_motion_from_ring_honors_min_correlation_parameter() -> None:
+    sx = 16.0
+    world = _make_rich_atlas(120, 90, ppc=16, seed=3131)
+    fw, fh = 1280, 720
+    from_xy = (640.0, 360.0)
+    true_dc, true_dr = 2.0, -3.0
+    x0_b, y0_b = int(60 * sx - from_xy[0]), int(45 * sx - from_xy[1])
+    before = world[y0_b : y0_b + fh, x0_b : x0_b + fw].copy()
+    x0_a, y0_a = int(60 * sx + true_dc * sx - from_xy[0]), int(45 * sx + true_dr * sx - from_xy[1])
+    after = world[y0_a : y0_a + fh, x0_a : x0_a + fw].copy()
+    # 加入适量高斯噪声使各块相关性落在 ~0.92 左右（高于 0.82 但低于 0.99）
+    rng = np.random.default_rng(99)
+    noisy_after = np.clip(after.astype(np.int16) + rng.integers(-18, 19, size=after.shape), 0, 255).astype(np.uint8)
+
+    assert estimate_avatar_motion_from_ring(
+        before, noisy_after, from_xy, from_xy, px_per_cell_x=sx, prior_delta_cells=(true_dc, true_dr), min_correlation=0.82
+    ) is not None
+    assert estimate_avatar_motion_from_ring(
+        before, noisy_after, from_xy, from_xy, px_per_cell_x=sx, prior_delta_cells=(true_dc, true_dr), min_correlation=0.99
+    ) is None
+
+
+def test_reversible_action_guard_lifo_restore() -> None:
+    events: list[str] = []
+    with ReversibleActionGuard(
+        apply=lambda: events.append("apply"),
+        restore=lambda: events.append("restore_0"),
+    ) as guard:
+        events.append("body")
+        guard.push_restore(lambda: events.append("restore_1"))
+        guard.push_restore(lambda: events.append("restore_2"))
+    assert events == ["apply", "body", "restore_2", "restore_1", "restore_0"]
+    assert guard.applied is True and guard.restored is True and guard.invalidated is False
+
+
+def test_reversible_action_guard_precancel_raises_task_stopped_and_custom_factory() -> None:
+    events: list[str] = []
+    inv_count = 0
+
+    def _on_inv() -> None:
+        nonlocal inv_count
+        inv_count += 1
+
+    # 1) 默认预取消抛出 TaskStopped("stopped") 且不执行 apply/body/restore
+    g_default = ReversibleActionGuard(
+        apply=lambda: events.append("apply"),
+        restore=lambda: events.append("restore"),
+        is_cancelled=lambda: True,
+        on_invalidate=_on_inv,
+    )
+    with pytest.raises(TaskStopped, match="stopped"):
+        with g_default:
+            events.append("body")
+    assert events == []
+    assert g_default.applied is False and g_default.invalidated is True and g_default.restored is False
+    assert inv_count == 1
+    g_default.invalidate()
+    assert inv_count == 1  # 幂等，不重复回调
+
+    # 2) 自定义 cancel_exc_factory 生效且同样不执行 body/restore
+    class _CustomCancel(RuntimeError):
+        pass
+
+    g_custom = ReversibleActionGuard(
+        restore=lambda: events.append("restore_custom"),
+        is_cancelled=lambda: True,
+        cancel_exc_factory=lambda: _CustomCancel("custom_stop"),
+    )
+    with pytest.raises(_CustomCancel, match="custom_stop"):
+        with g_custom:
+            events.append("body_custom")
+    assert events == []
+    assert g_custom.applied is False and g_custom.invalidated is True and g_custom.restored is False
+
+    # 3) _capture_grid_toggle_pair 预取消时，TaskStopped 必须向外透传，绝不被 except Exception 误吞
+    cal = GridDiffCalibrator()
+    plain = np.zeros((720, 1280, 3), dtype=np.uint8)
+
+    class _PreStoppedRuntime:
+        stopped = True
+        clicks: list[tuple[int, int]] = []
+
+        def click(self, x: int, y: int) -> None:
+            self.clicks.append((x, y))
+
+        def capture(self) -> np.ndarray:
+            return plain
+
+    rt_stopped = _PreStoppedRuntime()
+    with pytest.raises(TaskStopped, match="stopped"):
+        cal._capture_grid_toggle_pair(rt_stopped, plain, settle_s=0.0)
+    assert rt_stopped.clicks == []
+
+
+def test_reversible_action_guard_cancel_during_restore_stops_remaining() -> None:
+    cancelled = False
+    mid_log: list[str] = []
+
+    def _restore_top() -> None:
+        nonlocal cancelled
+        mid_log.append("restore_top")
+        cancelled = True
+
+    with ReversibleActionGuard(
+        restore=lambda: mid_log.append("restore_bottom_should_skip"),
+        is_cancelled=lambda: cancelled,
+    ) as g_mid:
+        g_mid.push_restore(_restore_top)
+
+    assert mid_log == ["restore_top"]
+    assert g_mid.invalidated is True and g_mid.restored is False
+
+
+def test_reversible_action_guard_exceptions_do_not_blindly_rollback() -> None:
+    # 1) 受保护代码块抛异常 -> 置失效且不执行任何恢复回调
+    body_restores: list[str] = []
+    g_body = ReversibleActionGuard(restore=lambda: body_restores.append("r0"))
+    with pytest.raises(ValueError, match="boom_body"):
+        with g_body:
+            g_body.push_restore(lambda: body_restores.append("r1"))
+            raise ValueError("boom_body")
+    assert body_restores == []
+    assert g_body.invalidated is True and g_body.restored is False
+
+    # 2) apply 抛异常 -> 置失效、applied=False 且不执行 restore
+    apply_restores: list[str] = []
+
+    def _bad_apply() -> None:
+        raise RuntimeError("boom_apply")
+
+    g_apply = ReversibleActionGuard(apply=_bad_apply, restore=lambda: apply_restores.append("r0"))
+    with pytest.raises(RuntimeError, match="boom_apply"):
+        with g_apply:
+            apply_restores.append("body_should_skip")
+    assert apply_restores == []
+    assert g_apply.applied is False and g_apply.invalidated is True and g_apply.restored is False
+
+    # 3) 恢复栈顶回调抛异常 -> 置失效并停止继续执行栈底回调
+    restore_log: list[str] = []
+
+    def _bad_restore() -> None:
+        restore_log.append("bad_top")
+        raise RuntimeError("boom_restore")
+
+    g_res = ReversibleActionGuard(restore=lambda: restore_log.append("bottom_should_skip"))
+    with pytest.raises(RuntimeError, match="boom_restore"):
+        with g_res:
+            g_res.push_restore(_bad_restore)
+    assert restore_log == ["bad_top"]
+    assert g_res.invalidated is True and g_res.restored is False
+
+
+def test_grid_diff_calibrator_forwards_horizontal_scale_to_locate_map_player(monkeypatch: pytest.MonkeyPatch) -> None:
+    import maapetit.agent.navigation.grid_diff_localizer as gdl
+    from maapetit.agent.navigation.map_player_locator import (
+        MapPlayerLocateFrameResult,
+        MapPlayerLocateState,
+        MapPlayerLocateSummary,
+    )
+
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    seen_scales: list[float] = []
+
+    class _FakeRuntime:
+        stopped = False
+
+        def capture(self) -> np.ndarray:
+            return frame
+
+    monkeypatch.setattr(gdl, "horizontal_scale_of", lambda _rt: 0.75)
+    monkeypatch.setattr(
+        gdl,
+        "locate_player_on_map_closed_loop",
+        lambda *_a, **_kw: MapPlayerLocateSummary(
+            succeeded=False,
+            final_state=MapPlayerLocateState.NOT_FOUND,
+            detection=None,
+            pan_steps=0,
+            reached_boundary=False,
+            elapsed_seconds=0.0,
+            frame=frame,
+            message="not_found",
+        ),
+    )
+
+    def _fake_locate_map_player(fr: np.ndarray, *, horizontal_scale: float = 1.0, **_kw: object) -> MapPlayerLocateFrameResult:
+        seen_scales.append(float(horizontal_scale))
+        return MapPlayerLocateFrameResult(
+            state=MapPlayerLocateState.NOT_FOUND,
+            primary=None,
+            all_detections=(),
+            candidate_plate_count=0,
+            frame_width=int(fr.shape[1]),
+            frame_height=int(fr.shape[0]),
+        )
+
+    monkeypatch.setattr(gdl, "locate_map_player", _fake_locate_map_player)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cache_root = Path(tmp)
+        store = IslandCacheStore(cache_root)
+        # 写入一个占位岛屿条目，使 calibrate 进入地图定位阶段并在最终 pano 缺失时返回 None
+        (store.island_dir("isl_hs") / "meta.json").parent.mkdir(parents=True, exist_ok=True)
+        (store.island_dir("isl_hs") / "meta.json").write_text("{}", encoding="utf-8")
+        cal = GridDiffCalibrator()
+        assert (
+            cal.calibrate(
+                _FakeRuntime(),
+                cache_root=cache_root,
+                island_id="isl_hs",
+                ensure_map_open=False,
+                close_on_finish=False,
+                toggle_load_grid=False,
+            )
+            is None
+        )
+
+    assert seen_scales == [0.75]

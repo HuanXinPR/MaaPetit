@@ -19,10 +19,13 @@ import math
 import os
 from pathlib import Path
 import tempfile
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from numpy.typing import NDArray
+
+if TYPE_CHECKING:
+    from .time_cost_planner import NavTopology
 
 from maapetit.agent.img_types import F32Array, MaskBool, U8Array
 from .jump_edges import STEP_DOWN_FREE, WALK_STEP_TOL, HeightTerrain
@@ -652,9 +655,115 @@ def _octile_heur(dx: int, dy: int, octile: bool, k: float) -> float:
     return ax + k * ay if ax >= ay else ay + k * ax
 
 
+def build_topology_from_weighted_grid(
+    grid: WeightedTraversableGrid,
+    *,
+    map_id: str = "weighted-grid",
+    meters_per_cell: float | None = None,
+    level_meters: float = 0.6,
+    walk_speed_mps: float = 2.9924,
+) -> NavTopology:
+    """将既有 `WeightedTraversableGrid` 无损桥接为 `NavTopology`，供 `TimeCostSearch` 直接搜索。
+
+    - 不可走格（`cost=inf` 或建筑/深水/高崖/树干）映射为 `Surface.BLOCKED` 及对应 `Region`。
+    - 可走高代价格（`cost > 1.0`）映射为 `Surface.BUFFER` 并折算额外风险秒数。
+    - 若携带 `HeightTerrain` 高程场与跳边表，自动保留层级并尝试注册合法 `EdgeKind.STEP` 特殊边。
+    """
+    from .time_cost_planner import (
+        CellId,
+        EdgeKind,
+        GridLink,
+        GridSpec,
+        MapKey,
+        MapMetadata,
+        NavCell,
+        Region,
+        Surface,
+        build_nav_topology,
+        compute_clearance_chebyshev,
+        try_special_edge,
+    )
+
+    gh, gw = grid.shape
+    scale = (
+        float(meters_per_cell)
+        if meters_per_cell is not None
+        else (float(grid.terrain.cell_meters) if grid.terrain is not None else 0.6)
+    )
+    if not math.isfinite(scale) or scale <= 0.0:
+        raise ValueError(f"meters_per_cell must be positive finite, got {scale!r}")
+    if not math.isfinite(level_meters) or level_meters <= 0.0:
+        raise ValueError(f"level_meters must be positive finite, got {level_meters!r}")
+    if not math.isfinite(walk_speed_mps) or walk_speed_mps <= 0.0:
+        raise ValueError(f"walk_speed_mps must be positive finite, got {walk_speed_mps!r}")
+
+    spec = GridSpec(width=gw, height=gh, meters_per_cell=scale, level_meters=float(level_meters), north_yaw_deg=0.0)
+    metadata = MapMetadata(key=MapKey(map_id=map_id, revision="pending"), spec=spec)
+
+    height_arr = grid.terrain.height if grid.terrain is not None else None
+    raw_cells: dict[CellId, NavCell] = {}
+    coord_to_id: dict[tuple[int, int], CellId] = {}
+    for gy in range(gh):
+        for gx in range(gw):
+            c_val = float(grid.cost[gy, gx])
+            tcode = int(grid.terrain_code[gy, gx])
+            walkable = math.isfinite(c_val)
+            h_val: float | None = 0.0
+            if height_arr is not None:
+                raw_h = float(height_arr[gy, gx])
+                h_val = raw_h if math.isfinite(raw_h) else (0.0 if walkable else None)
+            layer = max(0, int(math.floor(((h_val if h_val is not None else 0.0) + 0.5 * level_meters) / level_meters)))
+            cid = CellId(col=gx, row=gy, layer=layer)
+            coord_to_id[(gx, gy)] = cid
+
+            tags = Region.NONE
+            if tcode in (TERRAIN_WATER_DEEP, TERRAIN_RIVER_NARROW):
+                tags |= Region.WATER
+            elif tcode in (TERRAIN_CLIFF_1, TERRAIN_CLIFF_HIGH):
+                tags |= Region.CLIFF
+
+            if not walkable or (tags & (Region.WATER | Region.CLIFF)) != Region.NONE:
+                surface = Surface.BLOCKED
+                risk_s = 0.0
+            elif c_val > 1.0 + 1e-6:
+                surface = Surface.BUFFER
+                risk_s = max(1e-4, (c_val - 1.0) * scale / walk_speed_mps)
+            else:
+                surface = Surface.CLEAR
+                risk_s = 0.0
+
+            raw_cells[cid] = NavCell(
+                id=cid,
+                elevation_m=h_val,
+                tags=tags,
+                surface=surface,
+                clearance_m=0.0,
+                risk_seconds=risk_s,
+            )
+
+    cells_with_clearance = compute_clearance_chebyshev(raw_cells, scale)
+    valid_links: list[GridLink] = []
+    if grid.terrain is not None and grid.terrain.jumps is not None:
+        seen_pairs: set[tuple[CellId, CellId]] = set()
+        for u_idx, v_idx in sorted(grid.terrain.jumps.edges):
+            uy, ux = divmod(int(u_idx), gw)
+            vy, vx = divmod(int(v_idx), gw)
+            src_id = coord_to_id.get((ux, uy))
+            dst_id = coord_to_id.get((vx, vy))
+            if src_id is None or dst_id is None or (src_id, dst_id) in seen_pairs:
+                continue
+            cand = GridLink(src=src_id, dst=dst_id, kind=EdgeKind.STEP, evidence_id="weighted-grid-jump")
+            if try_special_edge(cells_with_clearance, spec, cand) is not None:
+                seen_pairs.add((src_id, dst_id))
+                valid_links.append(cand)
+
+    return build_nav_topology(metadata, cells_with_clearance.values(), valid_links, compute_clearance=False)
+
+
 __all__ = [
     "TERRAIN_BRIDGE", "TERRAIN_BUILDING", "TERRAIN_CLIFF_1", "TERRAIN_CLIFF_HIGH",
     "TERRAIN_FLAT", "TERRAIN_RIVER_NARROW", "TERRAIN_TREE_TRUNK", "TERRAIN_WATER_DEEP",
     "HardMaskConfig", "SEA_HEIGHT_M", "WeightedPath", "WeightedTraversableGrid", "WeightedWaypoint",
-    "apply_hard_mask", "build_weighted_grid_from_panorama", "choose_tree_approach_point", "weighted_astar_plan",
+    "apply_hard_mask", "build_topology_from_weighted_grid", "build_weighted_grid_from_panorama",
+    "choose_tree_approach_point", "weighted_astar_plan",
 ]

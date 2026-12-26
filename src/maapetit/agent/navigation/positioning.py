@@ -22,6 +22,7 @@ from maapetit.paths import app_root
 
 from .axis_intersection_calibrator import AxisIntersectionCalibrator
 from .coordinates import IslandCoordinateMapper
+from .grid_diff_localizer import GridDiffCalibrator
 from .island_cache import IslandCacheStore, load_player_name
 from .map_player_locator import (
     angle_to_cardinal8,
@@ -37,6 +38,7 @@ class PositionCalibrationMode(StrEnum):
 
     IMAGE_RECOGNITION = "image_recognition"
     AXIS_INTERSECTION = "axis_intersection"
+    GRID_DIFF = "grid_diff"
 
 
 POSITION_CALIBRATION_NODE: str = "MaaPetit_PlayerPositionCalibration"
@@ -51,6 +53,12 @@ _MODE_ALIASES: dict[str, str] = {
     "axis": PositionCalibrationMode.AXIS_INTERSECTION.value,
     "two_line": PositionCalibrationMode.AXIS_INTERSECTION.value,
     "two_line_intersection": PositionCalibrationMode.AXIS_INTERSECTION.value,
+    "griddiff": PositionCalibrationMode.GRID_DIFF.value,
+    "grid_diff": PositionCalibrationMode.GRID_DIFF.value,
+    "two_stage_grid": PositionCalibrationMode.GRID_DIFF.value,
+    "twostagegrid": PositionCalibrationMode.GRID_DIFF.value,
+    "atlas_grid_diff": PositionCalibrationMode.GRID_DIFF.value,
+    "atlasgriddiff": PositionCalibrationMode.GRID_DIFF.value,
 }
 
 
@@ -291,6 +299,7 @@ def list_position_calibrators() -> list[str]:
 def _register_default_calibrators() -> None:
     register_position_calibrator(ImageRecognitionCalibrator(), overwrite=True)
     register_position_calibrator(AxisIntersectionCalibrator(), overwrite=True)
+    register_position_calibrator(GridDiffCalibrator(), overwrite=True)
 
 
 _register_default_calibrators()
@@ -404,6 +413,7 @@ def query_player_position(
 
 
 __all__ = [
+    "GridDiffCalibrator",
     "ImageRecognitionCalibrator",
     "POSITION_CALIBRATION_NODE",
     "POSITION_CALIBRATION_OPTION",
