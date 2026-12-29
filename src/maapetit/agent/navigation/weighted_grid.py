@@ -743,19 +743,35 @@ def build_topology_from_weighted_grid(
 
     cells_with_clearance = compute_clearance_chebyshev(raw_cells, scale)
     valid_links: list[GridLink] = []
-    if grid.terrain is not None and grid.terrain.jumps is not None:
+    if grid.terrain is not None:
         seen_pairs: set[tuple[CellId, CellId]] = set()
-        for u_idx, v_idx in sorted(grid.terrain.jumps.edges):
-            uy, ux = divmod(int(u_idx), gw)
-            vy, vx = divmod(int(v_idx), gw)
-            src_id = coord_to_id.get((ux, uy))
-            dst_id = coord_to_id.get((vx, vy))
-            if src_id is None or dst_id is None or (src_id, dst_id) in seen_pairs:
-                continue
-            cand = GridLink(src=src_id, dst=dst_id, kind=EdgeKind.STEP, evidence_id="weighted-grid-jump")
-            if try_special_edge(cells_with_clearance, spec, cand) is not None:
-                seen_pairs.add((src_id, dst_id))
-                valid_links.append(cand)
+        if grid.terrain.jumps is not None:
+            for u_idx, v_idx in sorted(grid.terrain.jumps.edges):
+                uy, ux = divmod(int(u_idx), gw)
+                vy, vx = divmod(int(v_idx), gw)
+                src_id = coord_to_id.get((ux, uy))
+                dst_id = coord_to_id.get((vx, vy))
+                if src_id is None or dst_id is None or (src_id, dst_id) in seen_pairs:
+                    continue
+                cand = GridLink(src=src_id, dst=dst_id, kind=EdgeKind.STEP, evidence_id="weighted-grid-jump")
+                if try_special_edge(cells_with_clearance, spec, cand) is not None:
+                    seen_pairs.add((src_id, dst_id))
+                    valid_links.append(cand)
+        else:
+            # 仅携带高程场而未附带跳边表时，自动按正交相邻 1 层落差（上/下）合成双向合法台阶跳边。
+            for gy in range(gh):
+                for gx in range(gw):
+                    src_id = coord_to_id.get((gx, gy))
+                    if src_id is None:
+                        continue
+                    for dgx, dgy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                        dst_id = coord_to_id.get((gx + dgx, gy + dgy))
+                        if dst_id is None or abs(dst_id.layer - src_id.layer) != 1 or (src_id, dst_id) in seen_pairs:
+                            continue
+                        cand = GridLink(src=src_id, dst=dst_id, kind=EdgeKind.STEP, evidence_id="weighted-grid-step")
+                        if try_special_edge(cells_with_clearance, spec, cand) is not None:
+                            seen_pairs.add((src_id, dst_id))
+                            valid_links.append(cand)
 
     return build_nav_topology(metadata, cells_with_clearance.values(), valid_links, compute_clearance=False)
 

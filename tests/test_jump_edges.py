@@ -62,6 +62,26 @@ class JumpEdgeTests(unittest.TestCase):
                  float(height[u // grid.shape[1], u % grid.shape[1]])
             self.assertLessEqual(dh, JUMP_UP_MAX + 1e-6)
 
+    def test_single_level_step_down_becomes_jump(self) -> None:
+        """实机验证 0.6m 跌落亦需按跳跃越过：下台阶应生成 _KIND_DOWN 跳边并标记 wp.jump。"""
+        grid, height = _two_level_grid(0.6)
+        _attach(grid, height)
+        self.assertIsNotNone(grid.terrain)
+        path = weighted_astar_plan(grid, (35.5, 10.5), (5.5, 10.5), simplify=True)
+        self.assertTrue(path.reachable)
+        self.assertGreaterEqual(sum(1 for wp in path.waypoints if wp.jump), 1)
+        downs = [
+            e for e in grid.terrain.jumps.edges
+            if float(height[e[1] // grid.shape[1], e[1] % grid.shape[1]]) <
+            float(height[e[0] // grid.shape[1], e[0] % grid.shape[1]])
+        ]
+        self.assertGreater(len(downs), 0)
+        for u, v in downs:
+            dh = float(height[v // grid.shape[1], v % grid.shape[1]]) - \
+                 float(height[u // grid.shape[1], u % grid.shape[1]])
+            self.assertLess(dh, -WALK_STEP_TOL)
+            self.assertGreaterEqual(dh, -JUMP_DOWN_MAX - 1e-6)
+
     def test_two_level_step_is_not_jumpable_up(self) -> None:
         grid, height = _two_level_grid(1.2)
         _attach(grid, height)
@@ -125,10 +145,11 @@ class JumpEdgeTests(unittest.TestCase):
     def test_height_terrain_step_ok(self) -> None:
         t = HeightTerrain(np.zeros((2, 2), dtype=np.float32), 0.6)
         self.assertTrue(t.step_ok(0.0, WALK_STEP_TOL))
+        self.assertTrue(t.step_ok(0.30, 0.0))        # 缓坡下落（<=0.33m）可直接走
         self.assertFalse(t.step_ok(0.0, 0.61))
-        self.assertTrue(t.step_ok(0.6, 0.0))        # 下落 1 层可走
-        self.assertFalse(t.step_ok(1.2, 0.0))       # 下落 2 层不可走
-        self.assertTrue(t.step_ok(np.nan, 0.6))     # 未知高度不阻塞
+        self.assertFalse(t.step_ok(0.6, 0.0))        # 实机确认：下落 1 层（0.6m）亦需跳跃，不可直接走下
+        self.assertFalse(t.step_ok(1.2, 0.0))        # 下落 2 层不可走
+        self.assertTrue(t.step_ok(np.nan, 0.6))      # 未知高度不阻塞
 
 
 if __name__ == "__main__":

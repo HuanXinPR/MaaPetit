@@ -72,17 +72,87 @@ def test_runtime_option_pipeline_and_i18n_and_mode_resolution() -> None:
     cases = {c["name"]: c for c in opt_def["cases"]}
     assert cases["ImageRecognition"]["pipeline_override"][POSITION_CALIBRATION_NODE]["custom_action_param"]["mode"] == "image_recognition"
     assert cases["AxisIntersection"]["pipeline_override"][POSITION_CALIBRATION_NODE]["custom_action_param"]["mode"] == "axis_intersection"
+    assert cases["GridDiff"]["pipeline_override"][POSITION_CALIBRATION_NODE]["custom_action_param"]["mode"] == "grid_diff"
+
+    from maapetit.agent.navigation import (
+        MAP_CHECKPOINT_DENSITY_NODE,
+        MAP_CHECKPOINT_DENSITY_OPTION,
+        MapCheckpointDensity,
+        checkpoint_density_spec,
+        resolve_map_checkpoint_density,
+    )
+    from maapetit.agent.navigation.pose_fusion import PoseConfig, apply_checkpoint_density_to_pose_config
+
+    assert MAP_CHECKPOINT_DENSITY_OPTION in runtime_opt["global_option"]
+    assert MAP_CHECKPOINT_DENSITY_OPTION in engine["option"]
+    dens_opt = runtime_opt["option"][MAP_CHECKPOINT_DENSITY_OPTION]
+    assert dens_opt["type"] == "select"
+    assert dens_opt["default_case"] == "medium"
+    dens_cases = {c["name"]: c for c in dens_opt["cases"]}
+    for cname in ("low", "medium", "high"):
+        assert dens_cases[cname]["pipeline_override"][MAP_CHECKPOINT_DENSITY_NODE]["custom_action_param"]["density"] == cname
+
+    nav_tasks = json.loads((ROOT / "tasks" / "Navigation.json").read_text(encoding="utf-8"))
+    mg_task = next(t for t in nav_tasks["task"] if t["name"] == "minimap_goto")
+    assert "MinimapGoto_CheckpointDensity" in mg_task["option"]
 
     pipeline = json.loads((ROOT / "resource" / "pipeline" / "runtime_options.json").read_text(encoding="utf-8"))
     node = pipeline[POSITION_CALIBRATION_NODE]
     assert node["custom_action"] == "maapetit.feature_settings"
     assert node["custom_action_param"]["mode"] == "image_recognition"
+    assert pipeline[MAP_CHECKPOINT_DENSITY_NODE]["custom_action_param"]["density"] == "medium"
 
-    for locale in ("zh_cn.json", "en_us.json"):
+    for locale in ("zh_cn.json", "zh_tw.json", "en_us.json", "ja_jp.json", "ko_kr.json", "vi_vn.json"):
         dic = json.loads((ROOT / "resource" / "i18n" / locale).read_text(encoding="utf-8"))
-        for suffix in ("label", "description", "case.ImageRecognition", "case.AxisIntersection"):
+        for suffix in ("label", "description", "case.ImageRecognition", "case.AxisIntersection", "case.GridDiff"):
             key = f"option.{POSITION_CALIBRATION_OPTION}.{suffix}"
             assert dic.get(key), f"missing {key} in {locale}"
+        for suffix in ("label", "description", "case.low", "case.medium", "case.high"):
+            key = f"option.{MAP_CHECKPOINT_DENSITY_OPTION}.{suffix}"
+            assert dic.get(key), f"missing {key} in {locale}"
+        assert dic.get("option.MinimapGoto_CheckpointDensity.case.inherit"), f"missing inherit label in {locale}"
+
+    # 校验三档单调性与 PoseEstimator2D 低密度零周期开图 + 硬异常紧急放行
+    spec_low = checkpoint_density_spec("low")
+    spec_med = checkpoint_density_spec("medium")
+    spec_high = checkpoint_density_spec("high")
+    assert spec_low.anchor_distance_m > spec_med.anchor_distance_m > spec_high.anchor_distance_m
+    assert spec_low.min_reprobe_cooldown_sec > spec_med.min_reprobe_cooldown_sec > spec_high.min_reprobe_cooldown_sec
+    assert spec_low.zero_periodic_reprobe is True
+    assert spec_med.zero_periodic_reprobe is False
+
+    low_cfg = apply_checkpoint_density_to_pose_config(PoseConfig(tile_px=32.0), "low", tile_px=32.0)
+    est_low = PoseEstimator2D(x=100.0, y=100.0, yaw_deg=0.0, config=low_cfg)
+    est_low.apply_map_anchor(100.0, 100.0, 0.0, allow_online_cal=False, now_sec=0.0)
+    est_low.sigma_xy = 999.0
+    assert est_low.should_reprobe_map(now_sec=300.0).should_reprobe is False
+    # 即使在 120s 常规冷却内（仅过 15s >= 12s 紧急上限），硬卡滞仍可紧急开图纠偏
+    em = est_low.should_reprobe_map(now_sec=15.0, hard_stalled=True)
+    assert em.should_reprobe is True and em.forced is True
+
+    # 检查点密度解析优先级：explicit > context > mxu-MaaPetit.json > default
+    class _FakeDensityCtx:
+        def __init__(self, d: str) -> None:
+            self._d = d
+
+        def get_node_data(self, name: str) -> dict[str, Any]:
+            if name == MAP_CHECKPOINT_DENSITY_NODE:
+                return {"action": {"param": {"custom_action_param": {"density": self._d}}}}
+            return {}
+
+    with tempfile.TemporaryDirectory() as tmp:
+        fake_root = Path(tmp)
+        assert resolve_map_checkpoint_density(root=fake_root) == MapCheckpointDensity.MEDIUM
+        cfg_path = fake_root / "config" / "mxu-MaaPetit.json"
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(
+            json.dumps({"globalOptionValues": {MAP_CHECKPOINT_DENSITY_OPTION: {"type": "select", "caseName": "low"}}}),
+            encoding="utf-8",
+        )
+        assert resolve_map_checkpoint_density(root=fake_root) == MapCheckpointDensity.LOW
+        assert resolve_map_checkpoint_density(_FakeDensityCtx("high"), root=fake_root) == MapCheckpointDensity.HIGH
+        assert resolve_map_checkpoint_density(_FakeDensityCtx("high"), root=fake_root, explicit_density="inherit") == MapCheckpointDensity.HIGH
+        assert resolve_map_checkpoint_density(_FakeDensityCtx("high"), root=fake_root, explicit_density="low") == MapCheckpointDensity.LOW
 
     # 优先级测试：explicit > context > mxu-MaaPetit.json > default
     class _FakeCtx:
@@ -740,3 +810,45 @@ def test_dump_debug_tiles_masks_bottom_right_uid(tmp_path: Path) -> None:
     # 右下角 UID 区域 [1140:1280, 700:720] 必须被 diagnostic_image(..., full_frame=True) 彻底遮黑。
     assert int(saved[700:720, 1140:1280].max()) == 0
     assert int(saved[300:320, 600:620].min()) >= 190
+
+
+def test_green_grid_phase_to_continuous_unwraps_1row_offset_and_parallax() -> None:
+    """验证 16×16 绿线相位解缠：精确补偿 1.0 行偏置与 0.883 格/层高程视差，且耐受 ±3.5 m 先验扰动。"""
+    wg = WorldGrid(gx_min=320, gz_min=128, width=208, height=192, meters_per_cell=0.6)
+    for wx, wz, elev_m in (
+        (-12.34, 8.76, 0.0),
+        (19.42, -15.18, 0.6),
+        (5.55, 22.10, 1.2),
+    ):
+        u_true, v_true = wg.continuous_world_position(wx, wz)
+        elev_layers = elev_m / wg.meters_per_cell
+        col_phase = u_true % 16.0
+        row_phase = (v_true - 1.0 - 0.883 * elev_layers) % 16.0
+        for du, dv in ((0.0, 0.0), (5.5, -5.2), (-5.8, 4.9)):
+            u_out, v_out = wg.green_grid_phase_to_continuous(
+                col_phase,
+                row_phase,
+                prior_u=u_true + du,
+                prior_v=v_true + dv,
+                elevation_m=elev_m,
+            )
+            assert math.isclose(u_out, u_true, abs_tol=1e-6)
+            assert math.isclose(v_out, v_true, abs_tol=1e-6)
+            rx, rz = wg.continuous_cell_to_world(u_out, v_out)
+            assert math.hypot(rx - wx, rz - wz) < 1e-6
+
+
+def test_motion_calibration_accepts_32px_walk_and_sprint_speeds() -> None:
+    """32 px/cell 精矫正底图实测步行 ~156 px/s 与冲刺 ~221 px/s 不得被旧 140 px/s 上限拒收。"""
+    from maapetit.agent.navigation.motion_calibration import (
+        V_SPRINT_MAX_PX_S,
+        V_WALK_MAX_PX_S,
+        solve_axis_speeds,
+    )
+
+    assert V_WALK_MAX_PX_S >= 260.0
+    assert V_SPRINT_MAX_PX_S >= 380.0
+    solved = solve_axis_speeds((156.0 * 1.5, 0.0, 1.5), (0.0, 156.0 * 1.5, 1.5))
+    assert solved is not None
+    assert math.isclose(solved[0], 156.0, rel_tol=1e-3)
+    assert math.isclose(solved[1], 156.0, rel_tol=1e-3)

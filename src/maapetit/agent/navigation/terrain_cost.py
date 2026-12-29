@@ -45,10 +45,16 @@ NAVMESH_COVER_MIN: float = 0.45
 
 def _apply_hazard_soft_buffer(
     cost: F32Array, jump: U8Array, tcode: U8Array,
-    *, edge_cost: float = 2.2, corridor_cost: float = 4.5,
+    *, edge_cost: float = 2.8, ring2_cost: float = 1.45, corridor_cost: float = 5.0,
 ) -> None:
-    """对紧贴陡崖/深水的 `TERRAIN_FLAT` 格施加软绕行缓冲（双侧夹缝窄通道更高，绝不设 `inf` 或改桥面）。"""
-    hazard = (tcode == TERRAIN_CLIFF_HIGH) | (tcode == TERRAIN_WATER_DEEP)
+    """对紧邻不可通行障碍/陡崖/深水的 `TERRAIN_FLAT` 格施加两圈软绕行缓冲（双侧夹缝更高，绝不设 `inf` 或改桥面）。"""
+    hazard = (
+        (tcode == TERRAIN_CLIFF_HIGH)
+        | (tcode == TERRAIN_WATER_DEEP)
+        | (tcode == TERRAIN_BUILDING)
+        | (tcode == TERRAIN_TREE_TRUNK)
+        | (~np.isfinite(cost))
+    )
     flat_ok = (tcode == TERRAIN_FLAT) & (jump == 0) & np.isfinite(cost)
     if not np.any(hazard) or not np.any(flat_ok):
         return
@@ -57,11 +63,16 @@ def _apply_hazard_soft_buffer(
     if not np.any(near_h):
         return
     ec = max(1.0, float(edge_cost))
+    r2 = max(1.0, min(ec, float(ring2_cost)))
     cc = max(ec, float(corridor_cost))
+    if r2 > 1.0:
+        near_h2 = (cv2.dilate(hu8, np.ones((5, 5), dtype=np.uint8)) > 0) & flat_ok & (~near_h)
+        if np.any(near_h2):
+            cost[near_h2] = np.maximum(cost[near_h2], r2)
     if ec > 1.0:
         cost[near_h] = np.maximum(cost[near_h], ec)
     if cc > ec:
-        # 2 格内左右两侧或上下两侧同时紧邻陡崖/深水 → 窄台阶夹缝（如 C 区），抬高软代价引导优先绕行。
+        # 2 格内左右两侧或上下两侧同时紧邻障碍/陡崖/深水 → 窄夹缝通道，抬高软代价引导优先绕行宽阔中线。
         gh, gw = hazard.shape
         has_l, has_r, has_u, has_d = (np.zeros_like(hazard) for _ in range(4))
         for s in (1, 2):

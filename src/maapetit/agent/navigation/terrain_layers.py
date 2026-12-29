@@ -408,7 +408,7 @@ def build_weighted_grid_from_panorama(
         cost[invalid] = np.inf
         jump[invalid] = 0
 
-    _apply_hazard_soft_buffer(cost, jump, tcode, edge_cost=2.2, corridor_cost=4.5)
+    _apply_hazard_soft_buffer(cost, jump, tcode, edge_cost=2.8, ring2_cost=1.45, corridor_cost=5.0)
 
     return WeightedTraversableGrid(
         cost=cost, jump_mask=jump, terrain_code=tcode, resolution_px=res, pano_w=w, pano_h=h,

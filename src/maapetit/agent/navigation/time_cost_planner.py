@@ -439,6 +439,18 @@ class DriftBounds:
 
 
 @dataclass(frozen=True)
+class StepJumpTiming:
+    """单跳/连跳的在线方向键精准定时释放时序（由实测 Root Motion 运动学推导）。"""
+
+    post_space_hold_seconds: float
+    landing_settle_seconds: float
+    inter_step_delay_seconds: float
+    expected_jump_meters: float
+    max_approach_seconds: float = 2.4
+    poll_interval_seconds: float = 0.045
+
+
+@dataclass(frozen=True)
 class MotionProfile:
     """CN-0.2 & Round 10B 标定运动学参数配置。"""
 
@@ -464,6 +476,11 @@ class MotionProfile:
     pulse_ms: float = 70.0
     deg_per_dx: float = 0.053618
     jump_seconds: float = 0.95
+    # 实机标定（6 组 0/250/650ms 上下跳对照）：[␣] 跳跃为固定 1.228m ± 0.004m 的 Root Motion 跨距；
+    # 点按 Space 后 0.20s 内抬起方向键、再静候 0.80s 完成落地收招，可彻底杜绝落地后多走 2~2.5m 过冲。
+    step_root_motion_m: float = 1.228
+    step_post_space_hold_seconds: float = 0.20
+    step_landing_settle_seconds: float = 0.80
     approach_seconds: float = 0.0
     prompt_seconds: float = 0.68
     up_interval: float = 1.117
@@ -490,6 +507,18 @@ class MotionProfile:
         second = max(self.jump_seconds, self.up_interval if up else self.down_interval) if count == 2 else 0.0
         return self.approach_seconds + self.prompt_seconds + self.jump_seconds + second
 
+    def step_execution_timing(self, count: int = 1, *, up: bool = True) -> StepJumpTiming:
+        """返回在线执行 `SINGLE_STEP` / `DOUBLE_STEP` 的精准定时抬键参数。"""
+        interval = self.up_interval if up else self.down_interval
+        single_span = self.step_post_space_hold_seconds + self.step_landing_settle_seconds
+        inter_delay = max(0.0, interval - single_span) if count >= 2 else 0.0
+        return StepJumpTiming(
+            post_space_hold_seconds=self.step_post_space_hold_seconds,
+            landing_settle_seconds=self.step_landing_settle_seconds,
+            inter_step_delay_seconds=inter_delay,
+            expected_jump_meters=self.step_root_motion_m,
+        )
+
     def gait(self, keys: KeyMask) -> tuple[float, DriftBounds]:
         """按修饰键解析步态稳态速度与漂移预算。"""
         mods = keys & (KeyMask.SHIFT | KeyMask.CTRL)
@@ -502,15 +531,35 @@ class MotionProfile:
         raise ValueError("Conflicting gaits: Shift and Ctrl cannot be held simultaneously.")
 
     @staticmethod
+    def is_direct_walk_turn(from_deg: float, target_deg: float) -> bool:
+        """判断当前身向到目标航向的转角是否属于已标定的步行直转离散角（0°/45°/90°/135°/180°）。"""
+        change = abs(wrap_180(target_deg - from_deg))
+        return any(
+            abs(change - angle) <= MotionProfile.TURN_TOLERANCE_DEG
+            for angle in (0.0, 45.0, 90.0, 135.0, 180.0)
+        )
+
+    @staticmethod
     def loss_seconds(keys: KeyMask, from_deg: float, target_deg: float) -> float:
-        """起步与直转损耗（秒）：90° 直转 `0.2816s` vs 脉冲 `0.0697s`，180° `0.1701s` vs `0.0736s`。"""
+        """起步与全 8 向直转损耗（秒）。
+
+        - 0°（直走）：~0.070s（90° 轴 0.0697s / 180° 轴 0.0736s）
+        - 45°（小角直转）：0.0701s（无原地停顿，避免 70ms 脉冲滑步）
+        - 90°（直角直转）：0.2816s
+        - 135°（钝角直转）：0.1748s
+        - 180°（折返直转）：0.1701s
+        """
         change = abs(wrap_180(target_deg - from_deg))
         if (keys & (KeyMask.SHIFT | KeyMask.CTRL)) != KeyMask.NONE:
             if change <= MotionProfile.TURN_TOLERANCE_DEG:
                 return 0.0
             raise ValueError("Uncalibrated gait change.")
+        if abs(change - 45.0) <= MotionProfile.TURN_TOLERANCE_DEG:
+            return 0.0701
         if abs(change - 90.0) <= MotionProfile.TURN_TOLERANCE_DEG:
             return 0.2816
+        if abs(change - 135.0) <= MotionProfile.TURN_TOLERANCE_DEG:
+            return 0.1748
         if abs(change - 180.0) <= MotionProfile.TURN_TOLERANCE_DEG:
             return 0.1701
         if change > MotionProfile.TURN_TOLERANCE_DEG:
@@ -529,10 +578,18 @@ class MotionProfile:
             self.slow_mps,
             self.anchor_meters,
             self.jump_seconds,
+            self.step_root_motion_m,
             self.camera_batch_deg,
         ):
             if not math.isfinite(value) or value <= 0.0:
                 raise ValueError(f"Positive finite calibration parameter expected, got {value!r}")
+        if (
+            not math.isfinite(self.step_post_space_hold_seconds)
+            or not (0.0 <= self.step_post_space_hold_seconds <= self.jump_seconds)
+            or not math.isfinite(self.step_landing_settle_seconds)
+            or self.step_landing_settle_seconds < 0.0
+        ):
+            raise ValueError("Invalid step jump release timing parameters.")
         if (
             not math.isfinite(self.deg_per_dx)
             or self.deg_per_dx == 0.0
@@ -798,15 +855,16 @@ class MotionModel:
         return abs(change_deg - 45.0 * round(change_deg / 45.0)) <= MotionProfile.TURN_TOLERANCE_DEG
 
     def pulse(self, state: TwinState, yaw_deg: float, milliseconds: float) -> TwinState:
-        """原地静止脉冲转向（`[40, 130]ms`），仅改变身向并计入脉冲漂移。"""
+        """原地静止脉冲转向（`[40, 130]ms`），将任意连续初始身向对齐至合法 8 向相机相对航向并计入脉冲漂移。"""
         change = abs(wrap_180(yaw_deg - state.body_yaw_deg))
         if change <= MotionProfile.TURN_TOLERANCE_DEG:
             return state
+        rel_target = abs(wrap_180(yaw_deg - state.camera_yaw_deg))
         if (
             not (MotionProfile.PULSE_MIN_MS <= milliseconds <= MotionProfile.PULSE_MAX_MS)
-            or not self.is_pulse_angle(change)
+            or not (self.is_pulse_angle(rel_target) or self.is_pulse_angle(change))
         ):
-            raise ValueError(f"Unverified stationary turn: change={change}, ms={milliseconds}")
+            raise ValueError(f"Unverified stationary turn: change={change}, rel_target={rel_target}, ms={milliseconds}")
         return replace(
             state,
             body_yaw_deg=wrap_360(yaw_deg),
@@ -994,7 +1052,7 @@ def try_special_edge(
                 or c.no_landing
                 or c.stair_only
                 or c.elevation_m is None
-                or abs(c.elevation_m - end_elev) > 0.10
+                or abs(c.elevation_m - end_elev) > 0.20 + 1e-9
             ):
                 return False
             swept.append(c)
@@ -1042,18 +1100,18 @@ def try_special_edge(
                 or landing.stair_only
                 or landing.narrow
                 or landing.elevation_m is None
-                or not (0.57 <= (landing.elevation_m - end_elev) * direction <= 0.62)
+                or abs((landing.elevation_m - end_elev) * direction - spec.level_meters) > max(0.15, 0.25 * spec.level_meters) + 1e-6
             ):
                 return False
         swept.append(apron)
         return True
 
+    step_tol = max(0.15, 0.25 * spec.level_meters) + 1e-6
     if link.kind == EdgeKind.STEP:
         if (
             span > 2
-            or not (0.57 <= abs(delta) <= 0.62)
             or _sign(delta) != layers
-            or abs(abs(delta) - spec.level_meters) > 0.030001
+            or abs(abs(delta) - spec.level_meters) > step_tol
             or a.no_landing
             or b.no_landing
             or a.stair_only
@@ -1322,21 +1380,40 @@ def build_nav_topology(
 
 @dataclass(frozen=True)
 class RoutePolicy:
-    """寻路策略与防作弊门控配置。"""
+    """寻路策略、普适离障缓冲与防作弊门控配置。"""
 
     allow_diagonal: bool = True
     mode: TravelMode = TravelMode.WALK
     forbidden: frozenset[CellId] = frozenset()
     extra_seconds: Mapping[CellId, float] = field(default_factory=dict)
     anchor_distance_m: float | None = None
+    checkpoint_density: str | None = None
     preserve_drift_until_fix: bool = False
     allow_map_fix_in_view: bool = True
     keep_view_on_step: bool = False
     turn_penalty_seconds: float = 0.0
     open_shore: frozenset[CellId] = frozenset()
+    # 普适离障舒适净空（米）与单位路程贴障惩罚（秒/米）：引导 A* 远离障碍边缘走开阔中线，杜绝主动贴边滑行。
+    # 设为 0.0 可显式关闭额外静缓冲（仅保留动态漂移净空赤字惩罚）。
+    preferred_clearance_m: float = 0.90
+    obstacle_buffer_penalty_s_per_m: float = 2.8
+    # 步行模式下优先采用全 8 向标定直转（不强插 70ms 预转向脉冲，规避 90° 收步延迟与 45° 脉冲滑步）。
+    direct_walk_turns: bool = True
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "extra_seconds", dict(self.extra_seconds))
+
+    def resolved_anchor_policy(self, default_anchor_m: float) -> tuple[float, bool]:
+        """解析生效的 `(长途锚定距离米数, 是否允许周期性长途开图)`。"""
+        if self.checkpoint_density is not None:
+            from .models import checkpoint_density_spec
+
+            spec = checkpoint_density_spec(self.checkpoint_density)
+            dist_m = float(self.anchor_distance_m) if self.anchor_distance_m is not None else float(spec.anchor_distance_m)
+            return (dist_m, not bool(spec.zero_periodic_reprobe))
+        if self.anchor_distance_m is not None:
+            return (float(self.anchor_distance_m), True)
+        return (float(default_anchor_m), True)
 
 
 @dataclass(frozen=True)
@@ -1577,7 +1654,7 @@ class TimeCostSearch:
         return True
 
     def risk(self, edge: NavEdge, drift: float) -> float:
-        """计算地形软风险、对角擦边接触风险、动态净空赤字惩罚与对角微惩罚（秒）。"""
+        """计算地形软风险、障碍远离距离场惩罚、动态净空赤字惩罚与对角微惩罚（秒）。"""
         cell = self.grid.get(edge.dst)
         cell_risk = cell.risk_seconds if cell is not None else 0.0
         contact_risk = self.overlay.risk_seconds.get(edge.dst, 0.0)
@@ -1586,14 +1663,23 @@ class TimeCostSearch:
             if s_risk > contact_risk:
                 contact_risk = s_risk
         total = cell_risk + contact_risk + self.policy.extra_seconds.get(edge.dst, 0.0)
+        hard_req = self._hard_required()
         deficit = self._required(drift) - edge.clearance_m
         on_open_shore = (
             edge.src in self.policy.open_shore
             and edge.dst in self.policy.open_shore
             and all(sid in self.policy.open_shore for sid in edge.swept)
         )
-        if deficit > 0.0 and edge.clearance_m >= self._hard_required() and not on_open_shore:
-            total += 4.0 * min(deficit, 0.5)
+        if not on_open_shore and edge.clearance_m >= hard_req:
+            # 普适离障软缓冲：净空低于舒适阈值 preferred_clearance_m 时按归一化不足量施加超线性惩罚，
+            # 使 A* 在有宽阔绕行空间时远离墙面/障碍边缘，而在必经窄通道中仍沿中线安全可达。
+            pref_clr = float(self.policy.preferred_clearance_m)
+            wall_pen = float(self.policy.obstacle_buffer_penalty_s_per_m)
+            if pref_clr > hard_req + 1e-6 and wall_pen > 0.0 and edge.clearance_m < pref_clr:
+                ratio = max(0.0, (pref_clr - edge.clearance_m) / (pref_clr - hard_req))
+                total += edge.length_m * wall_pen * (0.35 * ratio + 0.65 * ratio * ratio)
+            if deficit > 0.0:
+                total += 4.0 * min(deficit, 0.5)
         if edge.src.col != edge.dst.col and edge.src.row != edge.dst.row:
             total += self._profile.diagonal_penalty_seconds
         return total
@@ -1670,25 +1756,35 @@ class TimeCostSearch:
             heapq.heappush(queue, (nxt.cost + h, -nxt.clearance, nxt.turns, nxt.jumps, order, nxt))
             order += 1
 
+        anchor_limit_m, allow_periodic_anchor = self.policy.resolved_anchor_policy(self._profile.anchor_meters)
+
         def _relax(node: _SearchLabel, edge: NavEdge, second: NavEdge | None) -> None:
             st = node.state
             is_jump = edge.kind == EdgeKind.STEP
             is_stair = edge.kind == EdgeKind.STAIR
             is_turn = self.changed(st.heading_deg, edge.bearing_deg)
             continuous = (not st.stopped) and (not is_jump) and (not is_turn) and (st.stair == is_stair)
-            pulse = self._profile.pulse_ms if is_turn else 0.0
+            use_direct_walk = (
+                not is_jump
+                and self._gait == KeyMask.NONE
+                and bool(self.policy.direct_walk_turns)
+                and MotionProfile.is_direct_walk_turn(st.heading_deg, edge.bearing_deg)
+            )
+            need_pulse = is_turn and not use_direct_walk
+            pulse = self._profile.pulse_ms if need_pulse else 0.0
             forward_jump = (
                 not self.policy.keep_view_on_step
                 and abs(wrap_180(st.camera_deg)) <= MotionProfile.TURN_TOLERANCE_DEG
             )
             camera_turn = wrap_180(edge.bearing_deg - st.camera_deg) if (is_jump and forward_jump) else 0.0
-            drift = node.drift + (self._profile.walking.pulse_cells if is_turn else 0.0)
+            drift = node.drift + (self._profile.walking.pulse_cells if need_pulse else 0.0)
             if is_jump:
                 step_count = 1 if second is None else 2
                 seconds = self._profile.jump_duration(step_count, edge.delta_m > 0.0) + 2.0 * self._profile.camera_seconds(camera_turn)
                 drift += self._profile.walking.jump_cells * step_count
             else:
-                loss = 0.0 if continuous else MotionProfile.loss_seconds(self._gait, edge.bearing_deg, edge.bearing_deg)
+                from_heading = edge.bearing_deg if need_pulse else st.heading_deg
+                loss = 0.0 if continuous else MotionProfile.loss_seconds(self._gait, from_heading, edge.bearing_deg)
                 seconds = edge.length_m / speed + loss
                 drift += (
                     (edge.length_m / speed) * error.speed_mps
@@ -1713,13 +1809,8 @@ class TimeCostSearch:
                 drift=drift,
             )
             next_dist = node.distance_m + edge.length_m + (second.length_m if second is not None else 0.0)
-            anchor_limit_m = (
-                self.policy.anchor_distance_m
-                if self.policy.anchor_distance_m is not None
-                else self._profile.anchor_meters
-            )
             should_anchor = (
-                next_dist >= anchor_limit_m
+                (allow_periodic_anchor and next_dist >= anchor_limit_m)
                 or (self.policy.anchor_distance_m is not None and (is_jump or is_stair))
             ) and self._can_stop(last_edge.dst)
             next_drift = 0.0 if (should_anchor and not self.policy.preserve_drift_until_fix) else drift
@@ -1831,10 +1922,18 @@ class AnchorPermit:
 class AnchorPolicy:
     """单会话开图锚定门控：优先级 `START < LONG_DISTANCE < KEY_TARGET < RECOVERY`，动作期抑制开图。"""
 
-    def __init__(self, uses_map: bool, threshold_meters: float = 25.0, anchored: bool = False) -> None:
+    def __init__(
+        self,
+        uses_map: bool,
+        threshold_meters: float = 25.0,
+        anchored: bool = False,
+        *,
+        allow_periodic_long_distance: bool = True,
+    ) -> None:
         if not math.isfinite(threshold_meters) or threshold_meters <= 0.0:
             raise ValueError(f"threshold_meters must be positive finite, got {threshold_meters!r}")
         self._threshold = float(threshold_meters)
+        self._allow_periodic = bool(allow_periodic_long_distance)
         self._uses_map = bool(uses_map)
         self._targets: set[CellId] = set()
         self._pending_targets: set[CellId] = set()
@@ -1851,12 +1950,23 @@ class AnchorPolicy:
     def threshold_meters(self) -> float:
         return self._threshold
 
-    def set_threshold(self, threshold_meters: float) -> None:
-        """动态切换当前目标段的长途锚定距离阈值（供单目标 `travel_policy.anchor_distance_m` 覆写）。"""
+    @property
+    def allow_periodic_long_distance(self) -> bool:
+        return self._allow_periodic
+
+    def set_threshold(
+        self,
+        threshold_meters: float,
+        *,
+        allow_periodic_long_distance: bool | None = None,
+    ) -> None:
+        """动态切换当前目标段的长途锚定距离阈值与周期开图开关。"""
         if not math.isfinite(threshold_meters) or threshold_meters <= 0.0:
             raise ValueError(f"threshold_meters must be positive finite, got {threshold_meters!r}")
         self._threshold = float(threshold_meters)
-        if self.distance_m >= self._threshold:
+        if allow_periodic_long_distance is not None:
+            self._allow_periodic = bool(allow_periodic_long_distance)
+        if self._allow_periodic and self.distance_m >= self._threshold:
             self._queue(FixReason.LONG_DISTANCE)
 
     @property
@@ -1890,7 +2000,7 @@ class AnchorPolicy:
         if self._active is not None:
             raise RuntimeError("Anchor permit already outstanding.")
         self.distance_m += traveled_m
-        if self.distance_m >= self._threshold:
+        if self._allow_periodic and self.distance_m >= self._threshold:
             self._queue(FixReason.LONG_DISTANCE)
         if key_target is not None and key_target not in self._targets:
             self._pending_targets.add(key_target)
@@ -1961,27 +2071,28 @@ class SegmentCompiler:
             if (request.goals and request.goals[0].travel_policy is not None)
             else request.policy
         )
-        init_anchor_m = (
-            first_policy.anchor_distance_m
-            if first_policy.anchor_distance_m is not None
-            else self._profile.anchor_meters
+        init_anchor_m, init_periodic = first_policy.resolved_anchor_policy(self._profile.anchor_meters)
+        self._anchors = AnchorPolicy(
+            grid.metadata.supports_map_ui,
+            init_anchor_m,
+            allow_periodic_long_distance=init_periodic,
         )
-        self._anchors = AnchorPolicy(grid.metadata.supports_map_ui, init_anchor_m)
         self._trace.append(TracePoint(-1, 0.0, self._pose, True))
         self._schedule(0.0, True)
-        if first_policy.anchor_distance_m is not None or request.policy.anchor_distance_m is not None:
+        if (
+            first_policy.anchor_distance_m is not None
+            or request.policy.anchor_distance_m is not None
+            or first_policy.checkpoint_density is not None
+            or request.policy.checkpoint_density is not None
+        ):
             self._anchors.evaluate(request.distance_since_fix_m, False)
 
     def compile(self, request: RouteRequest) -> RoutePlan:
         """顺序规划并编译全部目标，产出完整 `RoutePlan`。"""
         for goal in request.goals:
             policy = goal.travel_policy if goal.travel_policy is not None else request.policy
-            eff_anchor_m = (
-                policy.anchor_distance_m
-                if policy.anchor_distance_m is not None
-                else self._profile.anchor_meters
-            )
-            self._anchors.set_threshold(eff_anchor_m)
+            eff_anchor_m, eff_periodic = policy.resolved_anchor_policy(self._profile.anchor_meters)
+            self._anchors.set_threshold(eff_anchor_m, allow_periodic_long_distance=eff_periodic)
             self._search = self._search.for_policy(policy)
             if policy.mode == TravelMode.SPRINT:
                 self._gait = KeyMask.SHIFT
@@ -2003,7 +2114,8 @@ class SegmentCompiler:
                 start_i = idx
                 idx += 1
                 if first.kind == EdgeKind.STEP:
-                    self._compile_step(move)
+                    next_move = path[idx] if idx < len(path) else None
+                    self._compile_step(move, next_move=next_move, goal_cell=goal.cell)
                 else:
                     while idx < len(path) and path[idx].continuous:
                         idx += 1
@@ -2012,6 +2124,13 @@ class SegmentCompiler:
                     self._anchors.queue_layer_change()
                 if idx < len(path):
                     self._schedule(0.0, self._segments[-1].can_anchor_after)
+
+            # 若整条路径仅含单一方向（如纯 45° 对角段）导致起点正交亚格残差仍略超 tolerance_cells（<=0.85 格），
+            # 自动追加一段极短的主轴正交微调，保证任意连续 2D 起点都能严格落入目标容差圆内。
+            err = grid_distance(self._pose.col - goal.cell.col, self._pose.row - goal.cell.row)
+            if self._pose.layer == goal.cell.layer and goal.tolerance_cells + 1e-8 < err <= 0.85:
+                self._compile_subcell_settle(goal, policy)
+                err = grid_distance(self._pose.col - goal.cell.col, self._pose.row - goal.cell.row)
 
             if goal.facing_deg is not None and TimeCostSearch.changed(self._pose.body_yaw_deg, goal.facing_deg):
                 keys = self._keys(goal.facing_deg)
@@ -2065,13 +2184,34 @@ class SegmentCompiler:
         loss = MotionProfile.loss_seconds(keys, initial_body, first.bearing_deg)
         hold = 0.0
         speed = self._profile.gait(keys)[0]
+        # 普适亚格投影补偿：当连续起止位姿相对整格格心存在亚格偏移时，将沿前进方向的投影差值补偿在首条边，
+        # 使行进轴误差立刻收敛归零，从几何不变量上消除二维连续起点触发 ArrivalTolerance 的边界问题。
+        scale = self._model.scale
+        rad = math.radians(first.bearing_deg)
+        ux, uy = math.sin(rad), -math.cos(rad)
+        d_nom = sum(e.length_m for e in edges)
+        d_proj = ((edges[-1].dst.col - self._pose.col) * ux + (edges[-1].dst.row - self._pose.row) * uy) * scale
+        min_adj = -max(0.85 * scale, min(1.20 * scale, max(0.0, d_nom - 0.05 * scale)))
+        subcell_adj = max(min_adj, min(0.85 * scale, d_proj - d_nom))
+        if abs(subcell_adj) < 1e-9:
+            subcell_adj = 0.0
+        rem_adj = subcell_adj
         for i, edge in enumerate(edges):
-            nxt = hold + edge.length_m / speed + (loss if i == 0 else 0.0)
+            if rem_adj < 0.0:
+                take = max(-(edge.length_m - 0.05 * scale), rem_adj)
+                eff_len = edge.length_m + take
+                rem_adj -= take
+            elif rem_adj > 0.0 and i == 0:
+                eff_len = edge.length_m + rem_adj
+                rem_adj = 0.0
+            else:
+                eff_len = edge.length_m
+            nxt = hold + eff_len / speed + (loss if i == 0 else 0.0)
             self._pose = self._model.integrate(self._pose, keys, initial_body, hold, nxt)
             hold = nxt
             init_drift = self._trace[0].pose.estimated_drift_cells if (i == 0 and not self._segments and not self._ends) else 0.0
             self._check(edge, init_drift)
-            self._schedule(edge.length_m, False)
+            self._schedule(eff_len, False)
             if i + 1 < len(edges):
                 self._trace.append(TracePoint(len(self._segments), self._elapsed + pre / 1000.0 + hold, self._pose, False))
         self._pose = replace(self._pose, active_keys=KeyMask.NONE, speed_mps=0.0)
@@ -2090,7 +2230,57 @@ class SegmentCompiler:
             pre=pre,
         )
 
-    def _compile_step(self, move: Traversal) -> None:
+    def _compile_subcell_settle(self, goal: NavGoal, policy: RoutePolicy) -> None:
+        """沿最大残差正交轴补一段极短亚格收口段，消除纯 45° 路径无法沿行进轴吸收的正交亚格偏置。"""
+        dc = goal.cell.col - self._pose.col
+        dr = goal.cell.row - self._pose.row
+        if abs(dc) >= abs(dr):
+            bearing = 90.0 if dc >= 0.0 else 270.0
+            dist_m = abs(dc) * self._model.scale
+        else:
+            bearing = 180.0 if dr >= 0.0 else 0.0
+            dist_m = abs(dr) * self._model.scale
+        if dist_m <= 1e-6:
+            return
+        keys = self._keys(bearing) | self._gait
+        is_turn = TimeCostSearch.changed(self._pose.body_yaw_deg, bearing)
+        use_direct = (
+            self._gait == KeyMask.NONE
+            and bool(policy.direct_walk_turns)
+            and MotionProfile.is_direct_walk_turn(self._pose.body_yaw_deg, bearing)
+        )
+        pre = self._profile.pulse_ms if (is_turn and not use_direct) else 0.0
+        if pre > 0.0:
+            self._face(bearing)
+        initial_body = self._pose.body_yaw_deg
+        loss = MotionProfile.loss_seconds(keys, initial_body, bearing)
+        speed = self._profile.gait(keys)[0]
+        hold = dist_m / speed + loss
+        self._pose = self._model.integrate(self._pose, keys, initial_body, 0.0, hold)
+        self._pose = replace(self._pose, active_keys=KeyMask.NONE, speed_mps=0.0)
+        end_cell = self._grid.get(goal.cell)
+        safe = end_cell is not None and not end_cell.narrow and not end_cell.stair_only
+        self._schedule(dist_m, False)
+        self._add(
+            SegmentKind.AXIS,
+            (),
+            keys,
+            0.0,
+            None,
+            hold * 1000.0,
+            hold + pre / 1000.0,
+            0.0,
+            safe,
+            pre=pre,
+        )
+
+    def _compile_step(
+        self,
+        move: Traversal,
+        *,
+        next_move: Traversal | None = None,
+        goal_cell: CellId | None = None,
+    ) -> None:
         first = move.edges[0]
         twice = len(move.edges) == 2
         pair_id: int | None = None
@@ -2108,14 +2298,39 @@ class SegmentCompiler:
             at = self._elapsed + move.pulse_ms / 1000.0 + (trigger if i == 0 else last_trigger)
             self._pose = replace(self._pose, active_keys=direction | KeyMask.SPACE)
             self._trace.append(TracePoint(len(self._segments), at, self._pose, False))
+            # 当单跳边为 1 格（0.6m）且后续平地段沿同一方向直行进入已验证支撑格时，
+            # 按实测 Root Motion 跨距（~1.228m）推进落点，由下一段亚格投影自动扣减重叠位移，消除 0.6~1.2m 落点偏置。
+            jump_span_m = edge.length_m
+            landing_override: NavCell | None = None
+            if (
+                not twice
+                and edge.length_m + 1e-6 < self._profile.step_root_motion_m
+                and edge.dst != goal_cell
+                and next_move is not None
+                and next_move.edges
+                and next_move.edges[0].kind == EdgeKind.GROUND
+                and not TimeCostSearch.changed(edge.bearing_deg, next_move.edges[0].bearing_deg)
+            ):
+                ux = _sign(float(edge.dst.col - edge.src.col))
+                uy = _sign(float(edge.dst.row - edge.src.row))
+                support_id = _offset_cell(edge.dst, ux, uy)
+                support_cell = self._grid.get(support_id)
+                if (
+                    support_cell is not None
+                    and support_cell.id == next_move.edges[0].dst
+                    and is_walkable_cell(support_cell)
+                    and support_cell.elevation_m is not None
+                ):
+                    jump_span_m = min(self._profile.step_root_motion_m, edge.length_m + self._model.scale * 1.05)
+                    landing_override = support_cell
             half = self._profile.jump_seconds / 2.0
             self._pose = replace(
-                self._model.jump(self._pose, edge.bearing_deg, edge.length_m, 0.0, half),
+                self._model.jump(self._pose, edge.bearing_deg, jump_span_m, 0.0, half),
                 active_keys=direction,
             )
             self._trace.append(TracePoint(len(self._segments), at + half, self._pose, False))
-            self._pose = self._model.jump(self._pose, edge.bearing_deg, edge.length_m, half, self._profile.jump_seconds)
-            self._check(edge)
+            self._pose = self._model.jump(self._pose, edge.bearing_deg, jump_span_m, half, self._profile.jump_seconds)
+            self._check(edge, landing_override=landing_override)
             if i == 0 and twice:
                 self._trace.append(TracePoint(len(self._segments), at + self._profile.jump_seconds, self._pose, False))
         self._pose = replace(self._pose, active_keys=KeyMask.NONE)
@@ -2157,8 +2372,9 @@ class SegmentCompiler:
     def _face(self, yaw_deg: float) -> None:
         self._schedule(0.0, False, suppressed=Suppression.BODY_TURN)
         change = abs(wrap_180(yaw_deg - self._pose.body_yaw_deg))
-        if not MotionModel.is_pulse_angle(change):
-            raise NavPlanError("UnalignedDirection", CellId(0, 0, 0), f"turn={change}")
+        rel_target = abs(wrap_180(yaw_deg - self._pose.camera_yaw_deg))
+        if not (MotionModel.is_pulse_angle(rel_target) or MotionModel.is_pulse_angle(change)):
+            raise NavPlanError("UnalignedDirection", CellId(0, 0, 0), f"turn={change}, target={rel_target}")
         if (
             abs(change - 90.0) > MotionProfile.TURN_TOLERANCE_DEG
             and abs(change - 180.0) > MotionProfile.TURN_TOLERANCE_DEG
@@ -2166,15 +2382,21 @@ class SegmentCompiler:
             self._calibrated = False
         self._pose = self._model.pulse(self._pose, yaw_deg, self._profile.pulse_ms)
 
-    def _check(self, edge: NavEdge, initial_drift: float = 0.0) -> None:
-        cell = self._grid.get(edge.dst)
+    def _check(
+        self,
+        edge: NavEdge,
+        initial_drift: float = 0.0,
+        *,
+        landing_override: NavCell | None = None,
+    ) -> None:
+        cell = landing_override if landing_override is not None else self._grid.get(edge.dst)
         if not self._search.allowed(edge, self._pose.estimated_drift_cells, initial_drift) or cell is None or cell.elevation_m is None:
             raise NavPlanError("UnsafeSweep", edge.dst, edge.evidence_id)
         try:
-            rounded = round_cell(GridPoint(self._pose.col, self._pose.row), edge.dst.layer, self._grid.metadata.spec)
+            rounded = round_cell(GridPoint(self._pose.col, self._pose.row), cell.id.layer, self._grid.metadata.spec)
         except ValueError:
             rounded = None
-        if rounded != edge.dst and grid_distance(self._pose.col - edge.dst.col, self._pose.row - edge.dst.row) > 0.85:
+        if rounded != cell.id and grid_distance(self._pose.col - cell.id.col, self._pose.row - cell.id.row) > 0.85:
             raise NavPlanError("UnsafeSweep", edge.dst, edge.evidence_id)
         self._pose = replace(self._pose, layer=cell.id.layer, elevation_m=cell.elevation_m)
 
@@ -2353,6 +2575,7 @@ __all__ = [
     "RouteSegment",
     "SegmentCompiler",
     "SegmentKind",
+    "StepJumpTiming",
     "Suppression",
     "Surface",
     "TimeCostSearch",

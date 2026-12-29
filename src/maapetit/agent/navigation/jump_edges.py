@@ -31,7 +31,7 @@ from maapetit.agent.img_types import F32Array, Frame, MaskBool
 # --------------------------------------------------------------------------------------
 LEVEL_M: float = 0.60               # 实测：高度直方图 0.6 m 成峰（层数残差 p50 = 25 mm）
 WALK_STEP_TOL: float = 0.33         # 实测：12,363 对 navmesh 连通多边形 max|Δh| = 0.325 m
-STEP_DOWN_FREE: float = LEVEL_M + WALK_STEP_TOL        # 0.93 推导 step_down_levels=1：可直接走下去
+STEP_DOWN_FREE: float = WALK_STEP_TOL                  # 0.33 实机验证：0.6 m 跌落亦受空气墙阻挡并点亮 [␣] 跳跃提示，不可直接走下
 JUMP_UP_MAX: float = LEVEL_M + WALK_STEP_TOL           # 0.93 **用户实机确认** jump_up_levels=1：只能跳上一格台阶
 JUMP_DOWN_MAX: float = 2.0 * LEVEL_M + WALK_STEP_TOL   # 1.53 推导 jump_down_levels=2：>2 层落差不可恢复
 GAP_CELLS: int = 1                  # 用户实机确认：跳跃水平跨度上限 1 格（0.6 m）。r>=2 才存在"中间不可走格"，
@@ -186,7 +186,7 @@ def build_jump_edges(
     height: F32Array, walkable: MaskBool, *, min_walk_nb: int = LANDING_MIN_WALK_NB,
     min_comp: int = LANDING_MIN_COMP,
 ) -> WorldJumpEdges:
-    """在 world grid 上生成跳边：上跳 1 层 / 跳下 2 层 / 跨缝（起跳点与落点都必须安全）。
+    """在 world grid 上生成跳边：上跳 1 层 / 下跳 1~2 层 / 跨缝（起跳点与落点都必须安全）。
 
     游戏**无耐力、无跳跃冷却**（用户实机确认），所以不需要任何连跳状态机或耐力预算，
     跳边可以全量生成、A* 里可以连续使用。

@@ -153,9 +153,17 @@ def _brute_dijkstra_cost(
             is_stair = edge.kind == EdgeKind.STAIR
             is_turn = abs(wrap_180(heading - edge.bearing_deg)) > 1e-6
             continuous = (not stopped) and (not is_jump) and (not is_turn) and (stair == is_stair)
-            pulse = profile.pulse_ms if is_turn else 0.0
-            drift = cur_drift + (profile.walking.pulse_cells if is_turn else 0.0)
-            loss = 0.0 if continuous else MotionProfile.loss_seconds(gait, edge.bearing_deg, edge.bearing_deg)
+            use_direct_walk = (
+                not is_jump
+                and gait == KeyMask.NONE
+                and bool(policy.direct_walk_turns)
+                and MotionProfile.is_direct_walk_turn(heading, edge.bearing_deg)
+            )
+            need_pulse = is_turn and not use_direct_walk
+            pulse = profile.pulse_ms if need_pulse else 0.0
+            drift = cur_drift + (profile.walking.pulse_cells if need_pulse else 0.0)
+            from_heading = edge.bearing_deg if need_pulse else heading
+            loss = 0.0 if continuous else MotionProfile.loss_seconds(gait, from_heading, edge.bearing_deg)
             sec = edge.length_m / speed + loss + pulse / 1000.0
             drift += (
                 (edge.length_m / speed) * error.speed_mps
@@ -308,7 +316,13 @@ class TimeCostPlannerTests(unittest.TestCase):
                 if (c, r) not in blocked and rng.random() < 0.2
             }
             overlay = ObstacleView(topo.metadata.key, version=0, risk_seconds=overlay_risk)
-            policy = RoutePolicy(allow_diagonal=True, mode=TravelMode.WALK, preserve_drift_until_fix=True)
+            # 交替验证默认全 8 向直转 (direct_walk_turns=True) 与传统脉冲转向 (direct_walk_turns=False) 与暴力 Dijkstra 对拍 <= 1e-9
+            policy = RoutePolicy(
+                allow_diagonal=True,
+                mode=TravelMode.WALK,
+                preserve_drift_until_fix=True,
+                direct_walk_turns=(seed % 2 == 1),
+            )
             search = TimeCostSearch(topo, overlay, policy, model)
             start_pose = TwinState(col=0.0, row=0.0, layer=0, elevation_m=0.0, camera_yaw_deg=0.0, body_yaw_deg=90.0)
             goal = NavGoal(CellId(w - 1, h - 1, 0), tolerance_cells=0.5, facing_deg=0.0 if seed % 2 == 0 else None)
@@ -350,11 +364,21 @@ class TimeCostPlannerTests(unittest.TestCase):
         overlay = ObstacleView(topo.metadata.key, version=0)
         profile = MotionProfile(anchor_meters=2.0)
         model = MotionModel(profile, meters_per_cell=0.6)
-        policy_strict = RoutePolicy(allow_diagonal=True, mode=TravelMode.WALK, preserve_drift_until_fix=True)
-
-        # 低漂移（0.0 格）走上方短窄走廊 (row 1)
+        # 1) 默认策略启用普适障碍远离缓冲（preferred_clearance_m=0.90）：即使零漂移也拒绝主动钻双侧贴墙窄缝，走下方宽廊
+        policy_default = RoutePolicy(allow_diagonal=True, mode=TravelMode.WALK, preserve_drift_until_fix=True)
         pose_clean = TwinState(col=1.0, row=1.0, layer=0, elevation_m=0.0, camera_yaw_deg=0.0, body_yaw_deg=90.0, estimated_drift_cells=0.0)
         goal = NavGoal(CellId(7, 1, 0))
+        moves_default = TimeCostSearch(topo, overlay, policy_default, model).find(pose_clean, goal)
+        rows_default = {e.dst.row for m in moves_default for e in m.edges}
+        self.assertTrue(any(r >= 3 for r in rows_default), f"default obstacle buffer must repel narrow wall-hugging corridor, got {rows_default}")
+
+        # 2) 显式关闭静缓冲（preferred_clearance_m=0.0）时验证动态漂移净空赤字与 preserve_drift_until_fix 防作弊机制
+        policy_strict = RoutePolicy(
+            allow_diagonal=True,
+            mode=TravelMode.WALK,
+            preserve_drift_until_fix=True,
+            preferred_clearance_m=0.0,
+        )
         moves_clean = TimeCostSearch(topo, overlay, policy_strict, model).find(pose_clean, goal)
         rows_clean = {e.dst.row for m in moves_clean for e in m.edges}
         self.assertEqual(rows_clean, {1})
@@ -367,7 +391,12 @@ class TimeCostPlannerTests(unittest.TestCase):
 
         # preserve_drift_until_fix=True 时即使超出 anchor_meters=2.0，终点累计漂移不归零
         self.assertGreater(moves_drifted[-1].drift, 1.2)
-        policy_reset = RoutePolicy(allow_diagonal=True, mode=TravelMode.WALK, preserve_drift_until_fix=False)
+        policy_reset = RoutePolicy(
+            allow_diagonal=True,
+            mode=TravelMode.WALK,
+            preserve_drift_until_fix=False,
+            preferred_clearance_m=0.0,
+        )
         moves_reset = TimeCostSearch(topo, overlay, policy_reset, model).find(pose_clean, goal)
         # 无 preserve 时长途超过 2.0m 会在中段重置漂移，使末段漂移低于 preserve=True 场景
         self.assertLess(moves_reset[-1].drift, moves_clean[-1].drift)
@@ -425,9 +454,19 @@ class TimeCostPlannerTests(unittest.TestCase):
             kinds,
             [SegmentKind.AXIS, SegmentKind.TURN, SegmentKind.DOUBLE_STEP, SegmentKind.RESTORE, SegmentKind.AXIS],
         )
-        # 第 1 段合并了 (0,1)->(1,1)->(2,1) 两条同向边，且转向前插入 70ms 脉冲
+        # 默认步行直转模式：第 1 段合并 (0,1)->(1,1)->(2,1) 并直接 90° 直转（pre_turn_ms=0）
         self.assertEqual(len(plan.segments[0].edges), 2)
-        self.assertAlmostEqual(plan.segments[0].pre_turn_ms, 70.0, places=6)
+        self.assertAlmostEqual(plan.segments[0].pre_turn_ms, 0.0, places=6)
+
+        # 显式关闭 direct_walk_turns 时保留 70ms 原地转向脉冲
+        req_pulse = RouteRequest(
+            start=start_frame,
+            goals=(NavGoal(CellId(7, 1, 2), tolerance_cells=0.5, key_target=True),),
+            policy=RoutePolicy(allow_diagonal=True, mode=TravelMode.WALK, direct_walk_turns=False),
+            profile_id="CN-0.2",
+        )
+        plan_pulse = RoutePreRehearsalPlanner().rehearse(topo, overlay, req_pulse)
+        self.assertAlmostEqual(plan_pulse.segments[0].pre_turn_ms, 70.0, places=6)
 
         # Turn(+90°) -> DoubleStep -> Restore(-90°) 共享同一 turn_pair_id，结束相机回到正北 0°
         turn_seg, step_seg, restore_seg = plan.segments[1], plan.segments[2], plan.segments[3]
@@ -541,6 +580,268 @@ class TimeCostPlannerTests(unittest.TestCase):
         plan = RoutePreRehearsalPlanner().rehearse(topo, overlay, req)
         reasons = [fix.reason for fix in plan.anchors]
         self.assertIn(FixReason.LONG_DISTANCE, reasons)
+
+    def test_obstacle_repulsion_avoids_wall_hugging_and_keeps_bottleneck_passable(self) -> None:
+        """普适障碍远离惩罚应避免在开放场贴障碍边缘滑行，同时必经窄门仍沿中线 100% 可达。"""
+        # 1) 开放场地中央放置 4x4 障碍，默认策略不应贴着障碍紧邻的第 1 圈（clearance=0.15m）滑行
+        blocked = {(c, r) for c in range(7, 11) for r in range(7, 11)}
+        topo = _make_grid(18, 18, blocked=blocked, meters_per_cell=0.3, map_id="open-repel")
+        overlay = ObstacleView(topo.metadata.key, version=0)
+        start = TwinFrame(
+            seq=0,
+            mono_ms=0,
+            state=TwinState(col=4.0, row=9.0, layer=0, elevation_m=0.0, body_yaw_deg=90.0),
+            phase=MotionPhase.IDLE,
+        )
+        req = RouteRequest(
+            start=start,
+            goals=(NavGoal(CellId(13, 9, 0), tolerance_cells=0.5),),
+            policy=RoutePolicy(allow_diagonal=True, mode=TravelMode.WALK),
+        )
+        plan = RoutePreRehearsalPlanner().rehearse(topo, overlay, req)
+        visited_cells = [e.dst for seg in plan.segments for e in seg.edges]
+        min_clr = min(topo.get(cid).clearance_m for cid in visited_cells)  # type: ignore[union-attr]
+        # 紧邻障碍第一圈 clearance=0.15m、第二圈=0.45m、第三圈=0.75m；开放场地必须明显远离第一圈贴边
+        self.assertGreaterEqual(min_clr, 0.70, f"expected path to keep comfortable clearance, got min_clr={min_clr}")
+
+        # 2) 必经单格窄门（无其他绕路）：软惩罚绝不阻塞可达性
+        wall = {(5, r) for r in range(11) if r != 5}
+        topo_gate = _make_grid(11, 11, blocked=wall, meters_per_cell=0.6, map_id="gate-map")
+        gate_overlay = ObstacleView(topo_gate.metadata.key, version=0)
+        gate_start = TwinFrame(
+            seq=0,
+            mono_ms=0,
+            state=TwinState(col=2.0, row=5.0, layer=0, elevation_m=0.0, body_yaw_deg=90.0),
+            phase=MotionPhase.IDLE,
+        )
+        gate_req = RouteRequest(
+            start=gate_start,
+            goals=(NavGoal(CellId(8, 5, 0), tolerance_cells=0.5),),
+            policy=RoutePolicy(allow_diagonal=True, mode=TravelMode.WALK),
+        )
+        gate_plan = RoutePreRehearsalPlanner().rehearse(topo_gate, gate_overlay, gate_req)
+        self.assertIn(CellId(5, 5, 0), [e.dst for seg in gate_plan.segments for e in seg.edges])
+
+    def test_subcell_start_compensation_eliminates_arrival_tolerance_crash(self) -> None:
+        """任意二维连续亚格起点（含对角最大偏移 ~0.70 格）在默认 tolerance_cells=0.5 下均稳定收敛。"""
+        topo = _make_grid(16, 16, meters_per_cell=0.3, map_id="subcell-map")
+        overlay = ObstacleView(topo.metadata.key, version=0)
+        planner = RoutePreRehearsalPlanner()
+        # 测试 4 个格角极值偏移（距最近格心欧氏距离 ~0.68 格 > 0.50 格）及单轴/双轴目标
+        for dc, dr in ((0.49, 0.48), (-0.49, 0.48), (0.48, -0.49), (-0.49, -0.48)):
+            for goal_cell in (CellId(10, 4, 0), CellId(10, 10, 0), CellId(4, 11, 0)):
+                start = TwinFrame(
+                    seq=0,
+                    mono_ms=0,
+                    state=TwinState(col=4.0 + dc, row=4.0 + dr, layer=0, elevation_m=0.0, body_yaw_deg=0.0),
+                    phase=MotionPhase.IDLE,
+                )
+                req = RouteRequest(
+                    start=start,
+                    goals=(NavGoal(goal_cell, tolerance_cells=0.5, facing_deg=0.0),),
+                    policy=RoutePolicy(allow_diagonal=True, mode=TravelMode.WALK),
+                )
+                plan = planner.rehearse(topo, overlay, req)
+                end_st = plan.segments[-1].expected_end
+                err = math.hypot(end_st.col - goal_cell.col, end_st.row - goal_cell.row)
+                self.assertLessEqual(err, 0.5 + 1e-6, msg=f"offset=({dc},{dr}) goal={goal_cell} err={err}")
+
+    def test_checkpoint_density_low_medium_high_anchor_scheduling(self) -> None:
+        """寻路检查点密度 low/medium/high 应单调控制长途开图锚点数量，且 low 档禁用周期长途开图。"""
+        # 50 格 * 0.6m = 30m 直线：high(12m) >= 2 次长途锚定；medium(45m) 0 次；low(zero_periodic) 0 次
+        topo = _make_grid(60, 5, meters_per_cell=0.6, map_id="density-map")
+        # 启用 supports_map_ui 才允许排程开图锚点
+        topo = build_nav_topology(
+            MapMetadata(MapKey("density-map", "init"), topo.metadata.spec, supports_map_ui=True),
+            topo.cells,
+            compute_clearance=False,
+        )
+        overlay = ObstacleView(topo.metadata.key, version=0)
+        start = TwinFrame(
+            seq=0,
+            mono_ms=0,
+            state=TwinState(col=2.0, row=2.0, layer=0, elevation_m=0.0, body_yaw_deg=90.0),
+            phase=MotionPhase.IDLE,
+        )
+        planner = RoutePreRehearsalPlanner()
+        counts: dict[str, int] = {}
+        for density in ("low", "medium", "high"):
+            req = RouteRequest(
+                start=start,
+                goals=(NavGoal(CellId(56, 2, 0), tolerance_cells=0.5),),
+                policy=RoutePolicy(allow_diagonal=True, mode=TravelMode.WALK, checkpoint_density=density),
+            )
+            plan = planner.rehearse(topo, overlay, req)
+            counts[density] = sum(1 for f in plan.anchors if f.reason == FixReason.LONG_DISTANCE)
+        self.assertEqual(counts["low"], 0)
+        self.assertGreaterEqual(counts["high"], 2)
+        self.assertGreaterEqual(counts["high"], counts["medium"])
+        self.assertGreaterEqual(counts["medium"], counts["low"])
+
+    def test_45_and_135_degree_direct_walk_turns_calibrated(self) -> None:
+        """全 8 向步行直转（0/45/90/135/180°）均已标定；非 45° 整数倍畸形角仍严格拒绝。"""
+        self.assertAlmostEqual(MotionProfile.loss_seconds(KeyMask.W | KeyMask.D, 0.0, 45.0), 0.0701, places=6)
+        self.assertAlmostEqual(MotionProfile.loss_seconds(KeyMask.S | KeyMask.D, 0.0, 135.0), 0.1748, places=6)
+        with self.assertRaises(ValueError):
+            MotionProfile.loss_seconds(KeyMask.W, 0.0, 27.0)
+
+    def test_bridge_bidirectional_step_and_nvdb_elevation_tolerance(self) -> None:
+        """真实 NVDB 1 层高差（0.56~0.66m）应支持双向（上跳+下跳）STEP 规划，且 1.2m 两层陡崖仍不可单步直跳。"""
+        from maapetit.agent.navigation.jump_edges import build_grid_terrain
+
+        gh, gw = 12, 16
+        cost = np.ones((gh, gw), dtype=np.float32)
+        jump = np.zeros((gh, gw), dtype=np.uint8)
+        tcode = np.full((gh, gw), TERRAIN_FLAT, dtype=np.uint8)
+        # 左侧 0.00m 低地，中间 0.56m 实测 NVDB 1 层台地，右侧 1.80m 高崖（差 1.24m，不可 1 步上跳）
+        height = np.zeros((gh, gw), dtype=np.float32)
+        height[:, 6:12] = np.float32(0.56)
+        height[:, 12:] = np.float32(1.80)
+        walk = np.ones((gh, gw), dtype=bool)
+
+        terrain = build_grid_terrain(height, walkable=walk, nav_walkable=walk, grid_shape=(gh, gw), cell_meters=0.6)
+        self.assertIsNotNone(terrain)
+        wgrid = WeightedTraversableGrid(cost=cost, jump_mask=jump, terrain_code=tcode, resolution_px=6, terrain=terrain)
+        topo = build_topology_from_weighted_grid(wgrid, map_id="bidir-step")
+        overlay = ObstacleView(topo.metadata.key, version=0)
+        planner = RoutePreRehearsalPlanner()
+
+        # 上跳：0.00m (layer 0) -> 0.56m (layer 1)
+        up_start = TwinFrame(seq=0, mono_ms=0, state=TwinState(col=2.0, row=6.0, layer=0, elevation_m=0.0, body_yaw_deg=90.0), phase=MotionPhase.IDLE)
+        up_plan = planner.rehearse(
+            topo,
+            overlay,
+            RouteRequest(
+                start=up_start,
+                goals=(NavGoal(CellId(9, 6, 1), tolerance_cells=0.5),),
+                policy=RoutePolicy(allow_diagonal=True, mode=TravelMode.WALK, keep_view_on_step=True),
+            ),
+        )
+        self.assertTrue(any(seg.kind == SegmentKind.SINGLE_STEP for seg in up_plan.segments))
+        self.assertEqual(up_plan.segments[-1].expected_end.layer, 1)
+
+        # 下跳：0.56m (layer 1) -> 0.00m (layer 0)
+        dn_start = TwinFrame(seq=0, mono_ms=0, state=TwinState(col=9.0, row=6.0, layer=1, elevation_m=0.56, body_yaw_deg=270.0), phase=MotionPhase.IDLE)
+        dn_plan = planner.rehearse(
+            topo,
+            overlay,
+            RouteRequest(
+                start=dn_start,
+                goals=(NavGoal(CellId(2, 6, 0), tolerance_cells=0.5),),
+                policy=RoutePolicy(allow_diagonal=True, mode=TravelMode.WALK, keep_view_on_step=True),
+            ),
+        )
+        self.assertTrue(any(seg.kind == SegmentKind.SINGLE_STEP for seg in dn_plan.segments))
+        self.assertEqual(dn_plan.segments[-1].expected_end.layer, 0)
+
+        # 仅高程场（jumps=None）也应自动合成双向 1 层台阶边，且禁止直跳 1.80m（layer 3）高崖
+        wgrid_raw = WeightedTraversableGrid(
+            cost=cost,
+            jump_mask=jump,
+            terrain_code=tcode,
+            resolution_px=6,
+            terrain=HeightTerrain(height=height, cell_meters=0.6, jumps=None),
+        )
+        topo_raw = build_topology_from_weighted_grid(wgrid_raw, map_id="raw-height-step")
+        self.assertTrue(any(e.kind == EdgeKind.STEP for e in topo_raw.edges_from(CellId(5, 6, 0))))
+        self.assertTrue(any(e.kind == EdgeKind.STEP for e in topo_raw.edges_from(CellId(6, 6, 1))))
+        self.assertFalse(any(e.kind == EdgeKind.STEP for e in topo_raw.edges_from(CellId(11, 6, 1))))
+
+    def test_step_timed_release_and_root_motion_landing_compensation(self) -> None:
+        """验证单跳精准定时释放参数、Root Motion 跨距扣减与执行器严格抬键顺序。"""
+        from maapetit.agent.navigation.jump_edges import build_grid_terrain
+        from maapetit.agent.navigation.motion import execute_timed_step_jump
+
+        profile = MotionProfile()
+        t_single = profile.step_execution_timing(1, up=True)
+        self.assertLess(t_single.post_space_hold_seconds, profile.jump_seconds)
+        self.assertAlmostEqual(t_single.expected_jump_meters, 1.228, places=3)
+        self.assertEqual(t_single.inter_step_delay_seconds, 0.0)
+        t_double = profile.step_execution_timing(2, up=True)
+        self.assertGreater(t_double.inter_step_delay_seconds, 0.0)
+
+        # 规划层验证：1 格上跳 (col 5 -> col 6) 后继续向东直走至 col 9，
+        # SINGLE_STEP 按实测 Root Motion 推进至 col ~7.05，后续直行段自动扣减重叠距离且终态精准落点
+        gh, gw = 10, 12
+        cost = np.ones((gh, gw), dtype=np.float32)
+        jump = np.zeros((gh, gw), dtype=np.uint8)
+        tcode = np.full((gh, gw), TERRAIN_FLAT, dtype=np.uint8)
+        height = np.zeros((gh, gw), dtype=np.float32)
+        height[:, 6:] = np.float32(0.60)
+        walk = np.ones((gh, gw), dtype=bool)
+        terrain = build_grid_terrain(height, walkable=walk, nav_walkable=walk, grid_shape=(gh, gw), cell_meters=0.6)
+        wgrid = WeightedTraversableGrid(cost=cost, jump_mask=jump, terrain_code=tcode, resolution_px=6, terrain=terrain)
+        topo = build_topology_from_weighted_grid(wgrid, map_id="step-rm-comp")
+        overlay = ObstacleView(topo.metadata.key, version=0)
+        planner = RoutePreRehearsalPlanner(profile=profile)
+        start = TwinFrame(seq=0, mono_ms=0, state=TwinState(col=2.0, row=5.0, layer=0, elevation_m=0.0, body_yaw_deg=90.0), phase=MotionPhase.IDLE)
+        plan = planner.rehearse(
+            topo,
+            overlay,
+            RouteRequest(
+                start=start,
+                goals=(NavGoal(CellId(9, 5, 1), tolerance_cells=0.5),),
+                policy=RoutePolicy(allow_diagonal=True, mode=TravelMode.WALK, keep_view_on_step=True),
+            ),
+        )
+        step_idx = next(i for i, s in enumerate(plan.segments) if s.kind == SegmentKind.SINGLE_STEP)
+        step_seg = plan.segments[step_idx]
+        after_seg = plan.segments[step_idx + 1]
+        # 跳过 col 5 -> col 6 后按 1.228m 推进，落点应接近 col 7.05 而非仅 col 6.0
+        self.assertGreater(step_seg.expected_end.col, 6.8)
+        # 后续直行段 (col 6 -> col 9 原本 1.80m ≈ 671ms) 扣减重叠 0.63m 后应明显缩短（< 520ms）且精确落到 col 9.0
+        self.assertLess(after_seg.hold_ms, 520.0)
+        self.assertAlmostEqual(plan.segments[-1].expected_end.col, 9.0, delta=0.08)
+
+        # 执行器验证：模拟第 3 帧亮灯，确认 press_dir -> tap_jump -> sleep(0.20) -> release_dir -> sleep(0.80)
+        clock = [0.0]
+        events: list[tuple[str, float]] = []
+        checks = [0]
+
+        def _sleep(dt: float) -> None:
+            events.append(("sleep", round(dt, 4)))
+            clock[0] += dt
+
+        def _has_prompt() -> bool:
+            checks[0] += 1
+            return checks[0] >= 3
+
+        outcome = execute_timed_step_jump(
+            press_dir=lambda: events.append(("press_dir", round(clock[0], 4))),
+            release_dir=lambda: events.append(("release_dir", round(clock[0], 4))),
+            tap_jump=lambda: events.append(("tap_jump", round(clock[0], 4))),
+            has_prompt=_has_prompt,
+            post_space_hold_s=0.20,
+            landing_settle_s=0.80,
+            poll_interval_s=0.05,
+            sleep_fn=_sleep,
+            monotonic_fn=lambda: clock[0],
+        )
+        self.assertEqual(outcome.jumps_triggered, 1)
+        self.assertFalse(outcome.timed_out)
+        # 确认 tap_jump 后仅按住 0.20s 即 release_dir，之后再静候 0.80s 落地
+        tap_pos = next(i for i, e in enumerate(events) if e[0] == "tap_jump")
+        self.assertEqual(events[tap_pos + 1], ("sleep", 0.2))
+        self.assertEqual(events[tap_pos + 2][0], "release_dir")
+        self.assertEqual(events[tap_pos + 3], ("sleep", 0.8))
+
+        # 实机跳跃落地后可能带有非 45° 整数倍连续初始朝向（如 84.185°），规划器应通过 70ms 脉冲对齐而不抛 UnalignedDirection
+        unaligned_start = TwinFrame(
+            seq=0, mono_ms=0,
+            state=TwinState(col=2.0, row=5.0, layer=0, elevation_m=0.0, body_yaw_deg=84.185),
+            phase=MotionPhase.IDLE,
+        )
+        unaligned_plan = planner.rehearse(
+            topo,
+            overlay,
+            RouteRequest(
+                start=unaligned_start,
+                goals=(NavGoal(CellId(4, 5, 0), tolerance_cells=0.5),),
+                policy=RoutePolicy(allow_diagonal=True, mode=TravelMode.WALK),
+            ),
+        )
+        self.assertGreater(unaligned_plan.segments[0].pre_turn_ms, 0.0)
+        self.assertAlmostEqual(unaligned_plan.segments[-1].expected_end.col, 4.0, delta=0.1)
 
 
 if __name__ == "__main__":
