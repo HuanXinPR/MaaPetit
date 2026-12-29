@@ -204,8 +204,17 @@ class JumpThrottler:
         """判断当前时刻是否已过跳跃冷却期。"""
         return (float(now) - self.last_jump_at) >= self.cooldown_s
 
-    def try_jump(self, adapter: Any, jump_binding: Any, *, now: float) -> bool:
-        """满足冷却且存在按键绑定时执行一次跳跃。"""
+    def try_jump(
+        self,
+        adapter: Any,
+        jump_binding: Any,
+        *,
+        now: float,
+        prompt_visible: bool | None = None,
+    ) -> bool:
+        """满足冷却、按键绑定且画面跳跃键可见（若显式传入）时执行一次跳跃。"""
+        if prompt_visible is False:
+            return False
         if jump_binding is None or not self.can_jump(now):
             return False
         tap_jump_key(adapter, jump_binding, hold_s=self.hold_s, sleep_fn=self._sleep_fn)
@@ -225,6 +234,7 @@ class StepJumpOutcome:
     triggered_at_s: tuple[float, ...]
     elapsed_s: float
     timed_out: bool
+    aborted_blocked: bool = False
 
 
 def execute_timed_step_jump(
@@ -242,12 +252,14 @@ def execute_timed_step_jump(
     sleep_fn: Callable[[float], None] = wall_time.sleep,
     monotonic_fn: Callable[[], float] = wall_time.monotonic,
     should_stop: Callable[[], bool] | None = None,
+    should_abort_blocked: Callable[[], bool] | None = None,
 ) -> StepJumpOutcome:
     """在线执行单跳或连续双跳：视觉命中 `[␣]` 后立即点按跳跃并按实测空中窗口精准抬起方向键。
 
     点按 `Space` 后仅保持方向键 `post_space_hold_s`（默认 0.20 s，严格早于 0.95 s 落地）即刻抬键，
     再以空键状态等待 `landing_settle_s`（0.80 s）完成固定 1.228 m Root Motion 落地收招，
-    从执行层彻底消除落地后顺势多走 2~2.5 m 的过冲误差。
+    从执行层彻底消除落地后顺势多走 2~2.5 m 的过冲误差；若未亮起 `[␣]` 且 `should_abort_blocked`
+    判定受阻停滞，立即抬键早退，避免对着不可跳障碍或空气墙硬怼到超时。
     """
     steps = max(1, int(step_count))
     hold_after = max(0.0, float(post_space_hold_s))
@@ -259,6 +271,7 @@ def execute_timed_step_jump(
     t_start = float(monotonic_fn())
     triggered_times: list[float] = []
     timed_out = False
+    aborted_blocked = False
     dir_held = False
 
     def _safe_release() -> None:
@@ -289,6 +302,9 @@ def execute_timed_step_jump(
                         sleep_fn(settle_after)
                     fired = True
                     break
+                if should_abort_blocked is not None and should_abort_blocked():
+                    aborted_blocked = True
+                    break
                 elapsed_step = float(monotonic_fn()) - step_t0
                 if elapsed_step >= approach_budget:
                     timed_out = True
@@ -307,6 +323,7 @@ def execute_timed_step_jump(
         triggered_at_s=tuple(triggered_times),
         elapsed_s=max(0.0, float(monotonic_fn()) - t_start),
         timed_out=timed_out,
+        aborted_blocked=aborted_blocked,
     )
 
 

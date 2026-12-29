@@ -1372,23 +1372,45 @@ def run_minimap_goto(
                 pose.lock_camera(True)
                 jump_b = (getattr(driver.adapter, "bindings", {}) or {}).get("jump")
 
+                jump_approach_blocked_streak = 0
+                jump_approach_last_frame: Frame | None = None
+                jump_approach_lk_fwd_m = 0.0
+                v_approach_mps = max(2.2, float(pose.config.v_walk_px_s) / max(1.0, px_per_m))
+
                 def _press_jump_dir() -> None:
                     driver.move(j_fwd, j_right)
 
                 def _tap_jump_key() -> None:
-                    jumper.try_jump(driver.adapter, jump_b, now=time.monotonic())
+                    jumper.try_jump(driver.adapter, jump_b, now=time.monotonic(), prompt_visible=True)
 
                 def _check_jump_prompt() -> bool:
+                    nonlocal jump_approach_blocked_streak, jump_approach_last_frame, jump_approach_lk_fwd_m
                     fr_j = runtime.capture()
                     if fr_j is None:
                         return False
-                    return bool(
-                        has_jump_prompt(
-                            fr_j,
-                            vertical_scale=getattr(runtime, "capture_vertical_scale", 1.0),
-                            horizontal_scale=getattr(runtime, "capture_horizontal_scale", 1.0),
-                        )
+                    jump_approach_last_frame = fr_j
+                    if has_jump_prompt(
+                        fr_j,
+                        vertical_scale=getattr(runtime, "capture_vertical_scale", 1.0),
+                        horizontal_scale=getattr(runtime, "capture_horizontal_scale", 1.0),
+                    ):
+                        jump_approach_blocked_streak = 0
+                        return True
+                    # 画面未亮跳跃键时同步监控光流：若连续受阻停滞且始终无 `[␣]`，说明该处不可跳，提前停止硬怼。
+                    lk_j = lk_monitor.observe(
+                        fr_j,
+                        time.monotonic(),
+                        cmd_right=j_right,
+                        cmd_fwd=j_fwd,
+                        delta_elev_m=0.0,
+                        expected_speed_mps=v_approach_mps,
                     )
+                    if lk_j.verdict in (MotionVerdict.WALL_STOP, MotionVerdict.WALL_SLIDE):
+                        jump_approach_blocked_streak += 1
+                        jump_approach_lk_fwd_m = max(0.0, float(lk_j.d_fwd_m))
+                    elif lk_j.verdict == MotionVerdict.FREE:
+                        jump_approach_blocked_streak = 0
+                    return False
 
                 moving_continuously = False
                 outcome = execute_timed_step_jump(
@@ -1402,6 +1424,7 @@ def run_minimap_goto(
                     poll_interval_s=step_timing.poll_interval_seconds,
                     sleep_fn=runtime.sleep,
                     should_stop=lambda: bool(runtime.stopped),
+                    should_abort_blocked=lambda: jump_approach_blocked_streak >= 3,
                 )
                 now_after_j = time.monotonic()
                 if outcome.jumps_triggered > 0:
@@ -1437,8 +1460,20 @@ def run_minimap_goto(
                         f"落点估计 px=({pose.x:.0f},{pose.y:.0f}) [{_cell_desc(grid, wg, pose.x, pose.y)}]。"
                     )
                 else:
-                    # 超时未见 `[␣]`：绝不假装跳过，立即触发 M 图重定位重新对齐台阶边沿！
-                    runtime.log("[跨阶失败] 逼近台阶超时未检出 `[␣]` 提示，触发 M 图重定位重新规划。")
+                    # 不能跳的地方不会亮起跳跃键：未检出 `[␣]` 即封禁该不可跳边并重定位重规划，绝不盲按 Space 或死循环重试。
+                    u_j_cell = grid.world_to_cell(prev_wp.x, prev_wp.y)
+                    v_j_cell = grid.world_to_cell(jump_wp.x, jump_wp.y)
+                    if u_j_cell != v_j_cell:
+                        blocked_edges.add((u_j_cell, v_j_cell))
+                        if nav_graph is not None:
+                            pu_j = coord_mapper.cell_to_world_xy(*coord_mapper.pano_to_cell(prev_wp.x, prev_wp.y))
+                            pv_j = coord_mapper.cell_to_world_xy(*coord_mapper.pano_to_cell(jump_wp.x, jump_wp.y))
+                            loc_uj = nav_graph.locate_point(pu_j[0], pu_j[1], y_hint=pose.z, max_snap_m=2.0)
+                            loc_vj = nav_graph.locate_point(pv_j[0], pv_j[1], y_hint=pose.z, max_snap_m=2.0)
+                            if loc_uj is not None and loc_vj is not None and loc_uj[0] != loc_vj[0]:
+                                blocked_poly_edges.add((loc_uj[0], loc_vj[0]))
+                    fail_tag = "受阻早退且无跳跃键" if outcome.aborted_blocked else "超时未检出跳跃键"
+                    runtime.log(f"[跨阶失败] 逼近台阶{fail_tag}，已封禁不可跳边 {u_j_cell}→{v_j_cell} 并触发 M 图重定位重规划。")
                     anc_jf = _locate_player_anchor(
                         runtime, pano_cache, h_rect, session=session, self_name=self_name,
                         planet_name=planet_name,
@@ -1456,9 +1491,43 @@ def run_minimap_goto(
                             allow_online_cal=False, now_sec=time.monotonic(),
                             yaw_known=bool(anc_jf.yaw_known), preserve_camera_yaw=True,
                         )
+                        aw_jf: AirWallAssessment | None = None
+                        if outcome.aborted_blocked:
+                            aw_jf = _assess_and_probe_air_wall(
+                                pos_px=(float(anc_jf.x), float(anc_jf.y)),
+                                blocked_bearing_deg=jump_brg,
+                                hold_duration_s=max(float(outcome.elapsed_s), 0.75),
+                                actual_disp_m=jump_approach_lk_fwd_m,
+                                last_fr=(jump_approach_last_frame if jump_approach_last_frame is not None else prev_frame),
+                            )
                         cur_path, goal_xy = _plan_route(tx, ty, "跨阶重规划")
                         wp_idx = 1 if len(cur_path.waypoints) >= 2 else 0
-                        standby_until = (time.monotonic() + max(2.0, float(standby_sec))) if not cur_path.reachable else None
+                        if aw_jf is not None and (
+                            aw_jf.should_abort_unreachable
+                            or (aw_jf.kind == BarrierKind.CONFIRMED_AIR_WALL and not cur_path.reachable)
+                        ):
+                            runtime.log(
+                                f"[空气墙中止] 跨阶无跳跃键受阻并确证目标位于空气墙后方不可达（原因={aw_jf.reason}）。"
+                            )
+                            pub.publish(
+                                active=True, task_name="minimap_goto", phase="unreachable",
+                                status_text="目标位于空气墙/未开放边界后方不可达",
+                                island_id=cid, planet_name=planet_name, pano_w=pw, pano_h=ph, tile_px=float(res_px),
+                                pose=pose.snapshot(), current_path=(), target_xy=goal_xy,
+                                trees=active_trees, overrides_revision=ov_rev, force=True,
+                            )
+                            if float(standby_sec) <= 0.0:
+                                return MinimapGotoResult(
+                                    False,
+                                    island_id=cid,
+                                    reached_targets=reached_count,
+                                    final_xy=(pose.x, pose.y),
+                                    reason="target_unreachable_air_wall",
+                                )
+                            cur_path = WeightedPath(waypoints=(), total_cost=float("inf"), reachable=False)
+                            standby_until = time.monotonic() + max(2.0, float(standby_sec))
+                        else:
+                            standby_until = (time.monotonic() + max(2.0, float(standby_sec))) if not cur_path.reachable else None
                 prev_8way_sector = None
                 lk_monitor.reset(now_s=now_after_j, turn_loss_s=0.15)
                 lk_blocked_streak = 0
@@ -1809,7 +1878,7 @@ def run_minimap_goto(
                         driver.move(fwd_cmd, right_cmd)
 
                     def _tap_step_jump() -> None:
-                        jumper.try_jump(driver.adapter, jump_b, now=time.monotonic())
+                        jumper.try_jump(driver.adapter, jump_b, now=time.monotonic(), prompt_visible=prompt_visible)
 
                     # 规划跨台阶段走实机标定定时抬键状态机：Space 后短持方向 0.20s 即抬键收招 0.80s，消除落地过冲。
                     outcome = execute_timed_step_jump(
@@ -1845,7 +1914,7 @@ def run_minimap_goto(
                         last_tick_t = now_after
                         continue
                 else:
-                    jumper.try_jump(driver.adapter, jump_b, now=now)
+                    jumper.try_jump(driver.adapter, jump_b, now=now, prompt_visible=prompt_visible)
 
             if moving_now:
                 step_v_mps = float(pose.config.v_sprint_px_s if sprinting_now else pose.config.v_walk_px_s) / max(1.0, px_per_m)
@@ -1898,10 +1967,10 @@ def run_minimap_goto(
                         lk_blocked_streak += 1
                         anchor_wall_hits = int(anchor_wall_hits) + 1
                         last_lk_stall_fwd_m = max(0.0, float(lk_sample.d_fwd_m))
-                        # 仅在规划跨台阶段首拍受阻时尝试一次起跳脱困，严禁对着深海/建筑墙体每 0.55s 盲目连按 Space。
-                        if need_jump_here and lk_blocked_streak == 1 and jumper.can_jump(now):
+                        # 跳跃键只有在靠近可跳处才会亮起；画面未见 `[␣]` 时严禁盲按 Space，避免对平地/空气墙空跳。
+                        if need_jump_here and prompt_visible and lk_blocked_streak == 1 and jumper.can_jump(now):
                             jump_b = (getattr(driver.adapter, "bindings", {}) or {}).get("jump")
-                            jumper.try_jump(driver.adapter, jump_b, now=now)
+                            jumper.try_jump(driver.adapter, jump_b, now=now, prompt_visible=prompt_visible)
                         if lk_blocked_streak >= 2:
                             stalled = True
                     elif lk_sample.verdict == MotionVerdict.FREE:
@@ -1912,10 +1981,10 @@ def run_minimap_goto(
                         stalled, mot = stall_det.update_frame(cur_frame, now, scene_motion)
                         if stalled:
                             last_lk_stall_fwd_m = 0.0
-                        if need_jump_here and mot is not None and mot < 1.6 and jumper.can_jump(now):
-                            # 无纹理画面回退帧差停滞检测，仅在规划跳点附近尝试起跳。
+                        if need_jump_here and prompt_visible and mot is not None and mot < 1.6 and jumper.can_jump(now):
+                            # 无纹理画面回退帧差停滞检测，同样必须以画面 `[␣]` 跳跃键亮起为前置门控。
                             jump_b = (getattr(driver.adapter, "bindings", {}) or {}).get("jump")
-                            jumper.try_jump(driver.adapter, jump_b, now=now)
+                            jumper.try_jump(driver.adapter, jump_b, now=now, prompt_visible=prompt_visible)
             else:
                 stall_det.clear_frame()
                 lk_monitor.reset(now_s=now, turn_loss_s=0.12)

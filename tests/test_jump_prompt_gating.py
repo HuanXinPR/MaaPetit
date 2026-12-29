@@ -1,0 +1,367 @@
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+
+from maapetit.agent.action.minimap_goto import run_minimap_goto
+from maapetit.agent.navigation.island_cache import IslandCacheStore
+from maapetit.agent.navigation.map_objects import MapObjectResult
+from maapetit.agent.navigation.motion import JumpThrottler, execute_timed_step_jump
+from maapetit.agent.navigation.odometry import LkMotionSample, MotionVerdict
+from maapetit.agent.navigation.terrain_cost import TERRAIN_FLAT
+from maapetit.agent.navigation.weighted_grid import (
+    WeightedPath,
+    WeightedTraversableGrid,
+    WeightedWaypoint,
+)
+
+
+class _RecordingAdapter:
+    bindings = {"jump": "space"}
+
+    def __init__(self) -> None:
+        self.events: list[tuple[str, object]] = []
+
+    def _down(self, key: object) -> None:
+        self.events.append(("down", key))
+
+    def _up(self, key: object) -> None:
+        self.events.append(("up", key))
+
+    def release(self) -> None:
+        self.events.append(("release", None))
+
+
+def test_jump_throttler_refuses_space_when_prompt_not_visible() -> None:
+    adapter = _RecordingAdapter()
+    throttler = JumpThrottler(cooldown_s=0.55, sleep_fn=lambda _s: None)
+
+    assert not throttler.try_jump(adapter, "space", now=1.0, prompt_visible=False)
+    assert adapter.events == []
+
+    assert throttler.try_jump(adapter, "space", now=1.1, prompt_visible=True)
+    assert adapter.events == [("down", "space"), ("up", "space")]
+    # 冷却期内即使亮起也不连按
+    assert not throttler.try_jump(adapter, "space", now=1.2, prompt_visible=True)
+
+
+def test_execute_timed_step_jump_aborts_early_when_blocked_without_prompt() -> None:
+    t = [0.0]
+    polls = [0]
+    dir_events: list[str] = []
+    jump_taps: list[float] = []
+
+    def _sleep(dt: float) -> None:
+        t[0] += dt
+
+    def _has_prompt() -> bool:
+        polls[0] += 1
+        return False
+
+    outcome = execute_timed_step_jump(
+        press_dir=lambda: dir_events.append("press"),
+        release_dir=lambda: dir_events.append("release"),
+        tap_jump=lambda: jump_taps.append(t[0]),
+        has_prompt=_has_prompt,
+        max_approach_s=2.8,
+        poll_interval_s=0.05,
+        sleep_fn=_sleep,
+        monotonic_fn=lambda: t[0],
+        should_abort_blocked=lambda: polls[0] >= 3,
+    )
+    assert outcome.jumps_triggered == 0
+    assert outcome.aborted_blocked
+    assert not outcome.timed_out
+    assert jump_taps == []
+    assert dir_events == ["press", "release"]
+    # 必须在 3 次轮询内早退，远短于 2.8 s 满超时
+    assert outcome.elapsed_s < 0.5
+
+
+def test_minimap_goto_non_chord_stall_never_blind_jumps_without_prompt(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """非固定视角分支即使路线含 jump=True，画面无跳跃键时受阻绝不可盲按 Space。"""
+    import maapetit.agent.action.minimap_goto as mg_mod
+
+    cache_root = tmp_path / "cache"
+    store = IslandCacheStore(cache_root / "islands")
+    island_id = "noghost_jump_nonchord"
+    gh, gw, res_px = 16, 16, 32
+    pano = np.full((gh * res_px, gw * res_px, 3), (110, 155, 110), dtype=np.uint8)
+    grid = WeightedTraversableGrid(
+        cost=np.ones((gh, gw), dtype=np.float32),
+        jump_mask=np.zeros((gh, gw), dtype=np.uint8),
+        terrain_code=np.full((gh, gw), TERRAIN_FLAT, dtype=np.uint8),
+        resolution_px=res_px,
+        pano_w=gw * res_px,
+        pano_h=gh * res_px,
+    )
+    meta = {
+        "island_id": island_id,
+        "planet_name": "无盲跳测试星",
+        "flat_rectified": True,
+        "pano_w": gw * res_px,
+        "pano_h": gh * res_px,
+        "tile_px": float(res_px),
+        "grid_resolution_px": res_px,
+        "world_grid": {"gx_min": 320, "gz_min": 128, "width": gw, "height": gh, "meters_per_cell": 0.6},
+    }
+    store.save_pano(island_id, pano)
+    store.save_meta(island_id, meta)
+    store.save_grid(island_id, grid)
+    store.save_objects(island_id, MapObjectResult())
+
+    start_px = grid.cell_to_world(8, 10)
+    jump_px = grid.cell_to_world(8, 9)
+    goal_px = grid.cell_to_world(8, 6)
+    monkeypatch.setattr(
+        mg_mod,
+        "_locate_player_anchor",
+        lambda *a, **kw: SimpleNamespace(x=start_px[0], y=start_px[1], yaw_deg=0.0, yaw_known=True, confidence=0.95),
+    )
+    monkeypatch.setattr(mg_mod, "pitch_to_top_down", lambda *a, **kw: None)
+    monkeypatch.setattr(mg_mod, "has_jump_prompt", lambda *a, **kw: False)
+    monkeypatch.setattr(
+        mg_mod,
+        "weighted_astar_plan",
+        lambda *a, **kw: WeightedPath(
+            waypoints=(
+                WeightedWaypoint(start_px[0], start_px[1], jump=False),
+                WeightedWaypoint(jump_px[0], jump_px[1], jump=True),
+                WeightedWaypoint(goal_px[0], goal_px[1], jump=False),
+            ),
+            total_cost=100.0,
+            reachable=True,
+        ),
+    )
+    # 模拟首帧 WALL_STOP、次帧 LOW_TEXTURE，验证两条停滞路径在 prompt_visible=False 下均 0 次盲按 Space。
+    verdicts = iter([MotionVerdict.WALL_STOP, MotionVerdict.LOW_TEXTURE, MotionVerdict.WALL_STOP])
+
+    def _fake_observe(self, *_a, **_kw) -> LkMotionSample:
+        v = next(verdicts, MotionVerdict.WALL_STOP)
+        return LkMotionSample(
+            d_right_m=0.0,
+            d_fwd_m=0.0,
+            v_fwd_mps=0.0,
+            v_lat_mps=0.0,
+            eta_fwd=0.0,
+            eta_lat=0.0,
+            observability=0.9,
+            inliers=20,
+            verdict=v,
+        )
+
+    monkeypatch.setattr(mg_mod.SparseLkMotionMonitor, "observe", _fake_observe)
+
+    adapter = _RecordingAdapter()
+    fake_frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+
+    class _StopAfterTicksRuntime:
+        def __init__(self) -> None:
+            self.ticks = 0
+            self.stopped = False
+
+        def log(self, _m: str, **_: object) -> None:
+            pass
+
+        def sleep(self, _s: float) -> None:
+            self.ticks += 1
+            if self.ticks >= 4:
+                self.stopped = True
+
+        def capture(self) -> np.ndarray:
+            return fake_frame
+
+    class _FakeDriver:
+        sprint_controller = SimpleNamespace(is_active=lambda _f: False)
+
+        def __init__(self) -> None:
+            self.adapter = adapter
+
+        def move(self, _f: float, _s: float) -> None:
+            pass
+
+        def turn(self, _dx: int, _dy: int = 0) -> None:
+            pass
+
+        def set_sprint(self, _w: bool, **_: object) -> None:
+            pass
+
+        def release_all(self) -> None:
+            pass
+
+    run_minimap_goto(
+        _StopAfterTicksRuntime(),
+        island_id=island_id,
+        target_x=goal_px[0],
+        target_y=goal_px[1],
+        standby_sec=0.0,
+        cache_root=cache_root / "islands",
+        motion_driver=_FakeDriver(),
+        fixed_camera=False,
+        prefer_navmesh=False,
+        precision_final_approach=False,
+    )
+    assert all(k != "space" for _, k in adapter.events)
+
+
+def test_minimap_goto_planned_jump_without_prompt_blocks_edge_and_detours(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """固定视角规划跨阶边始终未亮跳跃键且受阻时，应早退、封禁该不可跳边并改走平地绕行到达。"""
+    import maapetit.agent.action.minimap_goto as mg_mod
+
+    cache_root = tmp_path / "cache"
+    store = IslandCacheStore(cache_root / "islands")
+    island_id = "fake_jump_edge_detour"
+    gh, gw, res_px = 16, 16, 32
+    pano = np.full((gh * res_px, gw * res_px, 3), (110, 155, 110), dtype=np.uint8)
+    grid = WeightedTraversableGrid(
+        cost=np.ones((gh, gw), dtype=np.float32),
+        jump_mask=np.zeros((gh, gw), dtype=np.uint8),
+        terrain_code=np.full((gh, gw), TERRAIN_FLAT, dtype=np.uint8),
+        resolution_px=res_px,
+        pano_w=gw * res_px,
+        pano_h=gh * res_px,
+    )
+    meta = {
+        "island_id": island_id,
+        "planet_name": "假跳边封禁测试星",
+        "flat_rectified": True,
+        "pano_w": gw * res_px,
+        "pano_h": gh * res_px,
+        "tile_px": float(res_px),
+        "grid_resolution_px": res_px,
+        "world_grid": {"gx_min": 320, "gz_min": 128, "width": gw, "height": gh, "meters_per_cell": 0.6},
+    }
+    store.save_pano(island_id, pano)
+    store.save_meta(island_id, meta)
+    store.save_grid(island_id, grid)
+    store.save_objects(island_id, MapObjectResult())
+
+    start_px = grid.cell_to_world(8, 10)
+    fake_jump_px = grid.cell_to_world(8, 9)
+    detour_px = grid.cell_to_world(10, 9)
+    goal_px = grid.cell_to_world(10, 7)
+
+    monkeypatch.setattr(
+        mg_mod,
+        "_locate_player_anchor",
+        lambda *a, **kw: SimpleNamespace(x=start_px[0], y=start_px[1], yaw_deg=0.0, yaw_known=True, confidence=0.95),
+    )
+    monkeypatch.setattr(mg_mod, "pitch_to_top_down", lambda *a, **kw: None)
+    monkeypatch.setattr(mg_mod, "has_jump_prompt", lambda *a, **kw: False)
+
+    seen_blocked_edges: list[set[tuple[tuple[int, int], tuple[int, int]]]] = []
+
+    def _fake_astar(_g, _s, _e, *, blocked_edges=None, **_kw) -> WeightedPath:
+        bset = set(blocked_edges or ())
+        seen_blocked_edges.append(bset)
+        if ((8, 10), (8, 9)) not in bset:
+            return WeightedPath(
+                waypoints=(
+                    WeightedWaypoint(start_px[0], start_px[1], jump=False),
+                    WeightedWaypoint(fake_jump_px[0], fake_jump_px[1], jump=True),
+                    WeightedWaypoint(goal_px[0], goal_px[1], jump=False),
+                ),
+                total_cost=100.0,
+                reachable=True,
+            )
+        # 该不可跳边被封禁后，重规划改走纯平地绕行路线。
+        return WeightedPath(
+            waypoints=(
+                WeightedWaypoint(start_px[0], start_px[1], jump=False),
+                WeightedWaypoint(detour_px[0], detour_px[1], jump=False),
+                WeightedWaypoint(goal_px[0], goal_px[1], jump=False),
+            ),
+            total_cost=140.0,
+            reachable=True,
+        )
+
+    monkeypatch.setattr(mg_mod, "weighted_astar_plan", _fake_astar)
+    # 逼近假跳边期间 SparseLk 报告受阻，但在侧向绕行段放行
+    monkeypatch.setattr(
+        mg_mod.SparseLkMotionMonitor,
+        "observe",
+        lambda self, *_a, **_kw: LkMotionSample(
+            d_right_m=0.0,
+            d_fwd_m=0.0,
+            v_fwd_mps=0.0,
+            v_lat_mps=0.0,
+            eta_fwd=0.0,
+            eta_lat=0.0,
+            observability=0.9,
+            inliers=16,
+            verdict=MotionVerdict.WALL_STOP,
+        ),
+    )
+    # 绕行平地直弦顺畅执行，不触发假撞墙
+    from maapetit.agent.action.minimap_goto import _ChordExecOutcome
+
+    monkeypatch.setattr(
+        mg_mod,
+        "_execute_modulated_chord",
+        lambda _rt, _drv, *, distance_m, **_kw: _ChordExecOutcome(
+            executed_m=distance_m,
+            effective_move_s=distance_m / 2.9,
+            elapsed_s=distance_m / 2.9,
+            stalled=False,
+        ),
+    )
+
+    adapter = _RecordingAdapter()
+    logs: list[str] = []
+    fake_frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+
+    class _FakeDriver:
+        sprint_controller = SimpleNamespace(is_active=lambda _f: False)
+
+        def __init__(self) -> None:
+            self.adapter = adapter
+
+        def move(self, _f: float, _s: float) -> None:
+            pass
+
+        def turn(self, _dx: int, _dy: int = 0) -> None:
+            pass
+
+        def set_sprint(self, _w: bool, **_: object) -> None:
+            pass
+
+        def release_all(self) -> None:
+            pass
+
+    class _FakeRuntime:
+        stopped = False
+
+        def log(self, msg: str, **_: object) -> None:
+            logs.append(msg)
+
+        def sleep(self, _s: float) -> None:
+            pass
+
+        def capture(self) -> np.ndarray:
+            return fake_frame
+
+    res = run_minimap_goto(
+        _FakeRuntime(),
+        island_id=island_id,
+        target_x=goal_px[0],
+        target_y=goal_px[1],
+        standby_sec=0.0,
+        cache_root=cache_root / "islands",
+        motion_driver=_FakeDriver(),
+        checkpoint_density="low",
+        fixed_camera=True,
+        prefer_navmesh=False,
+        precision_final_approach=False,
+    )
+    assert res.succeeded
+    assert all(k != "space" for _, k in adapter.events)
+    assert any(((8, 10), (8, 9)) in bset for bset in seen_blocked_edges)
+    assert any("已封禁不可跳边" in m for m in logs)
