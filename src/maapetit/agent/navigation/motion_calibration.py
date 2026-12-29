@@ -52,7 +52,9 @@ DEFAULT_Y_SPEED_SCALE: float = 1.0
 Y_SPEED_SCALE_MIN: float = 0.45
 Y_SPEED_SCALE_MAX: float = 1.25
 V_WALK_MIN_PX_S: float = 14.0
-V_WALK_MAX_PX_S: float = 140.0
+# 支持至 48 px/cell 精矫正底图（32 px/cell 步行实速 ~156 px/s；旧上限 140.0 会误杀合法标定）
+V_WALK_MAX_PX_S: float = 260.0
+V_SPRINT_MAX_PX_S: float = 380.0
 
 
 def _angle_diff_deg(a: float, b: float) -> float:
@@ -154,7 +156,7 @@ def sanitize_calibration_dict(cal: dict[str, Any] | None) -> dict[str, Any]:
     if not (V_WALK_MIN_PX_S <= vw <= V_WALK_MAX_PX_S):
         vw = DEFAULT_V_WALK_PX_S
     vs = _f("v_sprint_px_s", DEFAULT_V_SPRINT_PX_S)
-    if vs <= vw * 1.05 or vs > 220.0:
+    if vs <= vw * 1.05 or vs > V_SPRINT_MAX_PX_S:
         vs = round(vw * 1.4186, 3)
     # `online_anchor` 的冲刺段常混入起步突进（~90px/s），会把巡航均值抬高到走速 1.5×以上；
     # 这种短锚点样本不足以区分突进/巡航，回退 1.2× 交给 `sprint_burst` 模型补前段。

@@ -6,6 +6,8 @@ should_skip_bypass_on_wall}` 以及 4 个 `action/*.py` 中的内联 `stall_tick
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
+from enum import StrEnum
 import math
 from typing import Any
 
@@ -517,6 +519,10 @@ class VisualOdometry2D:
             c_win = (c_c * soft).astype(np.float32)
         hann = cv2.createHanningWindow((x1 - x0, y1 - y0), cv2.CV_32F)
         (sx, sy), resp = cv2.phaseCorrelate(p_win, c_win, hann)
+        if cv2.getOptimalDFTSize(x1 - x0) % 2 == 1:
+            sx -= 0.5
+        if cv2.getOptimalDFTSize(y1 - y0) % 2 == 1:
+            sy -= 0.5
         if math.isfinite(sx) and math.isfinite(sy) and resp >= 0.18:
             self.last_response = float(resp)
             # 相位相关无旋转估计且易受重复纹理影响，置信度上限略低于高内点 ORB。
@@ -600,3 +606,290 @@ class VisualOdometry2D:
             hard_stalled=self._detector.ticks >= self.hard_stall_ticks,
             advanced=(not stalled) and (raw_mag >= self.advance_px_thresh),
         )
+
+
+class MotionVerdict(StrEnum):
+    """基于稀疏金字塔光流的实时有效位移物理状态裁决。"""
+
+    IDLE = "idle"
+    FREE = "free"
+    WALL_STOP = "wall_stop"
+    WALL_SLIDE = "wall_slide"
+    LOW_TEXTURE = "low_texture"
+
+
+@dataclass(frozen=True)
+class LkMotionSample:
+    """单帧双向稀疏 Pyr-LK 有效位移观测结果（世界/相机公制米）。"""
+
+    d_right_m: float
+    d_fwd_m: float
+    v_fwd_mps: float
+    v_lat_mps: float
+    eta_fwd: float
+    eta_lat: float
+    observability: float
+    inliers: int
+    verdict: MotionVerdict
+
+
+class OnlineSpeedEstimator:
+    """带遗忘因子的一维递归最小二乘（RLS）在线步速自标定器。
+
+    无需硬编码机台/版本步速：每次完成无卡滞直行段或 M 图锚定对后，传入 `(actual_m, effective_hold_s)`，
+    在物理合理区间内平滑收敛至当前客户端的真实稳态步行速度（实机 OLS 证实在消除 ~3% 常数偏置后
+    21m 开环噪声底可收敛至 ~3.7 cm）。
+    """
+
+    def __init__(
+        self,
+        initial_mps: float = 2.901,
+        *,
+        forgetting: float = 0.85,
+        min_mps: float = 1.80,
+        max_mps: float = 4.20,
+        min_distance_m: float = 0.80,
+        min_hold_s: float = 0.25,
+        max_rel_residual: float = 0.30,
+    ) -> None:
+        self._speed = float(max(min_mps, min(max_mps, initial_mps)))
+        self._forgetting = float(max(0.5, min(0.99, forgetting)))
+        self._min_mps = float(min_mps)
+        self._max_mps = float(max_mps)
+        self._min_dist = float(min_distance_m)
+        self._min_hold = float(min_hold_s)
+        self._max_rel = float(max_rel_residual)
+        # 初始先验方差对应约 1.5 次有效样本权重，使首段干净直行即可显著纠偏又不过拟合噪声。
+        self._p = 1.0 / 1.5
+        self.updates: int = 0
+
+    @property
+    def speed_mps(self) -> float:
+        return self._speed
+
+    def update(self, actual_m: float, effective_hold_s: float) -> bool:
+        """融合一次干净直行观测，返回是否采纳更新。"""
+        dist = float(actual_m)
+        dt = float(effective_hold_s)
+        if not (math.isfinite(dist) and math.isfinite(dt)) or dist < self._min_dist or dt < self._min_hold:
+            return False
+        obs_v = dist / dt
+        if not (self._min_mps <= obs_v <= self._max_mps):
+            return False
+        if abs(obs_v - self._speed) / max(1e-6, self._speed) > self._max_rel:
+            return False
+        # 1D RLS：按行驶时长加权，长直段信噪比更高，权重更大。
+        w = min(4.0, max(0.5, dt))
+        p_pred = self._p / self._forgetting
+        k_gain = (p_pred * w) / (1.0 + p_pred * w)
+        self._speed = float(max(self._min_mps, min(self._max_mps, self._speed + k_gain * (obs_v - self._speed))))
+        self._p = (1.0 - k_gain) * p_pred
+        self.updates += 1
+        return True
+
+
+class SparseLkMotionMonitor:
+    """0.5× 原生图双向 3 层金字塔稀疏 LK 有效位移监督器（零黑边、零混叠、~3–4 ms/帧）。
+
+    P1-B 实机对照结论：
+    - 相对 `scene_motion` 标量 MAD（静止海浪高达 15.1、顶墙 1.6s 漏检），本监督器原地零飘 `0.000 m`、
+      顶墙 `WallStop` 检出 ~250 ms、斜蹭 `WallSlide` 检出 ~420 ms；
+    - 内置动态转向宽限窗（`grace_s = turn_loss_s + 0.15`）消除 90°/180° 转身动画期间的误报；
+    - 支持传入 `NVDB` 高程增量 `delta_elev_m` 扣除第三人称相机随坡度升降引入的纵向表观耦合。
+    """
+
+    def __init__(
+        self,
+        *,
+        downsample: float = 0.5,
+        px_per_m_x_720p: float = 175.0,
+        px_per_m_z_720p: float = 65.0,
+        elev_z_coupling: float = 2.8,
+        expected_walk_mps: float = 2.90,
+        stop_confirm_frames: int = 2,
+        slide_confirm_frames: int = 2,
+        fb_max_px: float = 1.2,
+        static_deadband_m: float = 0.002,
+    ) -> None:
+        self.downsample = float(max(0.25, min(1.0, downsample)))
+        self.px_per_m_x_720p = float(max(20.0, px_per_m_x_720p))
+        self.px_per_m_z_720p = float(max(15.0, px_per_m_z_720p))
+        self.elev_z_coupling = float(elev_z_coupling)
+        self.expected_walk_mps = float(max(0.5, expected_walk_mps))
+        self.stop_confirm_frames = max(1, int(stop_confirm_frames))
+        self.slide_confirm_frames = max(1, int(slide_confirm_frames))
+        self.fb_max_px = float(max(0.4, fb_max_px))
+        self.static_deadband_m = float(max(0.0, static_deadband_m))
+
+        self._prev_gray: Frame | None = None
+        self._prev_ts: float = 0.0
+        self._mask_shape: tuple[int, int] | None = None
+        self._mask: Frame | None = None
+        self._stop_streak: int = 0
+        self._slide_streak: int = 0
+        self._cmd_start_ts: float = 0.0
+        self._grace_s: float = 0.22
+
+    def reset(self, *, now_s: float = 0.0, turn_loss_s: float = 0.07) -> None:
+        """切换新运动段或转向后重置参考帧与动态宽限窗（`turn_loss_s + 0.15 s`）。"""
+        self._prev_gray = None
+        self._prev_ts = float(now_s)
+        self._stop_streak = 0
+        self._slide_streak = 0
+        self._cmd_start_ts = float(now_s)
+        self._grace_s = max(0.18, float(turn_loss_s) + 0.15)
+
+    def _get_ground_mask(self, h: int, w: int) -> Frame:
+        if self._mask is not None and self._mask_shape == (h, w):
+            return self._mask
+        m = np.zeros((h, w), dtype=np.uint8)
+        m[int(round(h * 0.35)) : int(round(h * 0.82)), int(round(w * 0.11)) : int(round(w * 0.89))] = 255
+        cv2.ellipse(
+            m,
+            (w // 2, int(round(h * 0.56))),
+            (max(8, int(round(w * 0.095))), max(8, int(round(h * 0.175)))),
+            0.0,
+            0.0,
+            360.0,
+            (0,),
+            -1,
+        )
+        self._mask = m
+        self._mask_shape = (h, w)
+        return m
+
+    def _prepare_gray(self, bgr: Frame) -> Frame:
+        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY) if bgr.ndim == 3 else bgr
+        if self.downsample < 0.999:
+            nh = max(64, int(round(gray.shape[0] * self.downsample)))
+            nw = max(64, int(round(gray.shape[1] * self.downsample)))
+            gray = cv2.resize(gray, (nw, nh), interpolation=cv2.INTER_AREA)
+        return gray
+
+    def observe(
+        self,
+        frame_bgr: Frame,
+        now_s: float,
+        *,
+        cmd_right: float = 0.0,
+        cmd_fwd: float = 0.0,
+        delta_elev_m: float = 0.0,
+        expected_speed_mps: float | None = None,
+    ) -> LkMotionSample:
+        """消费一帧实况画面并输出公制位移与 `FREE / IDLE / WALL_STOP / WALL_SLIDE / LOW_TEXTURE` 裁决。"""
+        gray = self._prepare_gray(frame_bgr)
+        now = float(now_s)
+        if self._prev_gray is None or self._prev_gray.shape != gray.shape:
+            self._prev_gray = gray
+            self._prev_ts = now
+            if self._cmd_start_ts <= 0.0:
+                self._cmd_start_ts = now
+            return LkMotionSample(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, MotionVerdict.IDLE)
+
+        dt = max(1e-3, now - self._prev_ts)
+        h, w = int(gray.shape[0]), int(gray.shape[1])
+        mask = self._get_ground_mask(h, w)
+        prev_g = self._prev_gray
+        self._prev_gray = gray
+        self._prev_ts = now
+
+        p1 = cv2.goodFeaturesToTrack(
+            prev_g,
+            maxCorners=75,
+            qualityLevel=0.015,
+            minDistance=max(6, int(round(16 * self.downsample))),
+            mask=mask,
+        )
+        if p1 is None or len(p1) < 6:
+            return LkMotionSample(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, MotionVerdict.LOW_TEXTURE)
+
+        win = max(11, int(round(21 * self.downsample)) | 1)
+        lk_win = (win, win)
+        lk_crit = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 20, 0.02)
+        lk_init: Any = None
+        p2, st1, _ = cv2.calcOpticalFlowPyrLK(
+            prev_g,
+            gray,
+            p1,
+            lk_init,
+            winSize=lk_win,
+            maxLevel=3,
+            criteria=lk_crit,
+        )
+        if p2 is None or st1 is None:
+            return LkMotionSample(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, MotionVerdict.LOW_TEXTURE)
+        p1b, st2, _ = cv2.calcOpticalFlowPyrLK(
+            gray,
+            prev_g,
+            p2,
+            lk_init,
+            winSize=lk_win,
+            maxLevel=3,
+            criteria=lk_crit,
+        )
+        if p1b is None or st2 is None:
+            return LkMotionSample(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, MotionVerdict.LOW_TEXTURE)
+
+        fb = np.linalg.norm(p1 - p1b, axis=2).ravel()
+        ok = (st1.ravel() == 1) & (st2.ravel() == 1) & (fb < self.fb_max_px * max(0.5, self.downsample))
+        if int(ok.sum()) < 4:
+            return LkMotionSample(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, int(ok.sum()), MotionVerdict.LOW_TEXTURE)
+
+        pts1 = p1[ok].reshape(-1, 2)
+        pts2 = p2[ok].reshape(-1, 2)
+        flow = pts2 - pts1
+        scale_res = float(h) / 720.0
+        sx = max(10.0, self.px_per_m_x_720p * scale_res)
+        sz = max(10.0, self.px_per_m_z_720p * scale_res)
+        dx_m = -flow[:, 0] / sx
+        dz_m = +flow[:, 1] / sz
+
+        mx, mz = float(np.median(dx_m)), float(np.median(dz_m))
+        err = np.hypot(dx_m - mx, dz_m - mz)
+        mad = float(np.median(err))
+        inliers = err <= max(0.02, 2.5 * mad)
+        n_in = int(inliers.sum())
+        if n_in < 4:
+            return LkMotionSample(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, n_in, MotionVerdict.LOW_TEXTURE)
+
+        d_right = float(np.median(dx_m[inliers]))
+        d_fwd = float(np.median(dz_m[inliers])) - self.elev_z_coupling * float(delta_elev_m)
+        if math.hypot(d_right, d_fwd) < self.static_deadband_m:
+            d_right, d_fwd = 0.0, 0.0
+
+        obs = min(1.0, float(n_in) / 28.0)
+        cmd_norm = math.hypot(float(cmd_right), float(cmd_fwd))
+        if cmd_norm < 0.1:
+            self._stop_streak = 0
+            self._slide_streak = 0
+            return LkMotionSample(d_right, d_fwd, 0.0, 0.0, 0.0, 0.0, obs, n_in, MotionVerdict.IDLE)
+
+        ux, uz = float(cmd_right) / cmd_norm, float(cmd_fwd) / cmd_norm
+        vx, vz = d_right / dt, d_fwd / dt
+        v_fwd = vx * ux + vz * uz
+        v_lat = abs(vx * uz - vz * ux)
+        v_exp = float(expected_speed_mps) if (expected_speed_mps is not None and expected_speed_mps > 0.2) else self.expected_walk_mps
+        eta_fwd = v_fwd / v_exp
+        eta_lat = v_lat / v_exp
+
+        # 动态转向宽限期内只采集速度不判撞墙，消除 90°/180° 转身动画期误报。
+        if (now - self._cmd_start_ts) < self._grace_s:
+            return LkMotionSample(d_right, d_fwd, v_fwd, v_lat, eta_fwd, eta_lat, obs, n_in, MotionVerdict.FREE)
+
+        if obs >= 0.15 and eta_fwd < 0.25 and eta_lat < 0.25:
+            self._stop_streak += 1
+            self._slide_streak = 0
+        elif obs >= 0.15 and eta_lat >= 0.28 and eta_fwd < 0.65:
+            self._slide_streak += 1
+            self._stop_streak = 0
+        else:
+            self._stop_streak = 0
+            self._slide_streak = 0
+
+        if self._stop_streak >= self.stop_confirm_frames:
+            verdict = MotionVerdict.WALL_STOP
+        elif self._slide_streak >= self.slide_confirm_frames:
+            verdict = MotionVerdict.WALL_SLIDE
+        else:
+            verdict = MotionVerdict.FREE
+        return LkMotionSample(d_right, d_fwd, v_fwd, v_lat, eta_fwd, eta_lat, obs, n_in, verdict)

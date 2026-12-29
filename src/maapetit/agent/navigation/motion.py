@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 import time as wall_time
 from typing import Any, Literal
 
@@ -214,6 +215,99 @@ class JumpThrottler:
     def reset(self) -> None:
         """重置冷却计时。"""
         self.last_jump_at = -999.0
+
+
+@dataclass(frozen=True)
+class StepJumpOutcome:
+    """在线台阶跳精准定时释放执行结果。"""
+
+    jumps_triggered: int
+    triggered_at_s: tuple[float, ...]
+    elapsed_s: float
+    timed_out: bool
+
+
+def execute_timed_step_jump(
+    *,
+    press_dir: Callable[[], None],
+    release_dir: Callable[[], None],
+    tap_jump: Callable[[], None],
+    has_prompt: Callable[[], bool],
+    post_space_hold_s: float = 0.20,
+    landing_settle_s: float = 0.80,
+    inter_step_delay_s: float = 0.0,
+    step_count: int = 1,
+    max_approach_s: float = 2.4,
+    poll_interval_s: float = 0.045,
+    sleep_fn: Callable[[float], None] = wall_time.sleep,
+    monotonic_fn: Callable[[], float] = wall_time.monotonic,
+    should_stop: Callable[[], bool] | None = None,
+) -> StepJumpOutcome:
+    """在线执行单跳或连续双跳：视觉命中 `[␣]` 后立即点按跳跃并按实测空中窗口精准抬起方向键。
+
+    点按 `Space` 后仅保持方向键 `post_space_hold_s`（默认 0.20 s，严格早于 0.95 s 落地）即刻抬键，
+    再以空键状态等待 `landing_settle_s`（0.80 s）完成固定 1.228 m Root Motion 落地收招，
+    从执行层彻底消除落地后顺势多走 2~2.5 m 的过冲误差。
+    """
+    steps = max(1, int(step_count))
+    hold_after = max(0.0, float(post_space_hold_s))
+    settle_after = max(0.0, float(landing_settle_s))
+    inter_delay = max(0.0, float(inter_step_delay_s))
+    approach_budget = max(0.1, float(max_approach_s))
+    poll_s = max(0.005, float(poll_interval_s))
+
+    t_start = float(monotonic_fn())
+    triggered_times: list[float] = []
+    timed_out = False
+    dir_held = False
+
+    def _safe_release() -> None:
+        nonlocal dir_held
+        if dir_held:
+            dir_held = False
+            release_dir()
+
+    try:
+        for step_idx in range(steps):
+            if should_stop is not None and should_stop():
+                break
+            press_dir()
+            dir_held = True
+            step_t0 = float(monotonic_fn())
+            fired = False
+            while True:
+                if should_stop is not None and should_stop():
+                    break
+                if has_prompt():
+                    fired_t = float(monotonic_fn())
+                    tap_jump()
+                    triggered_times.append(fired_t - t_start)
+                    if hold_after > 0.0:
+                        sleep_fn(hold_after)
+                    _safe_release()
+                    if settle_after > 0.0:
+                        sleep_fn(settle_after)
+                    fired = True
+                    break
+                elapsed_step = float(monotonic_fn()) - step_t0
+                if elapsed_step >= approach_budget:
+                    timed_out = True
+                    break
+                sleep_fn(min(poll_s, max(0.0, approach_budget - elapsed_step)))
+            _safe_release()
+            if not fired:
+                break
+            if step_idx + 1 < steps and inter_delay > 0.0:
+                sleep_fn(inter_delay)
+    finally:
+        _safe_release()
+
+    return StepJumpOutcome(
+        jumps_triggered=len(triggered_times),
+        triggered_at_s=tuple(triggered_times),
+        elapsed_s=max(0.0, float(monotonic_fn()) - t_start),
+        timed_out=timed_out,
+    )
 
 
 def pitch_to_top_down(

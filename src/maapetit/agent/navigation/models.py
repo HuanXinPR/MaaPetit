@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
+from enum import StrEnum
 import json
 import math
 from pathlib import Path
@@ -492,13 +493,116 @@ class PlayerPositionQueryService(Protocol):
     ) -> PlayerPosition3D | None: ...
 
 
+class MapCheckpointDensity(StrEnum):
+    """寻路检查点密度（与移动端低/中/高三档对齐，控制中途打开 M 地图重定位的频率）。"""
+
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
+
+
+@dataclass(frozen=True)
+class CheckpointDensitySpec:
+    """单档位检查点密度对应的普适锚定与重定位阈值。
+
+    - `low`（低：高精度少开图）：开局完成一次标定后默认零周期开图，仅真实卡滞/跳失败/失联触发紧急复核；
+    - `medium`（中：默认均衡）：长途约 45m 或 32s 复核一次；
+    - `high`（高：频繁开图校准）：复杂密集障碍/多高台场景约 12m 或 10s 校准一次。
+    """
+
+    density: MapCheckpointDensity
+    anchor_distance_m: float
+    zero_periodic_reprobe: bool
+    sigma_reprobe_thresh_cells: float
+    sigma_yaw_thresh_deg: float
+    events_per_reprobe: int
+    min_reprobe_cooldown_sec: float
+    emergency_reprobe_cooldown_sec: float
+
+
+_CHECKPOINT_DENSITY_SPECS: dict[MapCheckpointDensity, CheckpointDensitySpec] = {
+    MapCheckpointDensity.LOW: CheckpointDensitySpec(
+        density=MapCheckpointDensity.LOW,
+        anchor_distance_m=144.0,
+        zero_periodic_reprobe=True,
+        sigma_reprobe_thresh_cells=16.0,
+        sigma_yaw_thresh_deg=45.0,
+        events_per_reprobe=30,
+        min_reprobe_cooldown_sec=120.0,
+        emergency_reprobe_cooldown_sec=12.0,
+    ),
+    MapCheckpointDensity.MEDIUM: CheckpointDensitySpec(
+        density=MapCheckpointDensity.MEDIUM,
+        anchor_distance_m=45.0,
+        zero_periodic_reprobe=False,
+        sigma_reprobe_thresh_cells=6.0,
+        sigma_yaw_thresh_deg=24.0,
+        events_per_reprobe=10,
+        min_reprobe_cooldown_sec=32.0,
+        emergency_reprobe_cooldown_sec=12.0,
+    ),
+    MapCheckpointDensity.HIGH: CheckpointDensitySpec(
+        density=MapCheckpointDensity.HIGH,
+        anchor_distance_m=12.0,
+        zero_periodic_reprobe=False,
+        sigma_reprobe_thresh_cells=2.5,
+        sigma_yaw_thresh_deg=18.0,
+        events_per_reprobe=4,
+        min_reprobe_cooldown_sec=10.0,
+        emergency_reprobe_cooldown_sec=10.0,
+    ),
+}
+
+_CHECKPOINT_DENSITY_ALIASES: dict[str, MapCheckpointDensity] = {
+    "low": MapCheckpointDensity.LOW,
+    "sparse": MapCheckpointDensity.LOW,
+    "minimal": MapCheckpointDensity.LOW,
+    "few": MapCheckpointDensity.LOW,
+    "less": MapCheckpointDensity.LOW,
+    "medium": MapCheckpointDensity.MEDIUM,
+    "med": MapCheckpointDensity.MEDIUM,
+    "balanced": MapCheckpointDensity.MEDIUM,
+    "normal": MapCheckpointDensity.MEDIUM,
+    "default": MapCheckpointDensity.MEDIUM,
+    "high": MapCheckpointDensity.HIGH,
+    "dense": MapCheckpointDensity.HIGH,
+    "frequent": MapCheckpointDensity.HIGH,
+    "many": MapCheckpointDensity.HIGH,
+    "more": MapCheckpointDensity.HIGH,
+}
+
+
+def parse_map_checkpoint_density(
+    raw: object,
+    fallback: MapCheckpointDensity = MapCheckpointDensity.MEDIUM,
+) -> MapCheckpointDensity:
+    """将枚举、字符串或配置别名解析为规范 `MapCheckpointDensity`。"""
+    if isinstance(raw, MapCheckpointDensity):
+        return raw
+    if isinstance(raw, str):
+        key = raw.strip().lower().replace("-", "_").replace(" ", "_")
+        if key in _CHECKPOINT_DENSITY_ALIASES:
+            return _CHECKPOINT_DENSITY_ALIASES[key]
+    return fallback
+
+
+def checkpoint_density_spec(
+    density: MapCheckpointDensity | str = MapCheckpointDensity.MEDIUM,
+) -> CheckpointDensitySpec:
+    """返回指定检查点密度档位对应的不可变参数表。"""
+    resolved = parse_map_checkpoint_density(density)
+    return _CHECKPOINT_DENSITY_SPECS[resolved]
+
+
 __all__ = [
+    "CheckpointDensitySpec",
     "CoordinateMapper",
     "ElevationProvider",
     "GameWindowClosed",
     "MINIMAP_CENTER",
     "MINIMAP_POSITION_SCORE",
     "MINIMAP_RADIUS",
+    "MapCheckpointDensity",
     "MapLocator",
     "MapPose",
     "MapSession",
@@ -517,7 +621,9 @@ __all__ = [
     "Route",
     "TerrainMask",
     "TerrainProvider",
+    "checkpoint_density_spec",
     "load_route",
     "maps",
+    "parse_map_checkpoint_density",
     "parse_route",
 ]
