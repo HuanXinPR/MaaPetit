@@ -40,6 +40,12 @@ from .models import (
 )
 
 if TYPE_CHECKING:
+    from .air_wall import (
+        AirWallAssessment,
+        BarrierKind,
+        DynamicAirWallTracker,
+        DynamicBarrierSegment,
+    )
     from .axis_intersection_calibrator import (
         AxisIntersectionCalibrator,
         AxisSlideResult,
@@ -89,6 +95,10 @@ if TYPE_CHECKING:
     )
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "AirWallAssessment": (".air_wall", "AirWallAssessment"),
+    "BarrierKind": (".air_wall", "BarrierKind"),
+    "DynamicAirWallTracker": (".air_wall", "DynamicAirWallTracker"),
+    "DynamicBarrierSegment": (".air_wall", "DynamicBarrierSegment"),
     "IslandCoordinateMapper": (".coordinates", "IslandCoordinateMapper"),
     "IslandElevationProvider": (".coordinates", "IslandElevationProvider"),
     "LkMotionSample": (".odometry", "LkMotionSample"),
@@ -141,11 +151,15 @@ def __getattr__(name: str) -> Any:
 
 
 __all__ = [
+    "AirWallAssessment",
     "AxisIntersectionCalibrator",
     "AxisSlideResult",
+    "BarrierKind",
     "CheckpointDensitySpec",
     "ChunkFrameMeasurement",
     "CoordinateMapper",
+    "DynamicAirWallTracker",
+    "DynamicBarrierSegment",
     "ElevationProvider",
     "GameWindowClosed",
     "GridDiffCalibrator",

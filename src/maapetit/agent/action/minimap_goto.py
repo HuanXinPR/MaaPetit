@@ -25,6 +25,7 @@ from maapetit.agent.client_config import parse_custom_param
 from maapetit.agent.daily.runtime import Runtime
 from maapetit.agent.jump_vision import has_jump_prompt
 from maapetit.agent.navigation._panorama_spherical import clamp_reprobe_grid
+from maapetit.agent.navigation.air_wall import AirWallAssessment, BarrierKind, DynamicAirWallTracker
 from maapetit.agent.navigation.coordinates import IslandCoordinateMapper, IslandElevationProvider
 from maapetit.agent.navigation.game_cache import WorldGrid, discover_game_cache
 from maapetit.agent.navigation.game_cache_map import build_cache_bundle, compute_btid_inland_water_mask
@@ -196,6 +197,7 @@ class _ChordExecOutcome:
     effective_move_s: float
     elapsed_s: float
     stalled: bool = False
+    stall_forward_m: float = 0.0
     wall_hits: int = 0
     prompt_seen: bool = False
     retarget_cmd: dict[str, Any] | None = None
@@ -255,6 +257,7 @@ def _execute_modulated_chord(
     lk_blocked_streak = 0
     wall_hits = 0
     stalled = False
+    stall_forward_m = 0.0
     prompt_seen = False
     retarget_cmd: dict[str, Any] | None = None
     last_frame: Frame | None = None
@@ -303,6 +306,7 @@ def _execute_modulated_chord(
                     if lk_sample.verdict in (MotionVerdict.WALL_STOP, MotionVerdict.WALL_SLIDE):
                         lk_blocked_streak += 1
                         wall_hits += 1
+                        stall_forward_m = max(0.0, float(lk_sample.d_fwd_m))
                         if lk_blocked_streak >= 2:
                             stalled = True
                             aborted = True
@@ -314,6 +318,7 @@ def _execute_modulated_chord(
                         lk_blocked_streak = 0
                         st_low, _ = stall_det.update_frame(cur_fr, now_m, scene_motion)
                         if st_low:
+                            stall_forward_m = 0.0
                             stalled = True
                             aborted = True
                             break
@@ -360,12 +365,44 @@ def _execute_modulated_chord(
         effective_move_s=eff_move_s,
         elapsed_s=elapsed_s,
         stalled=stalled,
+        stall_forward_m=stall_forward_m,
         wall_hits=wall_hits,
         prompt_seen=prompt_seen,
         retarget_cmd=retarget_cmd,
         stopped=bool(runtime.stopped),
         last_frame=last_frame,
     )
+
+
+def _sample_ahead_cache_terrain(
+    grid: WeightedTraversableGrid,
+    px: float,
+    py: float,
+    *,
+    bearing_deg: float,
+    px_per_m: float,
+    cur_z: float | None,
+    lookahead_m: float = 0.85,
+) -> tuple[bool, float | None, int]:
+    """查询缓存栅格前方 `lookahead_m` 处是否平地可走、相对高差与地形码，用于排除已知台阶/障碍。"""
+    rad = math.radians(float(bearing_deg))
+    ahead_x = float(px) + math.sin(rad) * float(lookahead_m) * max(1.0, float(px_per_m))
+    ahead_y = float(py) - math.cos(rad) * float(lookahead_m) * max(1.0, float(px_per_m))
+    gx, gy = grid.world_to_cell(ahead_x, ahead_y)
+    ahead_walkable = grid.is_walkable(gx, gy)
+    ahead_tc = int(grid.terrain_code[gy, gx])
+    ahead_dh: float | None = None
+    if grid.terrain is not None:
+        h_ahead = float(grid.terrain.height[gy, gx])
+        if math.isfinite(h_ahead):
+            if cur_z is not None and math.isfinite(float(cur_z)):
+                ahead_dh = h_ahead - float(cur_z)
+            else:
+                cx, cy = grid.world_to_cell(px, py)
+                h_cur = float(grid.terrain.height[cy, cx])
+                if math.isfinite(h_cur):
+                    ahead_dh = h_ahead - h_cur
+    return (ahead_walkable, ahead_dh, ahead_tc)
 
 
 def _format_waypoints_detail(
@@ -863,6 +900,7 @@ def run_minimap_goto(
         blocked_edges: set[tuple[tuple[int, int], tuple[int, int]]] = set()
         blocked_poly_edges: set[tuple[int, int]] = set()
         edge_fail_counts: dict[tuple[tuple[int, int], tuple[int, int]], int] = {}
+        air_wall_tracker = DynamicAirWallTracker()
 
         def _plan_route(goal_x: float, goal_y: float, tag: str = "路线规划") -> tuple[WeightedPath, tuple[float, float]]:
             gx_clamped = max(0.0, min(float(pw - 1), float(goal_x)))
@@ -880,6 +918,7 @@ def run_minimap_goto(
                     (gwx, gwz),
                     start_y_hint=pose.z,
                     blocked_edges=blocked_poly_edges,
+                    blocked_barriers=air_wall_tracker.barriers,
                     max_snap_m=8.0,
                 )
                 if nm_path.reachable and nm_path.waypoints:
@@ -891,8 +930,9 @@ def run_minimap_goto(
                     path = WeightedPath(waypoints=(), total_cost=float("inf"), reachable=False)
                     planner_tag = "3D多边形SSFA"
             if path is None:
+                effective_grid = air_wall_tracker.stamp_onto_grid(grid, eff_wg)
                 path = weighted_astar_plan(
-                    grid, (pose.x, pose.y), (gx_clamped, gy_clamped),
+                    effective_grid, (pose.x, pose.y), (gx_clamped, gy_clamped),
                     blocked_edges=blocked_edges, simplify=True, snap_radius=14,
                 )
             snapped = (path.waypoints[-1].x, path.waypoints[-1].y) if path.waypoints else (gx_clamped, gy_clamped)
@@ -928,6 +968,107 @@ def run_minimap_goto(
             )
             return path, snapped
 
+        def _assess_and_probe_air_wall(
+            *,
+            pos_px: tuple[float, float],
+            blocked_bearing_deg: float,
+            hold_duration_s: float,
+            actual_disp_m: float,
+            last_fr: Frame | None,
+        ) -> AirWallAssessment:
+            prompt_seen_here = last_fr is not None and has_jump_prompt(
+                last_fr,
+                vertical_scale=getattr(runtime, "capture_vertical_scale", 1.0),
+                horizontal_scale=getattr(runtime, "capture_horizontal_scale", 1.0),
+            )
+            ahead_walk, ahead_dh, ahead_tc = _sample_ahead_cache_terrain(
+                grid,
+                pos_px[0],
+                pos_px[1],
+                bearing_deg=blocked_bearing_deg,
+                px_per_m=px_per_m,
+                cur_z=pose.z,
+            )
+            pos_wx, pos_wz = coord_mapper.cell_to_world_xy(*coord_mapper.pano_to_cell(pos_px[0], pos_px[1]))
+            rad_b = math.radians(blocked_bearing_deg)
+            dir_xz = (math.sin(rad_b), math.cos(rad_b))
+            assessment = air_wall_tracker.assess_stall(
+                pos_xz=(pos_wx, pos_wz),
+                desired_dir_xz=dir_xz,
+                hold_duration_s=hold_duration_s,
+                actual_forward_disp_m=actual_disp_m,
+                jump_prompt_visible=prompt_seen_here,
+                ahead_walkable=ahead_walk,
+                ahead_height_delta_m=ahead_dh,
+                ahead_coverage=1.0 if ahead_walk else 0.0,
+                ahead_terrain_code=ahead_tc,
+            )
+            if (
+                assessment.kind == BarrierKind.SUSPECTED_AIR_WALL
+                and fixed_camera
+                and assessment.suggested_probe_bearings_deg
+                and not runtime.stopped
+            ):
+                # 有界侧向探墙（横移 ~0.85 m 再沿原法向推进 ~0.55 m），区分点状树/家具与线性空气墙。
+                probe_brg = assessment.suggested_probe_bearings_deg[0]
+                probe_v = max(2.2, float(pose.config.v_walk_px_s) / max(1.0, px_per_m))
+                lat_rel = _angle_diff_deg(pose.yaw_deg, probe_brg)
+                lat_out = _execute_modulated_chord(
+                    runtime,
+                    driver,
+                    rel_yaw_deg=lat_rel,
+                    distance_m=0.85,
+                    speed_mps=probe_v,
+                    turn_angle_deg=abs(lat_rel),
+                    continuous=False,
+                    release_on_finish=True,
+                    lk_monitor=lk_monitor,
+                    stall_det=stall_det,
+                    runtime_base=runtime_base,
+                    active_seq=active_seq,
+                    cid=cid,
+                    watch_jump_prompt=True,
+                )
+                lat_rad = math.radians(probe_brg)
+                lat_wx = pos_wx + math.sin(lat_rad) * lat_out.executed_m
+                lat_wz = pos_wz + math.cos(lat_rad) * lat_out.executed_m
+                if not runtime.stopped and not lat_out.prompt_seen and lat_out.executed_m >= 0.45:
+                    push_rel = _angle_diff_deg(pose.yaw_deg, blocked_bearing_deg)
+                    push_out = _execute_modulated_chord(
+                        runtime,
+                        driver,
+                        rel_yaw_deg=push_rel,
+                        distance_m=0.60,
+                        speed_mps=probe_v,
+                        turn_angle_deg=abs(_angle_diff_deg(probe_brg, blocked_bearing_deg)),
+                        continuous=False,
+                        release_on_finish=True,
+                        lk_monitor=lk_monitor,
+                        stall_det=stall_det,
+                        runtime_base=runtime_base,
+                        active_seq=active_seq,
+                        cid=cid,
+                        watch_jump_prompt=True,
+                    )
+                    push_wx = lat_wx + dir_xz[0] * (0.0 if push_out.stalled else push_out.executed_m)
+                    push_wz = lat_wz + dir_xz[1] * (0.0 if push_out.stalled else push_out.executed_m)
+                    assessment = air_wall_tracker.record_lateral_probe(
+                        start_xz=(pos_wx, pos_wz),
+                        after_lateral_xz=(lat_wx, lat_wz),
+                        after_push_xz=(push_wx, push_wz),
+                        blocked_dir_xz=dir_xz,
+                        push_stalled=bool(push_out.stalled),
+                        jump_prompt_visible=bool(lat_out.prompt_seen or push_out.prompt_seen),
+                    )
+                    if assessment.kind == BarrierKind.CONFIRMED_AIR_WALL:
+                        runtime.log(
+                            f"[空气墙确证] 侧向横移 {lat_out.executed_m:.2f}m 后沿 {blocked_bearing_deg:.0f}° 仍同线受阻且未亮跳跃键，"
+                            f"已写入线性禁行封边（命中={assessment.same_wall_hits}）。"
+                        )
+                    elif assessment.kind == BarrierKind.POINT_OBSTACLE:
+                        runtime.log(f"[点障识别] 侧向横移绕开障碍，保留局部窄封边继续重规划。")
+            return assessment
+
         clearance_map = _build_clearance_map_cells(grid)
         cur_path, goal_xy = _plan_route(tx, ty, "路线规划")
         wp_idx = 1 if len(cur_path.waypoints) >= 2 else 0
@@ -957,6 +1098,7 @@ def run_minimap_goto(
         last_body_yaw_deg: float = float(pose.yaw_deg)
         moving_continuously: bool = False
         lk_blocked_streak = 0
+        last_lk_stall_fwd_m = 0.0
         prev_8way_sector: int | None = None
         final_refined_leg = False
         prev_elev_m: float | None = float(pose.z) if pose.z is not None else None
@@ -979,6 +1121,7 @@ def run_minimap_goto(
                     if not latest["island_id"] or latest["island_id"] == cid:
                         active_seq = int(latest["seq"])
                         tx, ty = float(latest["x"]), float(latest["y"])
+                        air_wall_tracker.reset_leg()
                         driver.move(0.0, 0.0)
                         cur_path, goal_xy = _plan_route(tx, ty, "路线重规划")
                         wp_idx = 1 if len(cur_path.waypoints) >= 2 else 0
@@ -1438,6 +1581,7 @@ def run_minimap_goto(
                     latest = chord_out.retarget_cmd
                     active_seq = int(latest["seq"])
                     tx, ty = float(latest["x"]), float(latest["y"])
+                    air_wall_tracker.reset_leg()
                     cur_path, goal_xy = _plan_route(tx, ty, "路线重规划")
                     wp_idx = 1 if len(cur_path.waypoints) >= 2 else 0
                     leg_start_t = now_after_chord
@@ -1546,6 +1690,7 @@ def run_minimap_goto(
                                     f"[视角自标定] 双点实测位移={actual_m:.2f}m（真方位={brg_true:.1f}°, 指令角={rel_cmd:.1f}°），"
                                     f"修正锁定视角 {old_yaw:.1f}° → {pose.yaw_deg:.1f}°（Δ={dyaw:+.1f}°）"
                                 )
+                        pre_reset_arc_m = float(anchor_arc_m)
                         anchor_ref_xy = (float(anc.x), float(anc.y))
                         anchor_walk_sec = anchor_sprint_sec = anchor_arc_m = anchor_cmd_fwd_m = anchor_cmd_right_m = 0.0
                         anchor_wall_hits = 0
@@ -1560,9 +1705,49 @@ def run_minimap_goto(
                             f"[闭环纠偏] 原因={chord_reprobe_reason}，M图重定位至 ({anc.x:.0f},{anc.y:.0f}) "
                             f"[{_cell_desc(grid, wg, anc.x, anc.y)}]，航向={pose.yaw_deg:.1f}°"
                         )
+                        aw_eval: AirWallAssessment | None = None
+                        if chord_out.stalled:
+                            # 长距离开环末段才撞墙时，actual_m 包含前段自由行走里程，须使用 SparseLk 停滞帧前向位移避免漏判。
+                            stall_disp_m = (
+                                float(chord_out.stall_forward_m)
+                                if pre_reset_arc_m > 1.8
+                                else min(float(actual_m), float(chord_out.stall_forward_m))
+                            )
+                            aw_eval = _assess_and_probe_air_wall(
+                                pos_px=(float(anc.x), float(anc.y)),
+                                blocked_bearing_deg=target_yaw,
+                                hold_duration_s=max(float(chord_out.elapsed_s), 0.75),
+                                actual_disp_m=stall_disp_m,
+                                last_fr=(chord_out.last_frame if chord_out.last_frame is not None else prev_frame),
+                            )
                         cur_path, goal_xy = _plan_route(tx, ty, "纠偏重规划")
                         wp_idx = 1 if len(cur_path.waypoints) >= 2 else 0
-                        standby_until = (time.monotonic() + max(2.0, float(standby_sec))) if not cur_path.reachable else None
+                        if aw_eval is not None and (
+                            aw_eval.should_abort_unreachable
+                            or (aw_eval.kind == BarrierKind.CONFIRMED_AIR_WALL and not cur_path.reachable)
+                        ):
+                            runtime.log(
+                                f"[空气墙中止] 确证目标位于空气墙/未开放边界后方不可达（原因={aw_eval.reason}），立即停止撞墙。"
+                            )
+                            pub.publish(
+                                active=True, task_name="minimap_goto", phase="unreachable",
+                                status_text="目标位于空气墙/未开放边界后方不可达",
+                                island_id=cid, planet_name=planet_name, pano_w=pw, pano_h=ph, tile_px=float(res_px),
+                                pose=pose.snapshot(), current_path=(), target_xy=goal_xy,
+                                trees=active_trees, overrides_revision=ov_rev, force=True,
+                            )
+                            if float(standby_sec) <= 0.0:
+                                return MinimapGotoResult(
+                                    False,
+                                    island_id=cid,
+                                    reached_targets=reached_count,
+                                    final_xy=(pose.x, pose.y),
+                                    reason="target_unreachable_air_wall",
+                                )
+                            cur_path = WeightedPath(waypoints=(), total_cost=float("inf"), reachable=False)
+                            standby_until = time.monotonic() + max(2.0, float(standby_sec))
+                        else:
+                            standby_until = (time.monotonic() + max(2.0, float(standby_sec))) if not cur_path.reachable else None
                     stall_det.reset(frame=runtime.capture(), now=time.monotonic(), reset_ticks=True)
                     lk_monitor.reset(now_s=time.monotonic(), turn_loss_s=0.12)
                     lk_blocked_streak = 0
@@ -1712,6 +1897,7 @@ def run_minimap_goto(
                     if lk_sample.verdict in (MotionVerdict.WALL_STOP, MotionVerdict.WALL_SLIDE):
                         lk_blocked_streak += 1
                         anchor_wall_hits = int(anchor_wall_hits) + 1
+                        last_lk_stall_fwd_m = max(0.0, float(lk_sample.d_fwd_m))
                         # 仅在规划跨台阶段首拍受阻时尝试一次起跳脱困，严禁对着深海/建筑墙体每 0.55s 盲目连按 Space。
                         if need_jump_here and lk_blocked_streak == 1 and jumper.can_jump(now):
                             jump_b = (getattr(driver.adapter, "bindings", {}) or {}).get("jump")
@@ -1724,6 +1910,8 @@ def run_minimap_goto(
                     elif lk_sample.verdict == MotionVerdict.LOW_TEXTURE:
                         lk_blocked_streak = 0
                         stalled, mot = stall_det.update_frame(cur_frame, now, scene_motion)
+                        if stalled:
+                            last_lk_stall_fwd_m = 0.0
                         if need_jump_here and mot is not None and mot < 1.6 and jumper.can_jump(now):
                             # 无纹理画面回退帧差停滞检测，仅在规划跳点附近尝试起跳。
                             jump_b = (getattr(driver.adapter, "bindings", {}) or {}).get("jump")
@@ -1836,6 +2024,8 @@ def run_minimap_goto(
                                 f"[视角自标定] 双点实测位移={actual_m:.2f}m（真方位={brg_true:.1f}°, 指令角={rel_cmd:.1f}°），"
                                 f"修正锁定视角 {old_yaw:.1f}° → {pose.yaw_deg:.1f}°（Δ={dyaw:+.1f}°）"
                             )
+                    pre_reset_hold_s = float(anchor_walk_sec + anchor_sprint_sec)
+                    pre_reset_arc_m2 = float(anchor_arc_m)
                     anchor_ref_xy = (float(anc.x), float(anc.y))
                     anchor_walk_sec = 0.0
                     anchor_sprint_sec = 0.0
@@ -1867,9 +2057,48 @@ def run_minimap_goto(
                         f"[闭环纠偏] 原因={reprobe_reason}，M图重定位至 ({anc.x:.0f},{anc.y:.0f}) "
                         f"[{_cell_desc(grid, wg, anc.x, anc.y)}]，航向={pose.yaw_deg:.1f}°"
                     )
+                    aw_eval2: AirWallAssessment | None = None
+                    if stalled:
+                        stall_disp_m2 = (
+                            float(last_lk_stall_fwd_m)
+                            if pre_reset_arc_m2 > 1.8
+                            else min(float(actual_m), float(last_lk_stall_fwd_m))
+                        )
+                        aw_eval2 = _assess_and_probe_air_wall(
+                            pos_px=(float(anc.x), float(anc.y)),
+                            blocked_bearing_deg=target_yaw,
+                            hold_duration_s=max(pre_reset_hold_s, 0.75),
+                            actual_disp_m=stall_disp_m2,
+                            last_fr=cur_frame,
+                        )
                     cur_path, goal_xy = _plan_route(tx, ty, "纠偏重规划")
                     wp_idx = 1 if len(cur_path.waypoints) >= 2 else 0
-                    standby_until = (time.monotonic() + max(2.0, float(standby_sec))) if not cur_path.reachable else None
+                    if aw_eval2 is not None and (
+                        aw_eval2.should_abort_unreachable
+                        or (aw_eval2.kind == BarrierKind.CONFIRMED_AIR_WALL and not cur_path.reachable)
+                    ):
+                        runtime.log(
+                            f"[空气墙中止] 确证目标位于空气墙/未开放边界后方不可达（原因={aw_eval2.reason}），立即停止撞墙。"
+                        )
+                        pub.publish(
+                            active=True, task_name="minimap_goto", phase="unreachable",
+                            status_text="目标位于空气墙/未开放边界后方不可达",
+                            island_id=cid, planet_name=planet_name, pano_w=pw, pano_h=ph, tile_px=float(res_px),
+                            pose=pose.snapshot(), current_path=(), target_xy=goal_xy,
+                            trees=active_trees, overrides_revision=ov_rev, force=True,
+                        )
+                        if float(standby_sec) <= 0.0:
+                            return MinimapGotoResult(
+                                False,
+                                island_id=cid,
+                                reached_targets=reached_count,
+                                final_xy=(pose.x, pose.y),
+                                reason="target_unreachable_air_wall",
+                            )
+                        cur_path = WeightedPath(waypoints=(), total_cost=float("inf"), reachable=False)
+                        standby_until = time.monotonic() + max(2.0, float(standby_sec))
+                    else:
+                        standby_until = (time.monotonic() + max(2.0, float(standby_sec))) if not cur_path.reachable else None
                 stall_det.reset(frame=runtime.capture(), now=time.monotonic(), reset_ticks=True)
                 lk_monitor.reset(now_s=time.monotonic(), turn_loss_s=0.12)
                 lk_blocked_streak = 0

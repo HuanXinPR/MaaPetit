@@ -22,6 +22,7 @@ import struct
 from typing import Any, Collection, Literal
 
 from maapetit.agent.img_types import MaskBool
+from .air_wall import DynamicBarrierSegment
 from .game_cache import NavPolygon, WorldGrid, parse_nvdb
 from .jump_edges import (
     FALL_PEN_PER_M,
@@ -952,6 +953,7 @@ def plan_navmesh_path(
     corner_push_clearance_m: float = 0.58,
     allow_jumps: bool = True,
     blocked_edges: Collection[tuple[int, int]] | None = None,
+    blocked_barriers: Collection[DynamicBarrierSegment] | None = None,
     max_snap_m: float = 4.5,
 ) -> NavMeshPath:
     """在原生 3D NVDB 连续多边形对偶图上执行净空感知 A* + SSFA 漏斗拉直，返回连续米制 3D 路径。"""
@@ -969,9 +971,14 @@ def plan_navmesh_path(
             goal_snapped_m=(float("inf") if g_loc is None else g_loc[2]),
         )
 
+    barriers = tuple(blocked_barriers) if blocked_barriers else ()
     s_poly, s_pt, s_snap = s_loc
     g_poly, g_pt, g_snap = g_loc
+    if barriers and any(bar.contains_point(g_pt[0], g_pt[1], margin_m=0.05) for bar in barriers):
+        return NavMeshPath((), (), 0.0, float("inf"), 0, False, s_snap, g_snap)
     if s_poly == g_poly:
+        if barriers and any(bar.intersects_segment(s_pt, g_pt, margin_m=0.05) for bar in barriers):
+            return NavMeshPath((), (), 0.0, float("inf"), 0, False, s_snap, g_snap)
         sy = graph.polygon_height(s_poly)
         clr = graph.polygon_clearance(s_poly)
         dist = _dist2(s_pt, g_pt)
@@ -1008,6 +1015,12 @@ def plan_navmesh_path(
             if (cur, nxt) in blocked:
                 continue
             nxt_pt = portal.landing_xz if portal.landing_xz is not None else portal.mid_xz
+            if barriers and any(
+                bar.contains_point(portal.mid_xz[0], portal.mid_xz[1], margin_m=0.10)
+                or bar.intersects_segment(cur_pt, nxt_pt, margin_m=0.05)
+                for bar in barriers
+            ):
+                continue
             seg_d = _dist2(cur_pt, portal.takeoff_xz if portal.takeoff_xz is not None else portal.mid_xz)
             if portal.takeoff_xz is not None and portal.landing_xz is not None:
                 seg_d += _dist2(portal.takeoff_xz, portal.landing_xz)
