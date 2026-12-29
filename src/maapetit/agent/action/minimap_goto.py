@@ -28,7 +28,14 @@ from maapetit.agent.navigation._panorama_spherical import clamp_reprobe_grid
 from maapetit.agent.navigation.air_wall import AirWallAssessment, BarrierKind, DynamicAirWallTracker
 from maapetit.agent.navigation.coordinates import IslandCoordinateMapper, IslandElevationProvider
 from maapetit.agent.navigation.game_cache import WorldGrid, discover_game_cache
-from maapetit.agent.navigation.game_cache_map import build_cache_bundle, compute_btid_inland_water_mask
+from maapetit.agent.navigation.game_cache_map import (
+    AmbiguousGameCacheAccountError,
+    account_cache_tag,
+    build_cache_bundle,
+    compute_btid_inland_water_mask,
+    make_cache_island_id,
+    resolve_active_cache_uid,
+)
 from maapetit.agent.navigation.island_cache import IslandCacheStore, load_player_name
 from maapetit.agent.navigation.jump_edges import HeightTerrain, build_grid_terrain
 from maapetit.agent.navigation.map_panorama import ISLAND_2D_CONFIG, IslandPanoramaCache
@@ -578,10 +585,24 @@ def _try_load_navmesh_graph(meta: dict[str, Any]) -> NavMeshGraph | None:
         return None
 
 
-def _build_grid_from_game_cache(cell_px: int = 32) -> tuple[Frame, WeightedTraversableGrid, dict[str, Any], NavMeshGraph | None] | None:
-    """完全跳过 60 步全岛拼图：直接从游戏本地只读 NVDB+BTID 缓存构建导航栅格、预览底图与 3D 多边形图。"""
+def _build_grid_from_game_cache(
+    cell_px: int = 32,
+    *,
+    cache_root: Path | str | None = None,
+    uid: str = "",
+    strict_multi_account: bool = True,
+) -> tuple[Frame, WeightedTraversableGrid, dict[str, Any], NavMeshGraph | None] | None:
+    """完全跳过 60 步全岛拼图：直接从当前账号的本地只读 NVDB+BTID 缓存构建导航栅格、预览底图与 3D 多边形图。"""
     try:
-        bundle, world, chosen = build_cache_bundle(cell_px=cell_px, nav_samples=4)
+        bundle, world, chosen = build_cache_bundle(
+            root=cache_root,
+            uid=uid,
+            cell_px=cell_px,
+            nav_samples=4,
+            strict_multi_account=strict_multi_account,
+        )
+    except AmbiguousGameCacheAccountError:
+        raise
     except Exception:
         return None
     wg = world.grid
@@ -639,10 +660,14 @@ def _build_grid_from_game_cache(cell_px: int = 32) -> tuple[Frame, WeightedTrave
         pano_w=int(bundle.image.shape[1]),
         pano_h=int(bundle.image.shape[0]),
     )
+    chosen_uid = str(getattr(chosen, "uid", "") or "")
+    acct_tag = account_cache_tag(chosen_uid)
+    cache_island_id = make_cache_island_id(chosen.prefix, chosen_uid)
     meta = dict(bundle.registration)
     meta.update(
         {
-            "island_id": f"cache_{chosen.prefix}",
+            "island_id": cache_island_id,
+            "account_tag": acct_tag,
             "planet_name": f"缓存地图({chosen.prefix})",
             "flat_rectified": True,
             "pano_w": int(bundle.image.shape[1]),
@@ -725,9 +750,13 @@ def run_minimap_goto(
     island_id: str = "",
     target_x: float | None = None,
     target_y: float | None = None,
+    target_world_xz: tuple[float, float] | None = None,
+    target_cell: tuple[float, float] | None = None,
     standby_sec: float = 25.0,
     max_leg_sec: float = 150.0,
     cache_root: Path | str | None = None,
+    game_cache_root: Path | str | None = None,
+    account_uid: str = "",
     motion_driver: Any | None = None,
     map_session: MapViewSession | None = None,
     checkpoint_density: str | None = None,
@@ -738,26 +767,30 @@ def run_minimap_goto(
 ) -> MinimapGotoResult:
     """读取小地图定点目标并执行实时闭环寻路与路线日志输出。
 
-    P2 架构升级：
-    - 支持零 60 步拼图的本地只读缓存直启（`use_game_cache=True` 或仅有缓存 `grid` 无 `pano.png`），
-      同时完整保留既有建图底图与实时预览 UI；
-    - 具备本地 NVDB 时优先使用原生 3D 连续多边形对偶图 + SSFA 漏斗拉直规划（无 0.6 m 栅格锯齿）；
-    - 默认固定视角优先（`fixed_camera=True`）：将世界目标方位投影为相机系 8 向 WASD，避免高频转镜漂移；
-    - 集成 `SparseLkMotionMonitor` 实时防撞墙/滑墙监督与 `OnlineSpeedEstimator` RLS 在线步速自标定。
+    默认入口与坐标来源约定：
+    - Pipeline 默认节点 `MaaPetit_MinimapGoto` 开启 `use_game_cache=True`：
+      - 若请求携带指向既有拼接岛缓存的 `island_id` 且磁盘存在对应栅格，沿用该岛坐标空间；
+      - 否则按当前活跃账号 UID（实时右下角 OCR 或 `account_state.json`，多账号未知时拒绝串号）
+        直接从本地只读 BTID+NVDB 缓存直启，并以不可逆 8 位哈希 `cache_<tag>_<prefix>` 隔离账号；
+    - 目标坐标支持三种来源：`minimap_nav_target.json` / 参数中的画布像素 `(target_x, target_y)`、
+      世界米制 `(target_world_xz)` 或世界栅格 `(target_cell)`。
     """
     store = IslandCacheStore(cache_root)
     runtime_base = store.root.parent if store.root.name == "islands" else store.root
     nav_cmd = read_minimap_nav_target(runtime_base)
     active_seq = int(nav_cmd["seq"]) if nav_cmd is not None else 0
 
+    raw_px_target: tuple[float, float] | None = None
     if target_x is not None and target_y is not None:
-        tx, ty = float(target_x), float(target_y)
+        raw_px_target = (float(target_x), float(target_y))
+        cid = str(island_id or (nav_cmd["island_id"] if nav_cmd else "") or "").strip()
+    elif target_world_xz is not None or target_cell is not None:
         cid = str(island_id or (nav_cmd["island_id"] if nav_cmd else "") or "").strip()
     elif nav_cmd is not None:
-        tx, ty = float(nav_cmd["x"]), float(nav_cmd["y"])
+        raw_px_target = (float(nav_cmd["x"]), float(nav_cmd["y"]))
         cid = str(island_id or nav_cmd["island_id"] or "").strip()
     else:
-        runtime.log("定点寻路中止：尚未在小地图上点击目标点（也未指定 target_x / target_y 参数）。")
+        runtime.log("定点寻路中止：尚未在小地图上点击目标点（也未指定 target_x/target_y、target_world_xz 或 target_cell 参数）。")
         return MinimapGotoResult(False, reason="no_target")
 
     nav_graph: NavMeshGraph | None = None
@@ -769,13 +802,33 @@ def run_minimap_goto(
     cal: dict[str, Any] = {}
 
     is_cache_only = False
-    if use_game_cache or cid == "game_cache":
-        built = _build_grid_from_game_cache(cell_px=32)
+    explicit_store_hit = bool(cid) and cid != "game_cache" and store.load_grid(cid) is not None
+    want_cache_direct = (not explicit_store_hit) and (
+        use_game_cache or cid == "game_cache" or cid.startswith("cache_")
+    )
+    if want_cache_direct:
+        active_uid = resolve_active_cache_uid(runtime, explicit_uid=account_uid)
+        try:
+            built = _build_grid_from_game_cache(
+                cell_px=32,
+                cache_root=game_cache_root,
+                uid=active_uid,
+                strict_multi_account=True,
+            )
+        except AmbiguousGameCacheAccountError:
+            runtime.log("定点寻路中止：本地存在多个游戏账号缓存且未能确定当前账号，请先完成账号识别或指定账号。")
+            return MinimapGotoResult(False, island_id=cid or "game_cache", reason="ambiguous_account_cache")
         if built is None:
-            runtime.log("定点寻路中止：未能从本地游戏缓存（NVDB/BTID）构建地图。")
+            runtime.log("定点寻路中止：未能从当前账号的本地游戏缓存（NVDB/BTID）构建地图。")
             return MinimapGotoResult(False, island_id=cid or "game_cache", reason="no_game_cache")
         pano, grid, meta, nav_graph = built
-        cid = str(meta.get("island_id") or "game_cache")
+        built_cid = str(meta.get("island_id") or "game_cache")
+        if cid.startswith("cache_") and cid != built_cid:
+            runtime.log(
+                f"定点寻路中止：目标缓存标识「{cid}」与当前账号活跃缓存「{built_cid}」不匹配，已拦截跨账号目标。"
+            )
+            return MinimapGotoResult(False, island_id=built_cid, reason="account_cache_mismatch")
+        cid = built_cid
         is_cache_only = True
     else:
         if not cid:
@@ -834,6 +887,15 @@ def run_minimap_goto(
     else:
         pano_cache, h_rect = _build_in_memory_pano_cache(pano, meta, store.root / "_tmp_nav", runtime)
     eff_wg = wg if wg is not None else WorldGrid(width=max(1, int(grid.shape[1])), height=max(1, int(grid.shape[0])))
+    if raw_px_target is not None:
+        tx, ty = raw_px_target
+    elif target_world_xz is not None:
+        tu, tv = eff_wg.continuous_world_position(float(target_world_xz[0]), float(target_world_xz[1]))
+        tx, ty = tu * float(res_px), tv * float(res_px)
+    elif target_cell is not None:
+        tx, ty = (float(target_cell[0]) + 0.5) * float(res_px), (float(target_cell[1]) + 0.5) * float(res_px)
+    else:
+        return MinimapGotoResult(False, island_id=cid, reason="no_target")
     coord_mapper = IslandCoordinateMapper(
         world_grid=eff_wg,
         cell_px=float(res_px),
@@ -2194,20 +2256,36 @@ class MinimapGotoAction(CustomAction):
         raw_x, raw_y = params.get("target_x"), params.get("target_y")
         tx = float(raw_x) if raw_x not in (None, "") else None
         ty = float(raw_y) if raw_y not in (None, "") else None
+        raw_wx, raw_wz = params.get("target_world_x"), params.get("target_world_z")
+        t_world_xz = (
+            (float(raw_wx), float(raw_wz))
+            if (raw_wx not in (None, "") and raw_wz not in (None, ""))
+            else None
+        )
+        raw_col, raw_row = params.get("target_col"), params.get("target_row")
+        t_cell = (
+            (float(raw_col), float(raw_row))
+            if (raw_col not in (None, "") and raw_row not in (None, ""))
+            else None
+        )
         standby = float(params.get("standby_sec", 25.0) if params.get("standby_sec") not in (None, "") else 25.0)
         raw_density = params.get("map_checkpoint_density") or params.get("checkpoint_density")
         density = str(raw_density).strip() if raw_density not in (None, "") else None
         raw_fixed = params.get("fixed_camera")
         fixed_cam = True if raw_fixed in (None, "") else str(raw_fixed).strip().lower() not in ("0", "false", "no", "off")
         raw_cache = params.get("use_game_cache")
-        use_cache = False if raw_cache in (None, "") else str(raw_cache).strip().lower() in ("1", "true", "yes", "on")
+        # 默认开启纯缓存直启，避免新用户未执行 60 步拼图时在默认入口直接返回 no_island_cache。
+        use_cache = True if raw_cache in (None, "") else str(raw_cache).strip().lower() not in ("0", "false", "no", "off")
         runtime = Runtime(context)
         return run_minimap_goto(
             runtime,
             island_id=str(params.get("island_id") or ""),
             target_x=tx,
             target_y=ty,
+            target_world_xz=t_world_xz,
+            target_cell=t_cell,
             standby_sec=standby,
+            account_uid=str(params.get("account_uid") or ""),
             checkpoint_density=density,
             fixed_camera=fixed_cam,
             use_game_cache=use_cache,

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+import hashlib
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +40,69 @@ class CacheWaterMasks:
     inland_water: MaskBool
     riverbank_lip_blocked: MaskBool
     blocked: MaskBool
+
+
+class AmbiguousGameCacheAccountError(ValueError):
+    """本地存在多个游戏账号缓存目录且未能确定当前活跃账号 UID 时抛出（消息严禁包含原始 UID）。"""
+
+
+def _normalize_uid_digits(raw: object) -> str:
+    text = str(raw or "").strip()
+    if text.startswith("CN:"):
+        text = text[3:].strip()
+    if 6 <= len(text) <= 32 and text.isascii() and text.isdigit():
+        return text
+    return ""
+
+
+def account_cache_tag(uid: str) -> str:
+    """将游戏账号 UID 转为不可逆 8 位短哈希标识，用于多账号缓存隔离且避免在 ID/日志中暴露原始 UID。"""
+    clean = _normalize_uid_digits(uid)
+    if not clean:
+        return ""
+    return hashlib.sha256(f"maapetit-cache-uid:{clean}".encode("utf-8")).hexdigest()[:8]
+
+
+def make_cache_island_id(prefix: str, uid: str = "") -> str:
+    """构造带账号隔离维度的纯缓存岛屿标识（无原始 UID 明文）。"""
+    tag = account_cache_tag(uid)
+    clean_prefix = str(prefix or "game_cache").strip()
+    return f"cache_{tag}_{clean_prefix}" if tag else f"cache_{clean_prefix}"
+
+
+def resolve_active_cache_uid(
+    runtime: Any = None,
+    *,
+    root: Path | None = None,
+    explicit_uid: str = "",
+) -> str:
+    """按「显式参数 -> 实时右下角 HUD OCR -> account_state.json 当前账号」解析当前活跃账号 UID。
+
+    绝不向日志输出原始 UID；若无可用来源则返回空字符串。
+    """
+    direct = _normalize_uid_digits(explicit_uid)
+    if direct:
+        return direct
+    if runtime is not None and callable(getattr(runtime, "ocr", None)) and callable(getattr(runtime, "capture", None)):
+        try:
+            from maapetit.agent.stats_accounts import detect_account_key
+
+            detected = detect_account_key(runtime, root=root)
+            uid_ocr = _normalize_uid_digits(detected)
+            if uid_ocr:
+                return uid_ocr
+        except Exception:
+            pass
+    try:
+        from maapetit.agent.account_state import load_account_state
+
+        state = load_account_state(root)
+        uid_state = _normalize_uid_digits(state.get("current_uid"))
+        if uid_state:
+            return uid_state
+    except Exception:
+        pass
+    return ""
 
 
 def _extract_layer_bool_mask(
@@ -154,21 +218,37 @@ def select_cache_set(
     uid: str = "",
     scene: int | None = _DEFAULT_SCENE,
     map_id: int | None = None,
+    strict_multi_account: bool = False,
 ) -> GameCacheSet | None:
-    """按显式 uid/scene/map 或“图层完整度 + 最新 navmesh 修改时间 + 文件体积”选一个缓存集。"""
+    """按显式 uid/scene/map 或“最新 navmesh 修改时间 + 图层完整度 + 文件体积”选一个缓存集。
+
+    多账号隔离规则：
+    - 传入 `uid` 时严格只匹配该账号目录，绝不跨账号回退；
+    - 未传 `uid` 且 `strict_multi_account=True`、本地存在多个不同账号目录时抛出
+      `AmbiguousGameCacheAccountError`，阻止把旧账号地图误用于当前账号；
+    - 同一账号内优先按 `_nav_mtime_ns` 选择最新活跃岛屿，不再被旧存档多出的历史图层抢占。
+    """
     sets = discover_game_cache(default_game_cache_root() if root is None else root)
     candidates = [s for s in sets if s.nav_path is not None and s.btid_paths]
+    clean_uid = _normalize_uid_digits(uid) if uid else ""
     if uid:
-        candidates = [s for s in candidates if s.uid == str(uid)]
+        target_uid = clean_uid or str(uid).strip()
+        candidates = [s for s in candidates if s.uid == target_uid]
     if scene is not None:
         candidates = [s for s in candidates if s.scene == int(scene)]
     if map_id is not None:
         candidates = [s for s in candidates if s.map_id == int(map_id)]
     if not candidates:
         return None
+    if not uid and strict_multi_account:
+        distinct_uids = {s.uid for s in candidates if s.uid}
+        if len(distinct_uids) > 1:
+            raise AmbiguousGameCacheAccountError(
+                "检测到多个本地游戏账号缓存但无法确定当前活跃账号，请先触发账号识别或显式指定账号。"
+            )
     return max(
         candidates,
-        key=lambda s: (len(s.btid_paths), _nav_mtime_ns(s), s.summarize()["btid_bytes"], s.map_id),
+        key=lambda s: (_nav_mtime_ns(s), len(s.btid_paths), s.summarize()["btid_bytes"], s.map_id),
     )
 
 
@@ -413,13 +493,20 @@ def build_cache_bundle(
     cell_px: int = 16,
     grid: WorldGrid | None = None,
     nav_samples: int = 1,
+    strict_multi_account: bool = False,
 ) -> tuple[FlatMapBundle, GameCacheWorld, GameCacheSet]:
     """仅用游戏缓存渲染一张世界栅格底图（B 的独立地图源）。
 
     缓存没有树木/地标，所以这张图只承担地形、不可通行区与米制坐标；树木识别
     仍由 A（截图平面图）负责。网格线按 16 cell 画，保持与 A 的 ChunkGrid 同构。
     """
-    chosen = select_cache_set(root, uid=uid, scene=scene, map_id=map_id)
+    chosen = select_cache_set(
+        root,
+        uid=uid,
+        scene=scene,
+        map_id=map_id,
+        strict_multi_account=strict_multi_account,
+    )
     if chosen is None:
         raise FileNotFoundError(f"未找到可用的 BTID/NVDB 缓存：{root or default_game_cache_root()}")
     world = chosen.to_world_grid(grid=grid, samples=max(1, int(nav_samples)))
@@ -450,22 +537,35 @@ def build_cache_bundle(
     ys = tuple(float(i * _WORLD_CHUNK_SIZE * px) for i in range(grid_count_y(world.grid) + 1))
     _draw_grid(image, xs, ys)
     chunk_grid = ChunkGrid(xs, ys, _WORLD_CHUNK_SIZE * px, _WORLD_CHUNK_SIZE * px, _WORLD_CHUNK_SIZE)
+    chosen_uid = str(getattr(chosen, "uid", "") or "")
+    acct_tag = account_cache_tag(chosen_uid)
+    cache_island_id = make_cache_island_id(chosen.prefix, chosen_uid)
     meta = world_grid_meta(world.grid)
     meta.update({
-        "uid": chosen.uid, "scene": chosen.scene, "map_id": chosen.map_id,
-        "prefix": chosen.prefix, "layers": sorted(world.layers),
-        "polygons": world.polygon_count, "nav_coverage": round(world.nav_coverage, 6),
+        "uid": chosen_uid,
+        "account_tag": acct_tag,
+        "island_id": cache_island_id,
+        "scene": chosen.scene,
+        "map_id": chosen.map_id,
+        "prefix": chosen.prefix,
+        "layers": sorted(world.layers),
+        "polygons": world.polygon_count,
+        "nav_coverage": round(world.nav_coverage, 6),
     })
     bundle = FlatMapBundle(
         image, chunk_grid, float(world.grid.meters_per_cell),
         registration={
-            "map_source": "game_cache", "world_grid": meta,
-            "game_cache": {"root": str(chosen.root), "uid": chosen.uid,
+            "map_source": "game_cache",
+            "island_id": cache_island_id,
+            "account_tag": acct_tag,
+            "world_grid": meta,
+            "game_cache": {"root": str(chosen.root), "uid": chosen_uid,
+                            "account_tag": acct_tag,
                             "scene": chosen.scene, "map_id": chosen.map_id,
                             "layers": sorted(world.layers)},
             "meters_per_pixel": float(world.grid.meters_per_cell) / (chunk_grid.cell_width_px),
         },
-        source=f"game_cache:{chosen.prefix}",
+        source=f"game_cache:{acct_tag}:{chosen.prefix}" if acct_tag else f"game_cache:{chosen.prefix}",
     )
     return bundle, world, chosen
 
@@ -487,7 +587,8 @@ def _draw_grid(image: Frame, xs: tuple[float, ...], ys: tuple[float, ...]) -> No
 
 
 __all__ = [
-    "CacheWaterMasks", "align_chunk_grid_to_world", "attach_game_cache",
-    "build_cache_bundle", "compute_btid_inland_water_mask", "flat_cell_to_world",
-    "select_cache_set", "world_grid_meta",
+    "AmbiguousGameCacheAccountError", "CacheWaterMasks", "account_cache_tag",
+    "align_chunk_grid_to_world", "attach_game_cache", "build_cache_bundle",
+    "compute_btid_inland_water_mask", "flat_cell_to_world", "make_cache_island_id",
+    "resolve_active_cache_uid", "select_cache_set", "world_grid_meta",
 ]

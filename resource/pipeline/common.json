@@ -476,7 +476,8 @@
     "action": "Custom",
     "custom_action": "maapetit.minimap_goto",
     "custom_action_param": {
-      "standby_sec": 25.0
+      "standby_sec": 25.0,
+      "use_game_cache": true
     },
     "timeout": 900000
   },

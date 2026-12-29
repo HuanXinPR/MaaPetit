@@ -16,8 +16,9 @@ from maapetit.agent.navigation.game_cache import (
     BtidLayerMask, NavGrid, WorldGrid,
 )
 from maapetit.agent.navigation.game_cache_map import (
-    attach_game_cache, build_cache_bundle, compute_btid_inland_water_mask,
-    flat_cell_to_world, world_grid_meta,
+    AmbiguousGameCacheAccountError, account_cache_tag, attach_game_cache,
+    build_cache_bundle, compute_btid_inland_water_mask, flat_cell_to_world,
+    make_cache_island_id, resolve_active_cache_uid, select_cache_set, world_grid_meta,
 )
 
 
@@ -167,6 +168,132 @@ class TestGameCacheMap(unittest.TestCase):
             coverage=coverage,
         )
         self.assertTrue(bool(masks2.inland_water[8, 6]))
+
+    def test_multi_account_cache_isolation_prefers_bound_uid_and_hides_raw_uid(self):
+        import json
+        import os
+        import tempfile
+
+        from maapetit.agent.action.minimap_goto import run_minimap_goto
+        from maapetit.agent.navigation.game_cache import GameCacheSet
+
+        uid_old = "101111111"
+        uid_new = "102222222"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 账号 A（旧账号）：图层多（3 层）但 navmesh 更旧
+            nav_old = root / "Navmesh" / f"Uid_{uid_old}" / "navmesh_2_10000031_1.nav"
+            nav_old.parent.mkdir(parents=True, exist_ok=True)
+            nav_old.write_bytes(b"NVDB")
+            os.utime(nav_old, (1700000000, 1700000000))
+            btid_old_dir = root / "BlockTerrainInfo" / f"Uid_{uid_old}"
+            btid_old_dir.mkdir(parents=True, exist_ok=True)
+            btids_old = {}
+            for lname in ("OpenArea", "Beach", "Farmland"):
+                p = btid_old_dir / f"2_10000031_{lname}.bin"
+                p.write_bytes(b"BTID")
+                btids_old[lname] = p
+
+            # 账号 B（当前活跃账号）：图层少（2 层）但 navmesh 更新
+            nav_new = root / "Navmesh" / f"Uid_{uid_new}" / "navmesh_2_10000031_2.nav"
+            nav_new.parent.mkdir(parents=True, exist_ok=True)
+            nav_new.write_bytes(b"NVDB")
+            os.utime(nav_new, (1800000000, 1800000000))
+            btid_new_dir = root / "BlockTerrainInfo" / f"Uid_{uid_new}"
+            btid_new_dir.mkdir(parents=True, exist_ok=True)
+            btids_new = {}
+            for lname in ("OpenArea", "Beach"):
+                p = btid_new_dir / f"2_10000031_{lname}.bin"
+                p.write_bytes(b"BTID")
+                btids_new[lname] = p
+
+            cs_old = GameCacheSet(root=root, uid=uid_old, scene=2, map_id=10000031, nav_path=nav_old, btid_paths=btids_old)
+            cs_new = GameCacheSet(root=root, uid=uid_new, scene=2, map_id=10000031, nav_path=nav_new, btid_paths=btids_new)
+
+            with patch("maapetit.agent.navigation.game_cache_map.discover_game_cache", return_value=[cs_old, cs_new]):
+                # 1. 绑定当前账号 UID 时严格命中账号 B，绝不跨账号回退
+                picked_new = select_cache_set(root, uid=f"CN:{uid_new}", strict_multi_account=True)
+                self.assertIsNotNone(picked_new)
+                assert picked_new is not None
+                self.assertEqual(picked_new.uid, uid_new)
+                self.assertIsNone(select_cache_set(root, uid="109999999", strict_multi_account=True))
+
+                # 2. 严格多账号模式下未解析出 UID 时直接拒绝猜测，且异常消息不含原始 UID
+                with self.assertRaises(AmbiguousGameCacheAccountError) as ctx:
+                    select_cache_set(root, uid="", strict_multi_account=True)
+                self.assertNotIn(uid_old, str(ctx.exception))
+                self.assertNotIn(uid_new, str(ctx.exception))
+
+                # 3. 非严格模式下优先最新 navmesh 修改时间而非旧账号图层数
+                picked_latest = select_cache_set(root, uid="", strict_multi_account=False)
+                self.assertIsNotNone(picked_latest)
+                assert picked_latest is not None
+                self.assertEqual(picked_latest.uid, uid_new)
+
+            # 4. 合成缓存岛屿 ID 含账号隔离哈希，且不含原始 UID 明文
+            cid_old = make_cache_island_id("2_10000031", uid_old)
+            cid_new = make_cache_island_id("2_10000031", uid_new)
+            self.assertNotEqual(cid_old, cid_new)
+            self.assertEqual(len(account_cache_tag(uid_new)), 8)
+            self.assertNotIn(uid_old, cid_old)
+            self.assertNotIn(uid_new, cid_new)
+
+            # 5. account_state.json 解析活跃账号 UID
+            cfg_dir = root / "config"
+            cfg_dir.mkdir(parents=True, exist_ok=True)
+            (cfg_dir / "account_state.json").write_text(
+                json.dumps({"current_uid": f"CN:{uid_new}", "accounts": {}}),
+                encoding="utf-8",
+            )
+            self.assertEqual(resolve_active_cache_uid(root=root), uid_new)
+
+            # 6. 默认 Pipeline 配置已开启 use_game_cache=True
+            pipeline = json.loads((ROOT / "resource" / "pipeline" / "common.json").read_text(encoding="utf-8"))
+            self.assertTrue(bool(pipeline["MaaPetit_MinimapGoto"]["custom_action_param"].get("use_game_cache")))
+
+            # 7. run_minimap_goto 在多账号未识别时返回 ambiguous_account_cache 且日志零原始 UID；
+            #    传入另一账号的 cache_* 目标标识时返回 account_cache_mismatch。
+            logs: list[str] = []
+            fake_rt = SimpleNamespace(stopped=False, log=lambda m, **_: logs.append(str(m)), sleep=lambda _s: None)
+            with patch("maapetit.agent.action.minimap_goto.resolve_active_cache_uid", return_value=""), patch(
+                "maapetit.agent.navigation.game_cache_map.discover_game_cache", return_value=[cs_old, cs_new]
+            ):
+                res_amb = run_minimap_goto(
+                    fake_rt,
+                    target_cell=(8.0, 8.0),
+                    cache_root=root / "islands",
+                    game_cache_root=root,
+                    use_game_cache=True,
+                )
+            self.assertFalse(res_amb.succeeded)
+            self.assertEqual(res_amb.reason, "ambiguous_account_cache")
+            self.assertTrue(all(uid_old not in m and uid_new not in m for m in logs))
+
+            # 模拟账号 B 构建成功但收到账号 A 的 cache_* 目标 -> 拦截跨账号执行
+            fake_grid = SimpleNamespace(
+                shape=(16, 16), resolution_px=32, terrain=None, terrain_code=np.zeros((16, 16), dtype=np.uint8)
+            )
+            fake_built = (
+                np.zeros((512, 512, 3), dtype=np.uint8),
+                fake_grid,
+                {"island_id": cid_new, "world_grid": {"width": 16, "height": 16, "meters_per_cell": 0.6}},
+                None,
+            )
+            logs.clear()
+            with patch("maapetit.agent.action.minimap_goto._build_grid_from_game_cache", return_value=fake_built):
+                res_mis = run_minimap_goto(
+                    fake_rt,
+                    island_id=cid_old,
+                    target_x=256.0,
+                    target_y=256.0,
+                    account_uid=uid_new,
+                    cache_root=root / "islands",
+                    use_game_cache=True,
+                )
+            self.assertFalse(res_mis.succeeded)
+            self.assertEqual(res_mis.reason, "account_cache_mismatch")
+            self.assertEqual(res_mis.island_id, cid_new)
+            self.assertTrue(all(uid_old not in m and uid_new not in m for m in logs))
 
 
 if __name__ == "__main__":
