@@ -7,7 +7,8 @@
     "MouseMotionSpeed",
     "DirectMLAcceleration",
     "NetworkReconnect",
-    "PlayerPositionCalibration"
+    "PlayerPositionCalibration",
+    "MapCheckpointDensity"
   ],
   "setting": [
     {
@@ -16,7 +17,8 @@
       "option": [
         "GameDisplayProfile",
         "DirectMLAcceleration",
-        "PlayerPositionCalibration"
+        "PlayerPositionCalibration",
+        "MapCheckpointDensity"
       ],
       "default_expand": true
     },
@@ -350,6 +352,58 @@
             "MaaPetit_PlayerPositionCalibration": {
               "custom_action_param": {
                 "mode": "axis_intersection"
+              }
+            }
+          }
+        },
+        {
+          "name": "GridDiff",
+          "label": "$option.PlayerPositionCalibration.case.GridDiff",
+          "pipeline_override": {
+            "MaaPetit_PlayerPositionCalibration": {
+              "custom_action_param": {
+                "mode": "grid_diff"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "MapCheckpointDensity": {
+      "type": "select",
+      "label": "$option.MapCheckpointDensity.label",
+      "description": "$option.MapCheckpointDensity.description",
+      "default_case": "medium",
+      "cases": [
+        {
+          "name": "low",
+          "label": "$option.MapCheckpointDensity.case.low",
+          "pipeline_override": {
+            "MaaPetit_MapCheckpointDensity": {
+              "custom_action_param": {
+                "density": "low"
+              }
+            }
+          }
+        },
+        {
+          "name": "medium",
+          "label": "$option.MapCheckpointDensity.case.medium",
+          "pipeline_override": {
+            "MaaPetit_MapCheckpointDensity": {
+              "custom_action_param": {
+                "density": "medium"
+              }
+            }
+          }
+        },
+        {
+          "name": "high",
+          "label": "$option.MapCheckpointDensity.case.high",
+          "pipeline_override": {
+            "MaaPetit_MapCheckpointDensity": {
+              "custom_action_param": {
+                "density": "high"
               }
             }
           }

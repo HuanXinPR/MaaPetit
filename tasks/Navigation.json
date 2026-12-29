@@ -50,6 +50,58 @@
           }
         }
       ]
+    },
+    "MinimapGoto_CheckpointDensity": {
+      "type": "select",
+      "label": "$option.MinimapGoto_CheckpointDensity.label",
+      "description": "$option.MinimapGoto_CheckpointDensity.description",
+      "default_case": "inherit",
+      "cases": [
+        {
+          "name": "inherit",
+          "label": "$option.MinimapGoto_CheckpointDensity.case.inherit",
+          "pipeline_override": {
+            "MaaPetit_MinimapGoto": {
+              "custom_action_param": {
+                "map_checkpoint_density": "inherit"
+              }
+            }
+          }
+        },
+        {
+          "name": "low",
+          "label": "$option.MapCheckpointDensity.case.low",
+          "pipeline_override": {
+            "MaaPetit_MinimapGoto": {
+              "custom_action_param": {
+                "map_checkpoint_density": "low"
+              }
+            }
+          }
+        },
+        {
+          "name": "medium",
+          "label": "$option.MapCheckpointDensity.case.medium",
+          "pipeline_override": {
+            "MaaPetit_MinimapGoto": {
+              "custom_action_param": {
+                "map_checkpoint_density": "medium"
+              }
+            }
+          }
+        },
+        {
+          "name": "high",
+          "label": "$option.MapCheckpointDensity.case.high",
+          "pipeline_override": {
+            "MaaPetit_MinimapGoto": {
+              "custom_action_param": {
+                "map_checkpoint_density": "high"
+              }
+            }
+          }
+        }
+      ]
     }
   },
   "task": [
@@ -90,7 +142,9 @@
         "petit_linux_portal",
         "petit_macos"
       ],
-      "option": []
+      "option": [
+        "MinimapGoto_CheckpointDensity"
+      ]
     },
     {
       "name": "coastal_route_test",
