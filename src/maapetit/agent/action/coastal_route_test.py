@@ -26,21 +26,29 @@ from maapetit.agent.img_types import Frame, MaskBool
 from maapetit.agent.client_config import parse_custom_param
 from maapetit.agent.daily.runtime import Runtime
 from maapetit.agent.jump_vision import has_jump_prompt
+from maapetit.agent.navigation.coordinates import IslandCoordinateMapper, IslandElevationProvider
 from maapetit.agent.navigation.game_cache import WorldGrid
 from maapetit.agent.navigation.island_cache import IslandCacheStore, load_player_name
 from maapetit.agent.navigation.map_session import MapViewSession
 from maapetit.agent.navigation.metric_field import MetricField
 from maapetit.agent.navigation.minimap_bridge import MinimapStatePublisher
 from maapetit.agent.navigation.motion import JumpThrottler, pitch_to_top_down
-from maapetit.agent.navigation.odometry import StallDetector, VisualOdometry2D, scene_motion
+from maapetit.agent.navigation.odometry import (
+    MotionVerdict,
+    SparseLkMotionMonitor,
+    StallDetector,
+    VisualOdometry2D,
+    scene_motion,
+)
 from maapetit.agent.navigation.pose_fusion import PoseEstimator2D
 from maapetit.agent.navigation.terrain_cost import TERRAIN_WATER_DEEP
 from maapetit.agent.navigation.weighted_grid import WeightedTraversableGrid, WeightedWaypoint, weighted_astar_plan
 from maapetit.agent.registration import agent_action
 from ._island_flat import attach_terrain_from_meta, decode_mask_runs
 from .minimap_goto import (
-    _angle_diff_deg, _bearing_deg, _build_in_memory_pano_cache, _build_pose_config,
-    _cell_desc, _locate_player_anchor, _try_build_motion_driver,
+    _angle_diff_deg, _bearing_deg, _build_grid_from_game_cache, _build_in_memory_pano_cache,
+    _build_pose_config, _cell_desc, _locate_player_anchor, _render_preview_from_grid,
+    _try_build_motion_driver,
 )
 
 
@@ -451,30 +459,55 @@ def run_coastal_route_test(
     cache_root: Path | str | None = None,
     motion_driver: Any | None = None,
     map_session: MapViewSession | None = None,
+    use_game_cache: bool = False,
 ) -> CoastalRouteTestResult:
-    """自动生成环岛巡海路线标注图，并以「贴海走线 + 镜头朝海」模式闭环执行巡海测试。"""
+    """自动生成环岛巡海路线标注图，并以「贴海走线 + 镜头朝海」模式闭环执行巡海测试（支持零全景缓存地图直启）。"""
     store = IslandCacheStore(cache_root)
     runtime_base = store.root.parent if store.root.name == "islands" else store.root
     cid = str(island_id or "").strip()
-    if not cid:
-        cached_ids = store.list_island_ids()
-        if not cached_ids:
-            runtime.log("巡海测试中止：未找到岛屿地图缓存，请先运行一次「岛屿地图初始化」。")
-            return CoastalRouteTestResult(False, reason="no_island_cache")
-        if len(cached_ids) > 1:
-            runtime.log("巡海测试中止：找到多个岛屿地图缓存，请指定 island_id。")
-            return CoastalRouteTestResult(False, reason="ambiguous_island_cache")
-        cid = cached_ids[0]
+    pano: Frame | None = None
+    meta: dict[str, Any] = {}
+    grid: WeightedTraversableGrid | None = None
+    obj = None
+    overrides: dict[str, Any] = {}
+    cal: dict[str, Any] = {}
+    is_cache_only = False
 
-    pano = store.load_pano(cid)
-    meta = store.load_meta(cid) or {}
-    grid = store.load_grid(cid)
-    obj = store.load_objects(cid)
-    overrides = store.load_overrides(cid)
-    cal = store.load_calibration(cid)
-    if pano is None or grid is None:
-        runtime.log(f"巡海测试中止：岛屿缓存「{cid}」缺少底图或导航栅格。")
-        return CoastalRouteTestResult(False, island_id=cid, reason="incomplete_cache")
+    if use_game_cache or cid == "game_cache":
+        built = _build_grid_from_game_cache(cell_px=32)
+        if built is None:
+            runtime.log("巡海测试中止：未能从本地游戏缓存（NVDB/BTID）构建地图。")
+            return CoastalRouteTestResult(False, island_id=cid or "game_cache", reason="no_game_cache")
+        pano, grid, meta, _ = built
+        cid = str(meta.get("island_id") or "game_cache")
+        is_cache_only = True
+    else:
+        if not cid:
+            cached_ids = store.list_island_ids()
+            if not cached_ids:
+                runtime.log("巡海测试中止：未找到岛屿地图缓存，请先运行一次「岛屿地图初始化」。")
+                return CoastalRouteTestResult(False, reason="no_island_cache")
+            if len(cached_ids) > 1:
+                runtime.log("巡海测试中止：找到多个岛屿地图缓存，请指定 island_id。")
+                return CoastalRouteTestResult(False, reason="ambiguous_island_cache")
+            cid = cached_ids[0]
+
+        pano = store.load_pano(cid)
+        meta = store.load_meta(cid) or {}
+        grid = store.load_grid(cid)
+        obj = store.load_objects(cid)
+        overrides = store.load_overrides(cid)
+        cal = store.load_calibration(cid)
+        if grid is None:
+            runtime.log(f"巡海测试中止：岛屿缓存「{cid}」缺少底图或导航栅格。")
+            return CoastalRouteTestResult(False, island_id=cid, reason="incomplete_cache")
+        if pano is None:
+            # 无 60 步拼接全景时，直接基于缓存地形栅格合成预览底图并启用零全景相位锁。
+            pano = _render_preview_from_grid(grid)
+            meta = dict(meta)
+            meta["map_source"] = "game_cache"
+            is_cache_only = True
+            runtime.log(f"[缓存地图模式] 岛屿「{cid}」无 60 步拼接底图，巡海任务已切换缓存地形预览 + 零全景相位锁。")
 
     if grid.terrain is None or "coastal_dock_runs" not in (grid.meta or {}):
         attach_terrain_from_meta(runtime, grid, meta)
@@ -519,7 +552,24 @@ def run_coastal_route_test(
             waypoint_count=len(plan.waypoints), total_length_m=plan.total_length_m, reason="no_motion_driver",
         )
 
-    pano_cache, h_rect = _build_in_memory_pano_cache(pano, meta, store.root / "_tmp_coastal", runtime)
+    pano_cache, h_rect = (
+        (None, None)
+        if is_cache_only
+        else _build_in_memory_pano_cache(pano, meta, store.root / "_tmp_coastal", runtime)
+    )
+    eff_wg = wg if wg is not None else WorldGrid(width=max(1, int(grid.shape[1])), height=max(1, int(grid.shape[0])))
+    coord_mapper = IslandCoordinateMapper(
+        world_grid=eff_wg,
+        cell_px=float(res_px),
+        elevation_provider=IslandElevationProvider(
+            terrain_height=(grid.terrain.height if grid.terrain is not None else None),
+            terrain_code=grid.terrain_code,
+            world_grid_shape=(eff_wg.height, eff_wg.width),
+        ),
+        island_id=cid,
+        planet_name=planet_name,
+        pano_size=(pw, ph),
+    )
     pub = MinimapStatePublisher(cache_root=runtime_base)
     cwps = plan.waypoints
     n_cwp = len(cwps)
@@ -542,6 +592,7 @@ def run_coastal_route_test(
 
         anc0 = _locate_player_anchor(
             runtime, pano_cache, h_rect, session=session, self_name=self_name, planet_name=planet_name,
+            coord_mapper=coord_mapper, cache_root=store.root, island_id=cid,
         )
         if anc0 is None or runtime.stopped:
             runtime.log("巡海测试中止：未能在 M 大地图上定位角色起点。")
@@ -554,6 +605,7 @@ def run_coastal_route_test(
         pose = PoseEstimator2D(
             x=anc0.x, y=anc0.y, yaw_deg=anc0.yaw_deg, config=pose_cfg, odometry=VisualOdometry2D(),
             metric=MetricField.from_meta({**(meta or {}), **(cal or {})}), yaw_known=bool(anc0.yaw_known),
+            coord_mapper=coord_mapper,
         )
         pose.apply_map_anchor(anc0.x, anc0.y, anc0.yaw_deg, allow_online_cal=False, yaw_known=bool(anc0.yaw_known))
         runtime.log(
@@ -604,8 +656,12 @@ def run_coastal_route_test(
         modulator = VectorMoveModulator()
         jumper = JumpThrottler(cooldown_s=0.55)
         stall_det = StallDetector(min_dt=0.38, threshold=1.40, max_ticks=4)
-        stall_det.reset(frame=runtime.capture(), now=time.monotonic(), reset_ticks=True)
-        start_t = time.monotonic()
+        lk_monitor = SparseLkMotionMonitor(downsample=0.5)
+        lk_blocked_streak = 0
+        init_t = time.monotonic()
+        stall_det.reset(frame=runtime.capture(), now=init_t, reset_ticks=True)
+        lk_monitor.reset(now_s=init_t, turn_loss_s=0.14)
+        start_t = init_t
         last_tick_t = start_t
         last_log_t = start_t
         last_body_offset_deg = 0.0
@@ -667,7 +723,9 @@ def run_coastal_route_test(
             driver.set_sprint(False, frame=cur_frame, now=now)
             driver.move(float(kf), float(ks))
             if (kf != 0 or ks != 0) and (need_jump or (cur_frame is not None and has_jump_prompt(
-                cur_frame, horizontal_scale=getattr(runtime, "capture_horizontal_scale", 1.0)
+                cur_frame,
+                vertical_scale=getattr(runtime, "capture_vertical_scale", 1.0),
+                horizontal_scale=getattr(runtime, "capture_horizontal_scale", 1.0),
             ))):
                 jump_b = (getattr(driver.adapter, "bindings", {}) or {}).get("jump")
                 jumper.try_jump(driver.adapter, jump_b, now=now)
@@ -684,10 +742,37 @@ def run_coastal_route_test(
 
             stalled = False
             if (kf != 0 or ks != 0) and cur_frame is not None:
-                stalled, mot = stall_det.update_frame(cur_frame, now, scene_motion)
-                if mot is not None and mot < 1.55 and jumper.can_jump(now):
-                    jump_b = (getattr(driver.adapter, "bindings", {}) or {}).get("jump")
-                    jumper.try_jump(driver.adapter, jump_b, now=now)
+                if abs(turn_dx) >= 18:
+                    lk_monitor.reset(now_s=now, turn_loss_s=0.14)
+                    lk_blocked_streak = 0
+                else:
+                    kn = max(1.0, math.hypot(float(kf), float(ks)))
+                    lk_sample = lk_monitor.observe(
+                        cur_frame,
+                        now,
+                        cmd_right=float(ks) / kn,
+                        cmd_fwd=float(kf) / kn,
+                        expected_speed_mps=float(pose.config.v_walk_px_s) / max(1.0, px_per_m),
+                    )
+                    if lk_sample.verdict in (MotionVerdict.WALL_STOP, MotionVerdict.WALL_SLIDE):
+                        lk_blocked_streak += 1
+                        if jumper.can_jump(now):
+                            jump_b = (getattr(driver.adapter, "bindings", {}) or {}).get("jump")
+                            jumper.try_jump(driver.adapter, jump_b, now=now)
+                        if lk_blocked_streak >= 2:
+                            stalled = True
+                    elif lk_sample.verdict == MotionVerdict.FREE:
+                        lk_blocked_streak = 0
+                        stall_det.reset(frame=cur_frame, now=now, reset_ticks=True)
+                    elif lk_sample.verdict == MotionVerdict.LOW_TEXTURE:
+                        lk_blocked_streak = 0
+                        stalled, mot = stall_det.update_frame(cur_frame, now, scene_motion)
+                        if mot is not None and mot < 1.55 and jumper.can_jump(now):
+                            jump_b = (getattr(driver.adapter, "bindings", {}) or {}).get("jump")
+                            jumper.try_jump(driver.adapter, jump_b, now=now)
+            else:
+                lk_monitor.reset(now_s=now, turn_loss_s=0.14)
+                lk_blocked_streak = 0
 
             rem_wps = [WeightedWaypoint(x=item[2].x, y=item[2].y, jump=item[2].jump) for item in patrol_seq[seq_idx : seq_idx + 45]]
             phase_txt = f"巡海 {completed_coastal}/{total_patrol_steps} · 朝海 {pose.yaw_deg:.0f}° / 走线 {walk_yaw:.0f}°" if is_coastal else f"切入海岸 → #{entry_idx}"
@@ -716,6 +801,7 @@ def run_coastal_route_test(
                 anc = _locate_player_anchor(
                     runtime, pano_cache, h_rect, session=session, self_name=self_name,
                     planet_name=planet_name, predicted_xy=(pose.x, pose.y),
+                    coord_mapper=coord_mapper, cache_root=store.root, island_id=cid,
                 )
                 if anc is not None:
                     # 关键物理补偿：M 图橙箭头显示的是角色身体朝向（cam_yaw + last_body_offset_deg），
@@ -755,6 +841,8 @@ def run_coastal_route_test(
                                 patrol_seq = ins + patrol_seq[seq_idx:]
                                 seq_idx = 0
                 stall_det.reset(frame=runtime.capture(), now=time.monotonic(), reset_ticks=True)
+                lk_monitor.reset(now_s=time.monotonic(), turn_loss_s=0.14)
+                lk_blocked_streak = 0
                 last_tick_t = time.monotonic()
                 continue
 
@@ -783,9 +871,12 @@ class CoastalRouteTestAction(CustomAction):
         cw = bool(params.get("clockwise", True))
         laps = max(1, int(params.get("laps", 1) or 1))
         export_only = bool(params.get("export_only", False))
+        raw_cache = params.get("use_game_cache")
+        use_cache = False if raw_cache in (None, "") else str(raw_cache).strip().lower() in ("1", "true", "yes", "on")
         runtime = Runtime(context)
         return run_coastal_route_test(
-            runtime, island_id=str(params.get("island_id") or ""), clockwise=cw, laps=laps, export_only=export_only,
+            runtime, island_id=str(params.get("island_id") or ""), clockwise=cw, laps=laps,
+            export_only=export_only, use_game_cache=use_cache,
         ).succeeded
 
 

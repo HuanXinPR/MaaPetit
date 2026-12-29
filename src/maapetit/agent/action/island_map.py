@@ -855,6 +855,7 @@ def run_island_map_init(
             anc = reprobe_player_on_map(
                 runtime, pano_cache, h_rect, self_name=self_name or None, planet_name=planet_name,
                 grid_rows=eff_r, grid_cols=eff_c, map_session=session,
+                cache_root=store.root, island_id=island_id,
             )
             if anc is not None:
                 start_pose_pano = ((anc.x, anc.y), anc.yaw_deg, bool(anc.yaw_known))

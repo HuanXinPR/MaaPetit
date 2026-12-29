@@ -1,10 +1,10 @@
-"""小地图实时定点寻路测试动作（`maapetit.minimap_goto`）。
+"""小地图实时定点寻路动作（`maapetit.minimap_goto`）。
 
 支持在小地图上任意点击目标坐标（或通过任务参数写入 `cache/runtime/minimap_nav_target.json`）：
-1. 加载已对齐 16×16 世界栅格与 3D 高度跳边（`HeightTerrain`）的岛屿缓存；
-2. 自动打开 `M` 大地图闭环定位角色当前精确位置与镜头航向；
-3. 执行 2.5D 加权 A* 路线规划，实时向任务日志与悬浮小地图输出路线摘要、路点/跳跃点明细与进度；
-4. 闭环驱动角色前往目标点（支持途中随时在小地图重新点选新终点即时热重规划，以及到达后待命连续点选）。
+1. 支持零 60 步拼接的纯缓存地图直启（`use_game_cache=True` / 无 `pano.png`），同时完整保留既有建图底图与实时预览 UI；
+2. 自动打开 `M` 大地图通过 16×16 加载网格相位锁（热定位）/ 缓存地形轮廓（冷启动）闭环定位角色当前位置；
+3. 具备本地 `NVDB` 时优先使用原生 3D 连续多边形对偶图 + SSFA 漏斗拉直 + 动态封边绕行（缺失时回退 2.5D 加权 A*）；
+4. 默认固定视角 8 向 WASD（0 次高频转镜），接入 `SparseLkMotionMonitor` 撞墙/滑墙监督与 `[␣]` 视觉触发定时跨阶跳跃。
 """
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from pathlib import Path
 import time
 from typing import Any
 
+import cv2
 import numpy as np
 from maa.custom_action import CustomAction
 
@@ -24,16 +25,42 @@ from maapetit.agent.daily.runtime import Runtime
 from maapetit.agent.jump_vision import has_jump_prompt
 from maapetit.agent.navigation._panorama_spherical import clamp_reprobe_grid
 from maapetit.agent.navigation.coordinates import IslandCoordinateMapper, IslandElevationProvider
-from maapetit.agent.navigation.game_cache import WorldGrid
+from maapetit.agent.navigation.game_cache import WorldGrid, discover_game_cache
+from maapetit.agent.navigation.game_cache_map import build_cache_bundle
 from maapetit.agent.navigation.island_cache import IslandCacheStore, load_player_name
+from maapetit.agent.navigation.jump_edges import HeightTerrain, build_grid_terrain
 from maapetit.agent.navigation.map_panorama import ISLAND_2D_CONFIG, IslandPanoramaCache
 from maapetit.agent.navigation.map_session import MapViewSession
 from maapetit.agent.navigation.metric_field import MetricField
 from maapetit.agent.navigation.minimap_bridge import MinimapStatePublisher, read_minimap_nav_target
 from maapetit.agent.navigation.models import GameWindowClosed
-from maapetit.agent.navigation.motion import JumpThrottler, pitch_to_top_down
-from maapetit.agent.navigation.odometry import StallDetector, VisualOdometry2D, scene_motion
-from maapetit.agent.navigation.pose_fusion import PoseConfig, PoseEstimator2D, reprobe_player_on_map
+from maapetit.agent.navigation.motion import JumpThrottler, execute_timed_step_jump, pitch_to_top_down
+from maapetit.agent.navigation.navmesh_planner import (
+    NavMeshGraph,
+    plan_navmesh_path,
+    quantize_8way_camera_cmd,
+)
+from maapetit.agent.navigation.odometry import (
+    MotionVerdict,
+    OnlineSpeedEstimator,
+    SparseLkMotionMonitor,
+    StallDetector,
+    VisualOdometry2D,
+    scene_motion,
+)
+from maapetit.agent.navigation.positioning import resolve_map_checkpoint_density, resolve_position_calibration_mode
+from maapetit.agent.navigation.pose_fusion import (
+    PoseConfig,
+    PoseEstimator2D,
+    apply_checkpoint_density_to_pose_config,
+    reprobe_player_on_map,
+)
+from maapetit.agent.navigation.terrain_cost import (
+    TERRAIN_CLIFF_1,
+    TERRAIN_FLAT,
+    TERRAIN_WATER_DEEP,
+)
+from maapetit.agent.navigation.time_cost_planner import MotionProfile
 from maapetit.agent.navigation.weighted_grid import WeightedPath, WeightedTraversableGrid, weighted_astar_plan
 from maapetit.agent.registration import agent_action
 from maapetit.agent.task_control import TaskStopped
@@ -167,7 +194,13 @@ def _try_build_motion_driver(runtime: Any) -> Any | None:
         return None
 
 
-def _build_pose_config(cal: dict[str, Any], res_px: int, cell_m: float) -> PoseConfig:
+def _build_pose_config(
+    cal: dict[str, Any],
+    res_px: int,
+    cell_m: float,
+    *,
+    checkpoint_density: str = "medium",
+) -> PoseConfig:
     px_per_m = float(res_px) / max(0.1, float(cell_m))
     # 默认速度按当前底图每米像素数（32px/0.6m = 53.33 px/m）精确换算：walk=2.924 m/s, sprint=4.148 m/s。
     walk_default = 2.924 * px_per_m
@@ -181,7 +214,7 @@ def _build_pose_config(cal: dict[str, Any], res_px: int, cell_m: float) -> PoseC
     v_sprint = raw_sprint if (use_cal_speed and raw_sprint > raw_walk) else sprint_default
     dpp = float(cal.get("deg_per_mouse_px") or 0.046)
     dpp_src = str(cal.get("dpp_source") or "")
-    return PoseConfig(
+    cfg = PoseConfig(
         v_walk_px_s=v_walk,
         v_sprint_px_s=v_sprint,
         v_sprint_burst_px_s=v_sprint * 1.18,
@@ -191,29 +224,154 @@ def _build_pose_config(cal: dict[str, Any], res_px: int, cell_m: float) -> PoseC
         tile_px=float(res_px),
         sigma_xy_init=max(2.0, res_px * 0.20),
         sigma_xy_floor=max(1.5, res_px * 0.12),
-        sigma_reprobe_thresh=max(18.0, res_px * 2.4),
-        sigma_yaw_thresh=24.0,
-        min_reprobe_cooldown_sec=4.5,
     )
+    return apply_checkpoint_density_to_pose_config(cfg, checkpoint_density, tile_px=float(res_px))
+
+
+def _render_preview_from_grid(grid: WeightedTraversableGrid) -> Frame:
+    """无 60 步拼接底图时，仅用本地缓存栅格合成轻量预览画布供实时小地图观察位置与轨迹。"""
+    gh, gw = grid.shape
+    res = max(1, int(grid.resolution_px))
+    img = np.full((gh * res, gw * res, 3), (62, 58, 50), dtype=np.uint8)
+    tc = grid.terrain_code
+    if tc is not None and tc.shape == (gh, gw):
+        color_map = np.full((gh, gw, 3), (86, 138, 86), dtype=np.uint8)
+        color_map[tc == TERRAIN_WATER_DEEP] = (72, 92, 110)
+        color_map[tc == TERRAIN_CLIFF_1] = (112, 112, 122)
+        if grid.terrain is not None and grid.terrain.height.shape == (gh, gw):
+            h_fin = np.isfinite(grid.terrain.height)
+            color_map[~h_fin & (tc == TERRAIN_WATER_DEEP)] = (58, 76, 94)
+        img = cv2.resize(color_map, (gw * res, gh * res), interpolation=cv2.INTER_NEAREST)
+    for x in range(0, gw * res, 16 * res):
+        cv2.line(img, (x, 0), (x, gh * res - 1), (45, 165, 60), 1)
+    for y in range(0, gh * res, 16 * res):
+        cv2.line(img, (0, y), (gw * res - 1, y), (45, 165, 60), 1)
+    return img
+
+
+def _try_load_navmesh_graph(meta: dict[str, Any]) -> NavMeshGraph | None:
+    """按缓存元数据定位本地只读 NVDB 文件并构建原生 3D 连续多边形对偶图（缺失时静默回退栅格）。"""
+    gc = meta.get("game_cache")
+    if not isinstance(gc, dict):
+        return None
+    raw_root = gc.get("root")
+    scene = gc.get("scene")
+    map_id = gc.get("map_id")
+    uid = str(gc.get("uid") or "")
+    try:
+        sets = discover_game_cache(Path(raw_root) if raw_root else None)
+    except Exception:
+        return None
+    best = None
+    for cs in sets:
+        if cs.nav_path is None or not cs.nav_path.is_file():
+            continue
+        if scene is not None and cs.scene != int(scene):
+            continue
+        if map_id is not None and cs.map_id != int(map_id):
+            continue
+        if uid and cs.uid != uid:
+            continue
+        best = cs
+        break
+    if best is None or best.nav_path is None:
+        return None
+    try:
+        return NavMeshGraph.from_nvdb_path(best.nav_path)
+    except Exception:
+        return None
+
+
+def _build_grid_from_game_cache(cell_px: int = 32) -> tuple[Frame, WeightedTraversableGrid, dict[str, Any], NavMeshGraph | None] | None:
+    """完全跳过 60 步全岛拼图：直接从游戏本地只读 NVDB+BTID 缓存构建导航栅格、预览底图与 3D 多边形图。"""
+    try:
+        bundle, world, chosen = build_cache_bundle(cell_px=cell_px)
+    except Exception:
+        return None
+    wg = world.grid
+    gh, gw = int(wg.height), int(wg.width)
+    cov = world.nav.coverage
+    heights = world.nav.height
+    walkable = np.isfinite(heights) & (cov > 0.0)
+    cost = np.where(walkable, 1.0, np.inf).astype(np.float32)
+    tc = np.where(walkable, TERRAIN_FLAT, TERRAIN_WATER_DEEP).astype(np.uint8)
+    cliff_layer = world.layers.get("Cliff")
+    if cliff_layer is not None and cliff_layer.mask.shape == (gh, gw):
+        tc[cliff_layer.mask & (~walkable)] = TERRAIN_CLIFF_1
+    terrain = build_grid_terrain(
+        heights,
+        walkable=walkable,
+        grid_shape=(gh, gw),
+        cell_meters=float(wg.meters_per_cell),
+    )
+    jmask = np.zeros((gh, gw), dtype=np.uint8)
+    if terrain is not None and terrain.jumps is not None:
+        for src_idx in terrain.jumps.by_src:
+            r, c = divmod(int(src_idx), gw)
+            if 0 <= r < gh and 0 <= c < gw:
+                jmask[r, c] = 1
+    if terrain is None:
+        terrain = HeightTerrain(height=heights, cell_meters=float(wg.meters_per_cell))
+    wgrid = WeightedTraversableGrid(
+        cost=cost,
+        jump_mask=jmask,
+        terrain_code=tc,
+        terrain=terrain,
+        resolution_px=cell_px,
+        pano_w=int(bundle.image.shape[1]),
+        pano_h=int(bundle.image.shape[0]),
+    )
+    meta = dict(bundle.registration)
+    meta.update(
+        {
+            "island_id": f"cache_{chosen.prefix}",
+            "planet_name": f"缓存地图({chosen.prefix})",
+            "flat_rectified": True,
+            "pano_w": int(bundle.image.shape[1]),
+            "pano_h": int(bundle.image.shape[0]),
+            "tile_px": float(cell_px),
+            "grid_resolution_px": int(cell_px),
+            "map_source": "game_cache",
+        }
+    )
+    nav_graph: NavMeshGraph | None = None
+    if chosen.nav_path is not None and chosen.nav_path.is_file():
+        try:
+            nav_graph = NavMeshGraph.from_nvdb_path(chosen.nav_path)
+        except Exception:
+            nav_graph = None
+    return bundle.image, wgrid, meta, nav_graph
 
 
 def _locate_player_anchor(
     runtime: Any,
-    pano_cache: IslandPanoramaCache,
-    h_rect: Frame,
+    pano_cache: IslandPanoramaCache | None,
+    h_rect: Frame | None,
     *,
     session: MapViewSession,
     self_name: str,
     planet_name: str,
     predicted_xy: tuple[float, float] | None = None,
     coord_mapper: IslandCoordinateMapper | None = None,
+    cache_root: Path | str | None = None,
+    island_id: str = "",
+    calibration_mode: str | None = None,
 ) -> Any | None:
-    meta = pano_cache.meta or {}
-    eff_r, eff_c = clamp_reprobe_grid(meta, 4, 4)
-    # WASD 平面拉正底图（flat_wasd_rows / flat_rectified）严格按最大倍率尺度构建，回退 min 缩放只会尺度失配空滑 28 步。
-    is_flat_max = bool(meta.get("flat_rectified")) or meta.get("stitch_mode") == "flat_wasd_rows"
+    meta = (pano_cache.meta or {}) if pano_cache is not None else {"map_source": "game_cache", "flat_rectified": True}
+    eff_r, eff_c = clamp_reprobe_grid(meta, 4, 4) if pano_cache is not None else (4, 4)
+    # WASD 平面拉正底图（flat_rectified）与纯缓存地图（game_cache / 无全景）均按最大倍率尺度对齐，不退回 min 缩放。
+    is_flat_max = (
+        pano_cache is None
+        or bool(meta.get("flat_rectified"))
+        or meta.get("stitch_mode") == "flat_wasd_rows"
+        or meta.get("map_source") == "game_cache"
+    )
     zoom_modes = ("max",) if is_flat_max else ("max", "min")
     ctx = getattr(runtime, "context", None) or getattr(runtime, "_context", None)
+    eff_cal_mode = calibration_mode
+    if eff_cal_mode is None and (pano_cache is None or meta.get("map_source") == "game_cache"):
+        eff_cal_mode = "grid_diff"
+    eff_cache_root = None if pano_cache is None else cache_root
     for zmode in zoom_modes:
         if runtime.stopped:
             return None
@@ -228,8 +386,11 @@ def _locate_player_anchor(
             grid_cols=eff_c,
             map_session=session,
             zoom_mode=zmode,
+            calibration_mode=eff_cal_mode,
             coord_mapper=coord_mapper,
             context=ctx,
+            cache_root=eff_cache_root,
+            island_id=island_id,
         )
         if anc is not None:
             return anc
@@ -247,8 +408,20 @@ def run_minimap_goto(
     cache_root: Path | str | None = None,
     motion_driver: Any | None = None,
     map_session: MapViewSession | None = None,
+    checkpoint_density: str | None = None,
+    fixed_camera: bool = True,
+    use_game_cache: bool = False,
+    prefer_navmesh: bool = True,
 ) -> MinimapGotoResult:
-    """读取小地图定点目标并执行实时闭环寻路与路线日志输出。"""
+    """读取小地图定点目标并执行实时闭环寻路与路线日志输出。
+
+    P2 架构升级：
+    - 支持零 60 步拼图的本地只读缓存直启（`use_game_cache=True` 或仅有缓存 `grid` 无 `pano.png`），
+      同时完整保留既有建图底图与实时预览 UI；
+    - 具备本地 NVDB 时优先使用原生 3D 连续多边形对偶图 + SSFA 漏斗拉直规划（无 0.6 m 栅格锯齿）；
+    - 默认固定视角优先（`fixed_camera=True`）：将世界目标方位投影为相机系 8 向 WASD，避免高频转镜漂移；
+    - 集成 `SparseLkMotionMonitor` 实时防撞墙/滑墙监督与 `OnlineSpeedEstimator` RLS 在线步速自标定。
+    """
     store = IslandCacheStore(cache_root)
     runtime_base = store.root.parent if store.root.name == "islands" else store.root
     nav_cmd = read_minimap_nav_target(runtime_base)
@@ -264,25 +437,52 @@ def run_minimap_goto(
         runtime.log("定点寻路中止：尚未在小地图上点击目标点（也未指定 target_x / target_y 参数）。")
         return MinimapGotoResult(False, reason="no_target")
 
-    if not cid:
-        cached_ids = store.list_island_ids()
-        if not cached_ids:
-            runtime.log("定点寻路中止：未找到任何岛屿地图缓存，请先执行「岛屿地图初始化」。")
-            return MinimapGotoResult(False, reason="no_island_cache")
-        if len(cached_ids) > 1:
-            runtime.log("定点寻路中止：找到多个岛屿地图缓存，请指定 island_id。")
-            return MinimapGotoResult(False, reason="ambiguous_island_cache")
-        cid = cached_ids[0]
+    nav_graph: NavMeshGraph | None = None
+    pano: Frame | None = None
+    meta: dict[str, Any] = {}
+    grid: WeightedTraversableGrid | None = None
+    obj = None
+    overrides: dict[str, Any] = {}
+    cal: dict[str, Any] = {}
 
-    pano = store.load_pano(cid)
-    meta = store.load_meta(cid) or {}
-    grid = store.load_grid(cid)
-    obj = store.load_objects(cid)
-    overrides = store.load_overrides(cid)
-    cal = store.load_calibration(cid)
-    if pano is None or grid is None:
-        runtime.log(f"定点寻路中止：岛屿缓存「{cid}」缺少底图或导航栅格文件。")
-        return MinimapGotoResult(False, island_id=cid, reason="incomplete_cache")
+    is_cache_only = False
+    if use_game_cache or cid == "game_cache":
+        built = _build_grid_from_game_cache(cell_px=32)
+        if built is None:
+            runtime.log("定点寻路中止：未能从本地游戏缓存（NVDB/BTID）构建地图。")
+            return MinimapGotoResult(False, island_id=cid or "game_cache", reason="no_game_cache")
+        pano, grid, meta, nav_graph = built
+        cid = str(meta.get("island_id") or "game_cache")
+        is_cache_only = True
+    else:
+        if not cid:
+            cached_ids = store.list_island_ids()
+            if not cached_ids:
+                runtime.log("定点寻路中止：未找到任何岛屿地图缓存，请先执行「岛屿地图初始化」。")
+                return MinimapGotoResult(False, reason="no_island_cache")
+            if len(cached_ids) > 1:
+                runtime.log("定点寻路中止：找到多个岛屿地图缓存，请指定 island_id。")
+                return MinimapGotoResult(False, reason="ambiguous_island_cache")
+            cid = cached_ids[0]
+
+        pano = store.load_pano(cid)
+        meta = store.load_meta(cid) or {}
+        grid = store.load_grid(cid)
+        obj = store.load_objects(cid)
+        overrides = store.load_overrides(cid)
+        cal = store.load_calibration(cid)
+        if grid is None:
+            runtime.log(f"定点寻路中止：岛屿缓存「{cid}」缺少底图或导航栅格文件。")
+            return MinimapGotoResult(False, island_id=cid, reason="incomplete_cache")
+        if pano is None:
+            # 仅有缓存地图栅格、未执行 60 步拼接全景时，即时生成轻量地形底图供实时预览 UI 使用。
+            pano = _render_preview_from_grid(grid)
+            meta = dict(meta)
+            meta["map_source"] = "game_cache"
+            is_cache_only = True
+            runtime.log(f"[缓存地图模式] 岛屿「{cid}」无 60 步拼接底图，已启用缓存地形预览 + 零全景相位锁。")
+        if prefer_navmesh:
+            nav_graph = _try_load_navmesh_graph(meta)
 
     if grid.terrain is None:
         attach_terrain_from_meta(runtime, grid, meta)
@@ -303,7 +503,13 @@ def run_minimap_goto(
         runtime.log("定点寻路中止：无法初始化游戏输入控制器。")
         return MinimapGotoResult(False, island_id=cid, reason="no_motion_driver")
 
-    pano_cache, h_rect = _build_in_memory_pano_cache(pano, meta, store.root / "_tmp_nav", runtime)
+    pano_cache: IslandPanoramaCache | None
+    h_rect: Frame | None
+    if is_cache_only:
+        # 零全景缓存模式完全跳过 IslandPanoramaCache 实例与 _tmp_nav 临时文件，直连 16×16 相位锁。
+        pano_cache, h_rect = None, None
+    else:
+        pano_cache, h_rect = _build_in_memory_pano_cache(pano, meta, store.root / "_tmp_nav", runtime)
     eff_wg = wg if wg is not None else WorldGrid(width=max(1, int(grid.shape[1])), height=max(1, int(grid.shape[0])))
     coord_mapper = IslandCoordinateMapper(
         world_grid=eff_wg,
@@ -335,15 +541,20 @@ def run_minimap_goto(
             driver.release_all()
         runtime.sleep(0.12)
 
+        ctx = getattr(runtime, "context", None) or getattr(runtime, "_context", None)
+        resolved_density = resolve_map_checkpoint_density(ctx, explicit_density=checkpoint_density)
+        resolved_cal_mode = resolve_position_calibration_mode(ctx)
+
         anc0 = _locate_player_anchor(
             runtime, pano_cache, h_rect, session=session, self_name=self_name,
             planet_name=planet_name, coord_mapper=coord_mapper,
+            cache_root=store.root, island_id=cid,
         )
         if anc0 is None or runtime.stopped:
             runtime.log("定点寻路中止：未能在 M 大地图上定位角色起点。")
             return MinimapGotoResult(False, island_id=cid, reason="locate_failed")
 
-        pose_cfg = _build_pose_config(cal, res_px, cell_m)
+        pose_cfg = _build_pose_config(cal, res_px, cell_m, checkpoint_density=resolved_density.value)
         vo = VisualOdometry2D()
         pose = PoseEstimator2D(
             x=anc0.x, y=anc0.y, yaw_deg=anc0.yaw_deg, config=pose_cfg, odometry=vo,
@@ -353,19 +564,39 @@ def run_minimap_goto(
         pose.apply_map_anchor(anc0.x, anc0.y, anc0.yaw_deg, allow_online_cal=False, yaw_known=bool(anc0.yaw_known))
         runtime.log(
             f"[起点定位] 角色位于 px=({anc0.x:.1f},{anc0.y:.1f}) [{_cell_desc(grid, wg, anc0.x, anc0.y)}]，"
-            f"朝向={anc0.yaw_deg:.1f}°（yaw_known={anc0.yaw_known}，置信度={anc0.confidence:.2f}）"
+            f"朝向={anc0.yaw_deg:.1f}°（yaw_known={anc0.yaw_known}，置信度={anc0.confidence:.2f}，"
+            f"校准方式={resolved_cal_mode}，检查点密度={resolved_density.value}）"
         )
 
         blocked_edges: set[tuple[tuple[int, int], tuple[int, int]]] = set()
+        blocked_poly_edges: set[tuple[int, int]] = set()
         edge_fail_counts: dict[tuple[tuple[int, int], tuple[int, int]], int] = {}
 
         def _plan_route(goal_x: float, goal_y: float, tag: str = "路线规划") -> tuple[WeightedPath, tuple[float, float]]:
             gx_clamped = max(0.0, min(float(pw - 1), float(goal_x)))
             gy_clamped = max(0.0, min(float(ph - 1), float(goal_y)))
-            path = weighted_astar_plan(
-                grid, (pose.x, pose.y), (gx_clamped, gy_clamped),
-                blocked_edges=blocked_edges, simplify=True, snap_radius=14,
-            )
+            path: WeightedPath | None = None
+            planner_tag = "2.5D栅格A*"
+            if prefer_navmesh and nav_graph is not None:
+                sx_u, sy_v = coord_mapper.pano_to_cell(pose.x, pose.y)
+                gx_u, gy_v = coord_mapper.pano_to_cell(gx_clamped, gy_clamped)
+                swx, swz = coord_mapper.cell_to_world_xy(sx_u, sy_v)
+                gwx, gwz = coord_mapper.cell_to_world_xy(gx_u, gy_v)
+                nm_path = plan_navmesh_path(
+                    nav_graph,
+                    (swx, swz),
+                    (gwx, gwz),
+                    start_y_hint=pose.z,
+                    blocked_edges=blocked_poly_edges,
+                )
+                if nm_path.reachable and nm_path.waypoints:
+                    path = nm_path.to_weighted_path(coord_mapper)
+                    planner_tag = "3D多边形SSFA"
+            if path is None:
+                path = weighted_astar_plan(
+                    grid, (pose.x, pose.y), (gx_clamped, gy_clamped),
+                    blocked_edges=blocked_edges, simplify=True, snap_radius=14,
+                )
             snapped = (path.waypoints[-1].x, path.waypoints[-1].y) if path.waypoints else (gx_clamped, gy_clamped)
             if not path.reachable or not path.waypoints:
                 runtime.log(
@@ -385,9 +616,9 @@ def run_minimap_goto(
             jump_n = sum(1 for w in path.waypoints if w.jump)
             eta_s = dist_m / 3.4 + jump_n * 0.65
             runtime.log(
-                f"[{tag}] {planet_name} | 起点 px=({pose.x:.0f},{pose.y:.0f}) [{_cell_desc(grid, wg, pose.x, pose.y)}] "
+                f"[{tag}] ({planner_tag}) {planet_name} | 起点 px=({pose.x:.0f},{pose.y:.0f}) [{_cell_desc(grid, wg, pose.x, pose.y)}] "
                 f"→ 终点 px=({snapped[0]:.0f},{snapped[1]:.0f}) [{_cell_desc(grid, wg, snapped[0], snapped[1])}]："
-                f"共 {len(path.waypoints)} 个路点、全长 {dist_m:.1f} m、A*代价 {path.total_cost:.1f}、跳跃点 {jump_n} 处，预计 {eta_s:.1f}s"
+                f"共 {len(path.waypoints)} 个路点、全长 {dist_m:.1f} m、代价 {path.total_cost:.1f}、跳跃点 {jump_n} 处，预计 {eta_s:.1f}s"
             )
             runtime.log(f"[路线明细] {_format_waypoints_detail(path.waypoints, grid, wg)}")
             pub.publish(
@@ -402,15 +633,25 @@ def run_minimap_goto(
         cur_path, goal_xy = _plan_route(tx, ty, "路线规划")
         wp_idx = 1 if len(cur_path.waypoints) >= 2 else 0
         reached_count = 0
-        leg_start_t = time.monotonic()
-        last_tick_t = leg_start_t
-        last_poll_t = leg_start_t
-        last_progress_log_t = leg_start_t
+        leg_start_t: float = time.monotonic()
+        last_tick_t: float = leg_start_t
+        last_poll_t: float = leg_start_t
+        last_progress_log_t: float = leg_start_t
         sprint_since: float | None = None
         jumper = JumpThrottler(cooldown_s=0.55)
+        step_timing = MotionProfile().step_execution_timing()
+        jump_prompt_latched = False
         stall_det = StallDetector(min_dt=0.35, threshold=1.45, max_ticks=4)
+        lk_monitor = SparseLkMotionMonitor(downsample=0.5)
+        speed_est = OnlineSpeedEstimator(initial_mps=float(pose.config.v_walk_px_s) / max(1.0, px_per_m))
+        anchor_ref_xy: tuple[float, float] = (pose.x, pose.y)
+        anchor_walk_sec: float = 0.0
+        lk_blocked_streak = 0
+        prev_8way_sector: int | None = None
+        prev_elev_m: float | None = float(pose.z) if pose.z is not None else None
         prev_frame = runtime.capture()
         stall_det.reset(frame=prev_frame, now=leg_start_t, reset_ticks=True)
+        lk_monitor.reset(now_s=leg_start_t, turn_loss_s=0.12)
         standby_until: float | None = (time.monotonic() + max(2.0, float(standby_sec))) if not cur_path.reachable else None
 
         while not runtime.stopped:
@@ -432,9 +673,13 @@ def run_minimap_goto(
                         leg_start_t = now
                         standby_until = (now + max(2.0, float(standby_sec))) if not cur_path.reachable else None
                         stall_det.reset(frame=prev_frame, now=now, reset_ticks=True)
+                        lk_monitor.reset(now_s=now, turn_loss_s=0.12)
+                        lk_blocked_streak = 0
+                        prev_8way_sector = None
 
             if standby_until is not None:
                 driver.release_all()
+                prev_8way_sector = None
                 rem_wait = standby_until - now
                 if rem_wait <= 0.0:
                     break
@@ -481,6 +726,7 @@ def run_minimap_goto(
             wp_tol = max(18.0, res_px * 0.92)
             while wp_idx < len(wps) - 1 and math.hypot(wps[wp_idx].x - pose.x, wps[wp_idx].y - pose.y) <= wp_tol:
                 wp_idx += 1
+                prev_8way_sector = None
 
             wp = wps[wp_idx]
             prev_wp = wps[max(0, wp_idx - 1)]
@@ -488,44 +734,101 @@ def run_minimap_goto(
             target_yaw = _bearing_deg(pose.x, pose.y, wp.x, wp.y)
             yaw_err = _angle_diff_deg(pose.yaw_deg, target_yaw)
 
-            dpp = max(0.03, float(pose.config.deg_per_mouse_px))
-            turn_dx = 0
-            if abs(yaw_err) >= 2.2:
-                gain = 0.72 if abs(yaw_err) > 28.0 else 0.50
-                turn_dx = int(max(-190, min(190, round((yaw_err / dpp) * gain))))
-
-            pose.unlock_camera()
-            if turn_dx != 0:
-                driver.turn(turn_dx, 0)
-            fwd_cmd = 1.0 if abs(yaw_err) <= 58.0 else 0.0
             need_jump_here = (
                 (bool(getattr(prev_wp, "jump", False)) and math.hypot(pose.x - prev_wp.x, pose.y - prev_wp.y) <= res_px * 1.5)
                 or (bool(wp.jump) and dist_wp <= res_px * 1.45)
             )
-            want_sprint = (
-                fwd_cmd > 0.5
-                and abs(yaw_err) <= 18.0
-                and dist_goal >= res_px * 3.5
-                and not need_jump_here
-            )
+            turn_dx = 0
+            if fixed_camera:
+                # P2 默认固定视角优先：精确量化至 8 向 WASD 单位矢量（带 4° 滞回防界线抖动），
+                # 保证按键方向、航位推算与 SparseLk 监督三者完全一致，消除 0.15 死区导致的 36° 偏航与假滑墙。
+                prev_8way_sector, fwd_cmd, right_cmd = quantize_8way_camera_cmd(
+                    yaw_err, prev_sector=prev_8way_sector, hysteresis_deg=4.0,
+                )
+                pose.lock_camera(True)
+                want_sprint = dist_goal >= res_px * 3.5 and not need_jump_here
+            else:
+                dpp = max(0.03, float(pose.config.deg_per_mouse_px))
+                if abs(yaw_err) >= 2.2:
+                    gain = 0.72 if abs(yaw_err) > 28.0 else 0.50
+                    turn_dx = int(max(-190, min(190, round((yaw_err / dpp) * gain))))
+                pose.unlock_camera()
+                if turn_dx != 0:
+                    driver.turn(turn_dx, 0)
+                fwd_cmd = 1.0 if abs(yaw_err) <= 58.0 else 0.0
+                right_cmd = 0.0
+                want_sprint = (
+                    fwd_cmd > 0.5
+                    and abs(yaw_err) <= 18.0
+                    and dist_goal >= res_px * 3.5
+                    and not need_jump_here
+                )
 
+            moving_now = math.hypot(fwd_cmd, right_cmd) > 0.25
             cur_frame = runtime.capture()
             driver.set_sprint(want_sprint, frame=cur_frame, now=now)
             sprinting_now = driver.sprint_controller.is_active(cur_frame) if cur_frame is not None else False
             if sprinting_now:
-                sprint_since = now if sprint_since is None else sprint_since
+                if sprint_since is None:
+                    sprint_since = float(now)
             else:
                 sprint_since = None
 
-            driver.move(fwd_cmd, 0.0)
-            if fwd_cmd > 0.5 and (need_jump_here or (cur_frame is not None and has_jump_prompt(
-                cur_frame, horizontal_scale=getattr(runtime, "capture_horizontal_scale", 1.0)
-            ))):
+            driver.move(fwd_cmd, right_cmd)
+            prompt_visible = cur_frame is not None and has_jump_prompt(
+                cur_frame,
+                vertical_scale=getattr(runtime, "capture_vertical_scale", 1.0),
+                horizontal_scale=getattr(runtime, "capture_horizontal_scale", 1.0),
+            )
+            if not prompt_visible:
+                jump_prompt_latched = False
+            elif moving_now and not jump_prompt_latched:
+                # 仅在视觉命中 `[␣]` 时触发起跳，避免未到台阶前按距离盲目连按 Space。
+                jump_prompt_latched = True
                 jump_b = (getattr(driver.adapter, "bindings", {}) or {}).get("jump")
-                jumper.try_jump(driver.adapter, jump_b, now=now)
+                if need_jump_here:
+                    def _press_step_dir() -> None:
+                        driver.move(fwd_cmd, right_cmd)
 
+                    def _tap_step_jump() -> None:
+                        jumper.try_jump(driver.adapter, jump_b, now=time.monotonic())
+
+                    # 规划跨台阶段走实机标定定时抬键状态机：Space 后短持方向 0.20s 即抬键收招 0.80s，消除落地过冲。
+                    outcome = execute_timed_step_jump(
+                        press_dir=_press_step_dir,
+                        release_dir=driver.release_all,
+                        tap_jump=_tap_step_jump,
+                        has_prompt=lambda: True,
+                        post_space_hold_s=step_timing.post_space_hold_seconds,
+                        landing_settle_s=step_timing.landing_settle_seconds,
+                        sleep_fn=runtime.sleep,
+                        should_stop=lambda: bool(runtime.stopped),
+                    )
+                    if outcome.jumps_triggered > 0:
+                        step_dt = step_timing.expected_jump_meters / max(1.0, float(pose.config.v_walk_px_s) / max(1.0, px_per_m))
+                        pose.predict_motion(
+                            step_dt,
+                            move_forward=fwd_cmd,
+                            move_right=right_cmd,
+                            sprinting=False,
+                            dx_mouse=0.0,
+                        )
+                        if wp.jump and wp_idx < len(wps) - 1:
+                            wp_idx += 1
+                        prev_8way_sector = None
+                        now_after: float = time.monotonic()
+                        lk_monitor.reset(now_s=now_after, turn_loss_s=0.15)
+                        lk_blocked_streak = 0
+                        stall_det.reset(frame=runtime.capture(), now=now_after, reset_ticks=True)
+                        last_tick_t = now_after
+                        continue
+                else:
+                    jumper.try_jump(driver.adapter, jump_b, now=now)
+
+            if moving_now and not sprinting_now:
+                anchor_walk_sec = float(anchor_walk_sec) + float(dt)
             pose.predict_motion(
-                dt, move_forward=fwd_cmd, move_right=0.0, sprinting=sprinting_now,
+                dt, move_forward=fwd_cmd, move_right=right_cmd, sprinting=sprinting_now,
                 dx_mouse=float(turn_dx), sprint_age_s=(None if sprint_since is None else (now - sprint_since)),
             )
             if turn_dx == 0:
@@ -535,14 +838,53 @@ def run_minimap_goto(
             )
 
             stalled = False
-            if fwd_cmd > 0.5 and cur_frame is not None:
-                stalled, mot = stall_det.update_frame(cur_frame, now, scene_motion)
-                if mot is not None and mot < 1.6 and jumper.can_jump(now):
-                    # 碰到小台阶时先尝试一次起跳脱困。
-                    jump_b = (getattr(driver.adapter, "bindings", {}) or {}).get("jump")
-                    jumper.try_jump(driver.adapter, jump_b, now=now)
+            cur_elev_m: float | None = (
+                float(pose.z)
+                if pose.z is not None
+                else (float(prev_elev_m) if prev_elev_m is not None else None)
+            )
+            delta_elev_m = (
+                (cur_elev_m - float(prev_elev_m))
+                if (cur_elev_m is not None and prev_elev_m is not None)
+                else 0.0
+            )
+            prev_elev_m = cur_elev_m
+            if moving_now and cur_frame is not None:
+                if abs(turn_dx) >= 18:
+                    # 大幅转镜帧的屏幕流由相机旋转主导，刷新稀疏 LK 宽限窗避免假撞墙。
+                    lk_monitor.reset(now_s=now, turn_loss_s=0.12)
+                    lk_blocked_streak = 0
+                else:
+                    exp_mps = (float(pose.config.v_sprint_px_s if sprinting_now else pose.config.v_walk_px_s) / max(1.0, px_per_m))
+                    lk_sample = lk_monitor.observe(
+                        cur_frame,
+                        now,
+                        cmd_right=right_cmd,
+                        cmd_fwd=fwd_cmd,
+                        delta_elev_m=delta_elev_m,
+                        expected_speed_mps=exp_mps,
+                    )
+                    if lk_sample.verdict in (MotionVerdict.WALL_STOP, MotionVerdict.WALL_SLIDE):
+                        lk_blocked_streak += 1
+                        if jumper.can_jump(now):
+                            jump_b = (getattr(driver.adapter, "bindings", {}) or {}).get("jump")
+                            jumper.try_jump(driver.adapter, jump_b, now=now)
+                        if lk_blocked_streak >= 2:
+                            stalled = True
+                    elif lk_sample.verdict == MotionVerdict.FREE:
+                        lk_blocked_streak = 0
+                        stall_det.reset(frame=cur_frame, now=now, reset_ticks=True)
+                    elif lk_sample.verdict == MotionVerdict.LOW_TEXTURE:
+                        lk_blocked_streak = 0
+                        stalled, mot = stall_det.update_frame(cur_frame, now, scene_motion)
+                        if mot is not None and mot < 1.6 and jumper.can_jump(now):
+                            # 无纹理画面回退帧差停滞检测，碰到小台阶先尝试一次起跳脱困。
+                            jump_b = (getattr(driver.adapter, "bindings", {}) or {}).get("jump")
+                            jumper.try_jump(driver.adapter, jump_b, now=now)
             else:
                 stall_det.clear_frame()
+                lk_monitor.reset(now_s=now, turn_loss_s=0.12)
+                lk_blocked_streak = 0
             prev_frame = cur_frame
 
             rem_m = _remaining_meters(pose.x, pose.y, wps, wp_idx, px_per_m)
@@ -573,13 +915,36 @@ def run_minimap_goto(
                         edge_fail_counts[edge_key] = edge_fail_counts.get(edge_key, 0) + 1
                         if edge_fail_counts[edge_key] >= 2:
                             blocked_edges.add(edge_key)
+                            if nav_graph is not None:
+                                pu = coord_mapper.cell_to_world_xy(*coord_mapper.pano_to_cell(prev_wp.x, prev_wp.y))
+                                pv = coord_mapper.cell_to_world_xy(*coord_mapper.pano_to_cell(wp.x, wp.y))
+                                loc_u = nav_graph.locate_point(pu[0], pu[1], y_hint=pose.z, max_snap_m=2.0)
+                                loc_v = nav_graph.locate_point(pv[0], pv[1], y_hint=pose.z, max_snap_m=2.0)
+                                if loc_u is not None and loc_v is not None and loc_u[0] != loc_v[0]:
+                                    blocked_poly_edges.add((loc_u[0], loc_v[0]))
                             runtime.log(f"[闭环避障] 边 {u_cell}→{v_cell} 连续受阻，已临时封边绕行。")
                 anc = _locate_player_anchor(
                     runtime, pano_cache, h_rect, session=session, self_name=self_name,
                     planet_name=planet_name, predicted_xy=(pose.x, pose.y), coord_mapper=coord_mapper,
+                    cache_root=store.root, island_id=cid,
                 )
                 if anc is not None:
-                    pose.apply_map_anchor(anc.x, anc.y, anc.yaw_deg, allow_online_cal=True, now_sec=time.monotonic(), yaw_known=bool(anc.yaw_known))
+                    if not stalled and anchor_walk_sec >= 0.45:
+                        actual_m = math.hypot(anc.x - anchor_ref_xy[0], anc.y - anchor_ref_xy[1]) / max(1.0, px_per_m)
+                        if speed_est.update(actual_m, anchor_walk_sec):
+                            pose.config.v_walk_px_s = round(speed_est.speed_mps * px_per_m, 3)
+                    anchor_ref_xy = (float(anc.x), float(anc.y))
+                    anchor_walk_sec = 0.0
+                    # 固定视角下角色橙箭头代表身向而非相机航向，仅校正 (x, y) 保留锁定相机航向。
+                    pose.apply_map_anchor(
+                        anc.x,
+                        anc.y,
+                        anc.yaw_deg,
+                        allow_online_cal=(not fixed_camera),
+                        now_sec=time.monotonic(),
+                        yaw_known=bool(anc.yaw_known),
+                        preserve_camera_yaw=fixed_camera,
+                    )
                     if pose.last_online_cal_updated:
                         cal.update(pose.calibration_dict())
                         try:
@@ -594,6 +959,10 @@ def run_minimap_goto(
                     wp_idx = 1 if len(cur_path.waypoints) >= 2 else 0
                     standby_until = (time.monotonic() + max(2.0, float(standby_sec))) if not cur_path.reachable else None
                 stall_det.reset(frame=runtime.capture(), now=time.monotonic(), reset_ticks=True)
+                lk_monitor.reset(now_s=time.monotonic(), turn_loss_s=0.12)
+                lk_blocked_streak = 0
+                if pose.z is not None:
+                    prev_elev_m = float(pose.z)
                 last_tick_t = time.monotonic()
                 continue
 
@@ -615,6 +984,12 @@ class MinimapGotoAction(CustomAction):
         tx = float(raw_x) if raw_x not in (None, "") else None
         ty = float(raw_y) if raw_y not in (None, "") else None
         standby = float(params.get("standby_sec", 25.0) if params.get("standby_sec") not in (None, "") else 25.0)
+        raw_density = params.get("map_checkpoint_density") or params.get("checkpoint_density")
+        density = str(raw_density).strip() if raw_density not in (None, "") else None
+        raw_fixed = params.get("fixed_camera")
+        fixed_cam = True if raw_fixed in (None, "") else str(raw_fixed).strip().lower() not in ("0", "false", "no", "off")
+        raw_cache = params.get("use_game_cache")
+        use_cache = False if raw_cache in (None, "") else str(raw_cache).strip().lower() in ("1", "true", "yes", "on")
         runtime = Runtime(context)
         return run_minimap_goto(
             runtime,
@@ -622,6 +997,9 @@ class MinimapGotoAction(CustomAction):
             target_x=tx,
             target_y=ty,
             standby_sec=standby,
+            checkpoint_density=density,
+            fixed_camera=fixed_cam,
+            use_game_cache=use_cache,
         ).succeeded
 
 

@@ -1,0 +1,646 @@
+from __future__ import annotations
+
+import math
+from pathlib import Path
+from types import SimpleNamespace
+
+import cv2
+import numpy as np
+import pytest
+
+from maapetit.agent.action.minimap_goto import run_minimap_goto
+from maapetit.agent.navigation.coordinates import IslandCoordinateMapper, IslandElevationProvider
+from maapetit.agent.navigation.game_cache import NavPolygon, WorldGrid
+from maapetit.agent.navigation.grid_diff_localizer import (
+    GridDiffCalibrator,
+    PHASE_LOCK_NAMEPLATE_ROW_OFFSET_CELLS,
+    resolve_cold_start_phase_lock_without_atlas,
+)
+from maapetit.agent.navigation.island_cache import IslandCacheStore
+from maapetit.agent.navigation.map_objects import MapObjectResult
+from maapetit.agent.navigation.map_player_locator import (
+    MapOrangeArrowInfo,
+    MapPlayerDetection,
+    MapPlayerLocateFrameResult,
+    MapPlayerLocateState,
+    MapPlayerLocateSummary,
+)
+from maapetit.agent.navigation.navmesh_planner import NavMeshGraph, plan_navmesh_path
+from maapetit.agent.navigation.terrain_cost import TERRAIN_FLAT, TERRAIN_WATER_DEEP
+from maapetit.agent.navigation.weighted_grid import WeightedTraversableGrid
+
+
+def _rect_poly(x0: float, z0: float, x1: float, z1: float, y: float = 0.0) -> NavPolygon:
+    return NavPolygon(((x0, y, z0), (x1, y, z0), (x1, y, z1), (x0, y, z1)), flags=1)
+
+
+def test_navmesh_t_junction_ssfa_funnel_and_corner_clearance() -> None:
+    """验证跨 tile T-junction 无缝连通、L 型拐角 SSFA 连续拉直且外推远离障碍墙角。"""
+    # 构造宽 4m 的 L 型平地通道，并在 x=4 处故意制造 T-junction（左侧 1 个大矩形，右侧拆成 2 个小矩形）
+    polys = [
+        _rect_poly(0.0, 0.0, 4.0, 4.0, y=0.0),    # 入口西块
+        _rect_poly(4.0, 0.0, 8.0, 2.0, y=0.0),    # 中段下块（与入口形成 T-junction）
+        _rect_poly(4.0, 2.0, 8.0, 4.0, y=0.0),    # 中段上块
+        _rect_poly(4.0, 4.0, 8.0, 8.0, y=0.0),    # 北伸臂（拐角内墙在 (4, 4)）
+    ]
+    g = NavMeshGraph.from_polygons(polys, allow_step_portals=False)
+    assert g.polygon_count == 4
+    assert g.walk_portal_count >= 6
+
+    path = plan_navmesh_path(
+        g,
+        (1.0, 1.5),
+        (6.0, 7.0),
+        agent_radius_m=0.45,
+        corner_push_clearance_m=0.58,
+    )
+    assert path.reachable
+    assert path.jump_count == 0
+    assert len(path.waypoints) >= 3
+    # 拐点不得贴死在内墙角 (4.0, 4.0)，须保持安全净空 >= 0.40 m
+    mid_wps = path.waypoints[1:-1]
+    assert mid_wps
+    for wp in mid_wps:
+        assert wp.clearance_m >= 0.40
+        assert math.hypot(wp.x - 4.0, wp.z - 4.0) >= 0.45
+
+    # 验证可无损转换为实时预览 UI 使用的 WeightedPath
+    wg = WorldGrid(gx_min=320, gz_min=128, width=64, height=64, meters_per_cell=0.6)
+    mapper = IslandCoordinateMapper(world_grid=wg, cell_px=32.0)
+    wpath = path.to_weighted_path(mapper)
+    assert wpath.reachable
+    assert len(wpath.waypoints) == len(path.waypoints)
+
+
+def test_navmesh_bidirectional_step_portals_respect_physics_limits() -> None:
+    """验证 0.6m 台阶双向可跳（上 1 层 / 下 2 层），但 2 层（1.2m）绝壁禁止上跳且允许下跳。"""
+    polys = [
+        _rect_poly(0.0, 0.0, 4.0, 4.0, y=0.0),     # L0 平地
+        _rect_poly(4.2, 0.0, 8.2, 4.0, y=0.6),     # L1 台地（+0.6m：可上下跳）
+        _rect_poly(8.4, 0.0, 12.4, 4.0, y=1.8),    # L3 高崖（相对 L1 +1.2m：禁止上跳，允许下跳）
+    ]
+    g = NavMeshGraph.from_polygons(polys, allow_step_portals=True)
+    # L0 <-> L1 双向可达且必须带跳跃标记
+    p_up = plan_navmesh_path(g, (2.0, 2.0), (6.2, 2.0), start_y_hint=0.0, goal_y_hint=0.6)
+    assert p_up.reachable and p_up.jump_count == 1
+    assert any(w.jump and w.jump_kind == "step_up" for w in p_up.waypoints)
+
+    p_down = plan_navmesh_path(g, (6.2, 2.0), (2.0, 2.0), start_y_hint=0.6, goal_y_hint=0.0)
+    assert p_down.reachable and p_down.jump_count == 1
+    assert any(w.jump and w.jump_kind == "step_down" for w in p_down.waypoints)
+
+    # L1 -> L3 (+1.2m > JUMP_UP_MAX=0.93m) 必须不可达
+    p_too_high = plan_navmesh_path(g, (6.2, 2.0), (10.4, 2.0), start_y_hint=0.6, goal_y_hint=1.8)
+    assert not p_too_high.reachable
+
+    # L3 -> L1 (-1.2m <= JUMP_DOWN_MAX=1.53m) 可单跳落下
+    p_drop2 = plan_navmesh_path(g, (10.4, 2.0), (6.2, 2.0), start_y_hint=1.8, goal_y_hint=0.6)
+    assert p_drop2.reachable and p_drop2.jump_count == 1
+    assert any(w.jump and w.jump_kind == "step_down" for w in p_drop2.waypoints)
+
+
+def test_cold_start_zero_atlas_phase_lock_without_prior() -> None:
+    """磁盘零全景、零先验（prior_cell=None）下，凭缓存海岸线几何 + 16×16 绿线相位锁准确锁死 chunk (<9cm)。"""
+    wg = WorldGrid(gx_min=320, gz_min=128, width=128, height=96, meters_per_cell=0.6)
+    # 构造一座形态独特的非对称半岛（陆地=暖白雪地，海洋=青蓝深海），确保各 chunk 轮廓唯一可辨
+    tc = np.full((wg.height, wg.width), TERRAIN_WATER_DEEP, dtype=np.uint8)
+    heights = np.full((wg.height, wg.width), np.nan, dtype=np.float32)
+    tc[24:74, 34:96] = TERRAIN_FLAT
+    heights[24:74, 34:96] = 0.0
+    # 挖出西北海湾与东南峡湾，使半岛海岸轮廓极具辨识度
+    tc[24:44, 34:54] = TERRAIN_WATER_DEEP
+    heights[24:44, 34:54] = np.nan
+    tc[52:74, 72:96] = TERRAIN_WATER_DEEP
+    heights[52:74, 72:96] = np.nan
+    # 抬升中部台地 (+0.6m)
+    tc[34:56, 56:76] = TERRAIN_FLAT
+    heights[34:56, 56:76] = 0.6
+
+    # 渲染正交世界底图 (16 px/格)，雪地 BGR=(235, 240, 238)，台地偏暖白，深海青蓝 BGR=(155, 130, 52)
+    ppc = 16
+    world_img = np.full((wg.height * ppc, wg.width * ppc, 3), (155, 130, 52), dtype=np.uint8)
+    land_mask_px = np.repeat(np.repeat(tc != TERRAIN_WATER_DEEP, ppc, axis=0), ppc, axis=1)
+    world_img[land_mask_px] = (232, 238, 236)
+    hi_mask_px = np.repeat(np.repeat(np.nan_to_num(heights, nan=-1.0) > 0.3, ppc, axis=0), ppc, axis=1)
+    world_img[hi_mask_px] = (210, 224, 220)
+
+    # 选在西北弯角边缘（清晰看见海岸线！）的真实位置
+    true_u, true_v = 58.35, 36.70
+    elev_m = 0.6
+    elev_layers = elev_m / wg.meters_per_cell
+    fh, fw = 720, 1280
+    anchor_uv = (0.50, 0.43)
+    ax_px, ay_px = anchor_uv[0] * fw, anchor_uv[1] * fh
+
+    # 以正交 16 px/格（16 格 = 256 px，高 229 px）裁剪出当前最大倍率视口并叠加 16×16 绿线
+    sx_c = 256.0 / 16.0
+    sy_c = 229.0 / 16.0
+    row_vis = true_v - 1.0 - 0.883 * elev_layers
+    xs_grid = (np.arange(fw, dtype=np.float32) - ax_px) / sx_c + true_u
+    ys_grid = (np.arange(fh, dtype=np.float32) - ay_px) / sy_c + row_vis
+    map_x = np.broadcast_to((xs_grid * ppc)[None, :], (fh, fw)).astype(np.float32)
+    map_y = np.broadcast_to((ys_grid * ppc)[:, None], (fh, fw)).astype(np.float32)
+    plain = cv2.remap(world_img, map_x, map_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=(155, 130, 52))
+    grid_img = plain.copy()
+
+    # 按世界整 16 格边界绘制荧光绿加载网格线
+    for ku in range(0, wg.width + 1, 16):
+        xp = int(round(ax_px + (ku - true_u) * sx_c))
+        if 115 <= xp <= fw - 35:
+            cv2.line(grid_img, (xp, 56), (xp, 530), (40, 235, 65), 2)
+    for kv in range(0, wg.height + 1, 16):
+        yp = int(round(ay_px + (kv - row_vis) * sy_c))
+        if 56 <= yp <= 530:
+            cv2.line(grid_img, (115, yp), (fw - 35, yp), (40, 235, 65), 2)
+
+    elev_provider = IslandElevationProvider(
+        terrain_height=heights,
+        terrain_code=tc,
+        world_grid_shape=(wg.height, wg.width),
+    )
+    res = resolve_cold_start_phase_lock_without_atlas(
+        plain,
+        grid_img,
+        anchor_uv,
+        world_grid=wg,
+        elevation_provider=elev_provider,
+        row_offset_cells=1.0,
+    )
+    assert res is not None
+    assert res.stage == "cold_phase_lock"
+    err_cells = math.hypot(res.point.col - true_u, res.point.row - true_v)
+    assert err_cells < 0.20, f"cold start error too high: {err_cells:.4f} cells"
+
+
+def test_snow_nameplate_lateral_bleed_guard_falls_back_x_to_player_pos(monkeypatch: pytest.MonkeyPatch) -> None:
+    """铭牌框在雪地边缘被左侧树影拉宽导致 |plate_cx - player_pos_x| > 16px 时，横向回退 player_pos_x、纵向保留 plate_cy。"""
+    import maapetit.agent.navigation.grid_diff_localizer as gdl
+
+    wg = WorldGrid(gx_min=320, gz_min=128, width=128, height=96, meters_per_cell=0.6)
+    mapper = IslandCoordinateMapper(world_grid=wg, cell_px=32.0, island_id="isl_guard")
+    fh, fw = 720, 1280
+    rng = np.random.default_rng(99)
+    plain = cv2.GaussianBlur(rng.integers(100, 200, size=(fh, fw, 3), dtype=np.uint8), (5, 5), 1.0)
+    grid_img = plain.copy()
+
+    true_u, true_v = 62.50, 48.20
+    # 模拟真实角色中心在 x=640.0，但左侧树影把铭牌框拉宽 60px -> plate_cx = 610.0（差 30px > 16px！）
+    true_x_px = 640.0
+    plate_cy_px = 280.0
+    col_phase = true_u % 16.0
+    row_phase = (true_v - PHASE_LOCK_NAMEPLATE_ROW_OFFSET_CELLS) % 16.0
+    step_x, step_y = 256.0, 229.0
+    x0 = true_x_px - (col_phase / 16.0) * step_x
+    y0 = plate_cy_px - (row_phase / 16.0) * step_y
+    for xl in (x0 - step_x, x0, x0 + step_x, x0 + 2 * step_x):
+        xi = int(round(xl))
+        if 115 <= xi <= fw - 35:
+            cv2.line(grid_img, (xi, 56), (xi, 530), (40, 235, 65), 2)
+    for yl in (y0 - step_y, y0, y0 + step_y, y0 + 2 * step_y):
+        yi = int(round(yl))
+        if 56 <= yi <= 530:
+            cv2.line(grid_img, (115, yi), (fw - 35, yi), (40, 235, 65), 2)
+
+    det = MapPlayerDetection(
+        state=MapPlayerLocateState.IN_VIEW,
+        player_pos=(true_x_px, 315.0),
+        nameplate_bbox=(550, int(plate_cy_px - 8), 120, 16),  # plate_cx=610 (偏移 -30px！), plate_cy=280
+        orange_arrow=MapOrangeArrowInfo(
+            bbox=(630, 310, 20, 16),
+            centroid=(640.0, 318.0),
+            tip=(630.0, 318.0),
+            facing_vec=(-1.0, 0.0),
+            facing_angle_deg=180.0,
+            compass_heading_deg=270.0,
+            area=200,
+            base_len=20.0,
+            height_len=14.0,
+            solidity=0.92,
+            mean_h=16.0,
+            mean_s=180.0,
+            mean_v=240.0,
+            mean_lab_a=145.0,
+            edge_sharpness=40.0,
+            is_blurred=False,
+            confidence=0.9,
+        ),
+        confidence=0.9,
+    )
+    monkeypatch.setattr(
+        gdl,
+        "locate_player_on_map_closed_loop",
+        lambda *_a, **_kw: MapPlayerLocateSummary(
+            succeeded=True,
+            final_state=MapPlayerLocateState.IN_VIEW,
+            message="ok",
+            detection=det,
+            pan_steps=1,
+            elapsed_seconds=0.5,
+            reached_boundary=False,
+            frame=plain,
+            zoomed_to_max=True,
+        ),
+    )
+    cal = GridDiffCalibrator()
+    monkeypatch.setattr(cal, "_capture_grid_toggle_pair", lambda *_a, **_kw: grid_img)
+
+    rt = SimpleNamespace(stopped=False, capture=lambda: plain, log=lambda *_a, **_kw: None)
+    pos = cal.calibrate(
+        rt,
+        cache_root=None,
+        coord_mapper=mapper,
+        prior_cell=(true_u + 2.0, true_v - 2.0),
+        ensure_map_open=False,
+        close_on_finish=False,
+        toggle_load_grid=True,
+    )
+    assert pos is not None and pos.cell_xy is not None
+    # 若未触发横向护栏会偏 30px (~1.88 格 = 113 cm)；触发后必须 < 0.12 格 (< 7 cm)！
+    assert abs(pos.cell_xy[0] - true_u) < 0.12
+    assert abs(pos.cell_xy[1] - true_v) < 0.12
+
+
+def test_minimap_goto_cache_only_without_pano_and_fixed_camera(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """无 60 步拼接 pano.png（仅有缓存 grid.npz + meta.json）时，默认固定视角 8 向 WASD 正常抵达且 0 次转镜。"""
+    cache_root = tmp_path / "cache"
+    store = IslandCacheStore(cache_root / "islands")
+    island_id = "cache_only_fixed_cam"
+    cost = np.ones((16, 16), dtype=np.float32)
+    jump = np.zeros((16, 16), dtype=np.uint8)
+    tcode = np.full((16, 16), TERRAIN_FLAT, dtype=np.uint8)
+    grid = WeightedTraversableGrid(cost=cost, jump_mask=jump, terrain_code=tcode, resolution_px=32, pano_w=512, pano_h=512)
+    meta = {
+        "island_id": island_id,
+        "planet_name": "零全景测试星",
+        "flat_rectified": True,
+        "pano_w": 512,
+        "pano_h": 512,
+        "tile_px": 32.0,
+        "grid_resolution_px": 32,
+        "world_grid": {"gx_min": 320, "gz_min": 128, "width": 16, "height": 16, "meters_per_cell": 0.6},
+    }
+    # 故意不保存 pano.png！
+    store.save_meta(island_id, meta)
+    store.save_grid(island_id, grid)
+    store.save_objects(island_id, MapObjectResult())
+    assert store.load_pano(island_id) is None
+
+    # 初始相机朝北 (0°)，目标在正东 (300, 80) —— 固定视角应直接发右移 (right > 0.8) 且 0 次 turn()！
+    monkeypatch.setattr(
+        "maapetit.agent.action.minimap_goto._locate_player_anchor",
+        lambda *a, **kw: SimpleNamespace(x=80.0, y=80.0, yaw_deg=0.0, yaw_known=True, confidence=0.95),
+    )
+    monkeypatch.setattr("maapetit.agent.action.minimap_goto.pitch_to_top_down", lambda *a, **kw: None)
+
+    fake_frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    turns: list[tuple[int, int]] = []
+    moves: list[tuple[float, float]] = []
+
+    class _FakeRuntime:
+        stopped = False
+
+        def log(self, _m: str, **_: object) -> None:
+            pass
+
+        def sleep(self, _s: float) -> None:
+            pass
+
+        def capture(self) -> np.ndarray:
+            return fake_frame
+
+    class _FakeDriver:
+        adapter = SimpleNamespace(bindings={})
+        sprint_controller = SimpleNamespace(is_active=lambda _f: False)
+
+        def move(self, fwd: float, strafe: float) -> None:
+            moves.append((fwd, strafe))
+
+        def turn(self, dx: int, dy: int = 0) -> None:
+            turns.append((dx, dy))
+
+        def set_sprint(self, _w: bool, **_: object) -> None:
+            pass
+
+        def release_all(self) -> None:
+            pass
+
+    res = run_minimap_goto(
+        _FakeRuntime(),
+        island_id=island_id,
+        target_x=300.0,
+        target_y=80.0,
+        standby_sec=0.0,
+        cache_root=cache_root / "islands",
+        motion_driver=_FakeDriver(),
+        fixed_camera=True,
+    )
+    assert res.succeeded
+    assert res.reached_targets == 1
+    assert turns == []
+    assert any(st > 0.8 for _, st in moves)
+
+
+def test_decompose_vector_to_8way_is_exact_across_all_angles() -> None:
+    """任意连续 2D 方位角经 8 向双基精确分解后的重构位移误差必须 < 1e-4 m（0° 量化误差）。"""
+    from maapetit.agent.navigation.navmesh_planner import decompose_vector_to_8way
+
+    cam_yaw = 255.274
+    for deg in range(0, 360, 13):
+        rad = math.radians(deg)
+        dx = 10.0 * math.sin(rad)
+        dz = 10.0 * math.cos(rad)
+        parts = decompose_vector_to_8way(dx, dz, cam_yaw, min_sub_dist_m=0.0)
+        assert 1 <= len(parts) <= 2
+        # 把相机系 (cmd_right, cmd_fwd) 旋转回世界系 (+x东, +z北) 还原总位移
+        cy_rad = math.radians(cam_yaw)
+        rx_sum, rz_sum = 0.0, 0.0
+        for _keys, d_m, cr, cf in parts:
+            # 相机前向=(sin cy, cos cy)，相机右向=(cos cy, -sin cy)
+            wx = cf * math.sin(cy_rad) + cr * math.cos(cy_rad)
+            wz = cf * math.cos(cy_rad) - cr * math.sin(cy_rad)
+            rx_sum += wx * d_m
+            rz_sum += wz * d_m
+        assert math.hypot(rx_sum - dx, rz_sum - dz) < 1e-4
+
+
+def test_ssfa_straight_corridor_zero_zigzag_and_both_l_turns() -> None:
+    """Shift-Left 回归测试：直通道必须拉直为仅 2 点（零锯齿），左/右 90° L 通道均须紧绕内角产出 3 点最优折线。"""
+    # 1. 6 块拼接的宽 6m 直通道（含错位门户），SSFA 必须拉成 1 条直线（恰好 2 个路点）
+    straight = [
+        _rect_poly(0.0, float(k * 3), 6.0, float((k + 1) * 3), y=0.0)
+        for k in range(6)
+    ]
+    g_s = NavMeshGraph.from_polygons(straight, allow_step_portals=False)
+    p_s = plan_navmesh_path(g_s, (1.5, 1.0), (4.5, 17.0), agent_radius_m=0.45, corner_push_clearance_m=0.55)
+    assert p_s.reachable
+    assert len(p_s.waypoints) == 2
+    assert abs(p_s.total_distance_m - math.hypot(3.0, 16.0)) < 0.05
+
+    # 2. 右转 90° L 通道（内角在 (4, 4)）
+    l_right = [
+        _rect_poly(0.0, 0.0, 4.0, 8.0, y=0.0),
+        _rect_poly(4.0, 4.0, 12.0, 8.0, y=0.0),
+    ]
+    g_r = NavMeshGraph.from_polygons(l_right, allow_step_portals=False)
+    p_r = plan_navmesh_path(g_r, (2.0, 1.0), (10.0, 6.0), agent_radius_m=0.45, corner_push_clearance_m=0.58)
+    assert p_r.reachable
+    assert len(p_r.waypoints) == 3
+    mid_r = p_r.waypoints[1]
+    assert 3.0 <= mid_r.x <= 5.5 and 3.5 <= mid_r.z <= 5.8
+    assert p_r.total_distance_m < 12.5
+
+    # 3. 左转 90° L 通道（内角在 (0, 4)）
+    l_left = [
+        _rect_poly(0.0, 0.0, 4.0, 8.0, y=0.0),
+        _rect_poly(-8.0, 4.0, 0.0, 8.0, y=0.0),
+    ]
+    g_l = NavMeshGraph.from_polygons(l_left, allow_step_portals=False)
+    p_l = plan_navmesh_path(g_l, (2.0, 1.0), (-6.0, 6.0), agent_radius_m=0.45, corner_push_clearance_m=0.58)
+    assert p_l.reachable
+    assert len(p_l.waypoints) == 3
+    mid_l = p_l.waypoints[1]
+    assert -1.5 <= mid_l.x <= 1.0 and 3.5 <= mid_l.z <= 5.8
+    assert p_l.total_distance_m < 12.5
+
+
+def test_quantize_8way_camera_cmd_sectors_and_hysteresis() -> None:
+    """验证 8 向 WASD 单位矢量量化消除 deadzone=0.15 提前偏航，并正确生效 ±4° 界线滞回。"""
+    from maapetit.agent.navigation.navmesh_planner import quantize_8way_camera_cmd
+
+    # 18° 仍在正前 W 扇区 (< 22.5°)，不应因 sin(18°)=0.31 > 0.15 提前误按 W+D
+    sec, fwd, rgt = quantize_8way_camera_cmd(18.0)
+    assert sec == 0 and fwd == 1.0 and rgt == 0.0
+    # 25°（无滞回）落入 W+D，带 prev_sector=0 且滞回 4° 时仍维持 W（25° <= 26.5°）
+    sec_no_hyst, f2, r2 = quantize_8way_camera_cmd(25.0)
+    assert sec_no_hyst == 1 and abs(f2 - 0.70710678) < 1e-4 and abs(r2 - 0.70710678) < 1e-4
+    sec_hyst, _, _ = quantize_8way_camera_cmd(25.0, prev_sector=0, hysteresis_deg=4.0)
+    assert sec_hyst == 0
+    # 超过 26.5°（28°）平滑切到 W+D
+    sec_sw, _, _ = quantize_8way_camera_cmd(28.0, prev_sector=0, hysteresis_deg=4.0)
+    assert sec_sw == 1
+    # 全部 8 个扇区均为单位矢量（长度 = 1.0）
+    for deg in range(0, 360, 45):
+        s, f, r = quantize_8way_camera_cmd(float(deg))
+        assert s == (deg // 45) % 8
+        assert abs(math.hypot(f, r) - 1.0) < 1e-6
+
+
+def test_map_return_heading_uses_householder_symmetry_across_8_dirs() -> None:
+    """验证 map_return 统一改用 Householder 镜像对称 IoU 后 8 方向零 180° 翻转且拒绝等边噪点。"""
+    from maapetit.agent.navigation.map_return import estimate_map_player_heading_deg
+
+    cx, cy = 540, 260
+    for deg in range(0, 360, 45):
+        im = np.full((720, 1280, 3), (92, 152, 96), dtype=np.uint8)
+        rad = math.radians(deg)
+        # 构造标准尖头等腰橙色箭头（尖端沿罗盘角 deg，底边宽 18px，高 26px）
+        fx, fy = math.sin(rad), -math.cos(rad)
+        rx, ry = math.cos(rad), math.sin(rad)
+        tip = (int(round(cx + fx * 16.0)), int(round(cy + fy * 16.0)))
+        bl = (int(round(cx - fx * 10.0 - rx * 9.0)), int(round(cy - fy * 10.0 - ry * 9.0)))
+        br = (int(round(cx - fx * 10.0 + rx * 9.0)), int(round(cy - fy * 10.0 + ry * 9.0)))
+        cv2.fillConvexPoly(im, np.array([tip, bl, br], dtype=np.int32), (10, 125, 250))
+        hdg = estimate_map_player_heading_deg(im, (cx, cy))
+        assert hdg is not None, f"heading missing at {deg}°"
+        diff = abs((hdg - float(deg) + 180.0) % 360.0 - 180.0)
+        assert diff <= 4.5, f"deg={deg}, got={hdg}, diff={diff}"
+
+    # 近等边三角形无明确朝向信息，必须返回 None 而不是瞎猜
+    im_eq = np.full((720, 1280, 3), (92, 152, 96), dtype=np.uint8)
+    pts_eq = np.array(
+        [
+            [int(round(cx + 12 * math.cos(math.radians(a)))), int(round(cy + 12 * math.sin(math.radians(a))))]
+            for a in (0, 120, 240)
+        ],
+        dtype=np.int32,
+    )
+    cv2.fillConvexPoly(im_eq, pts_eq, (10, 125, 250))
+    assert estimate_map_player_heading_deg(im_eq, (cx, cy)) is None
+
+
+def test_reprobe_player_on_map_zero_panorama_cache_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`reprobe_player_on_map` 传入 `pano_cache=None` 时直接走零全景 `grid_diff` 校准，失败时干净返回 None 不崩。"""
+    from maapetit.agent.navigation.models import PlayerPosition3D
+    from maapetit.agent.navigation.pose_fusion import reprobe_player_on_map
+    import maapetit.agent.navigation.positioning as pos_mod
+
+    wg = WorldGrid(gx_min=320, gz_min=128, width=64, height=64, meters_per_cell=0.6)
+    mapper = IslandCoordinateMapper(world_grid=wg, cell_px=32.0, island_id="zero_pano_isl")
+    rt = SimpleNamespace(stopped=False, log=lambda *_a, **_kw: None)
+
+    fake_pos = PlayerPosition3D(
+        x=12.0, y=0.6, z=-4.0,
+        pano_xy=(400.0, 320.0),
+        yaw_deg=135.0, yaw_known=True, confidence=0.92,
+        source="grid_diff:cold_phase_lock", calibration_mode="grid_diff",
+        meta={"swipes_used": 2},
+    )
+    monkeypatch.setattr(pos_mod, "get_position_calibrator", lambda _m: SimpleNamespace(calibrate=lambda *_a, **_kw: fake_pos))
+    anc = reprobe_player_on_map(rt, None, None, coord_mapper=mapper)
+    assert anc is not None
+    assert anc.x == 400.0 and anc.y == 320.0 and anc.yaw_deg == 135.0 and anc.swipes_used == 2
+
+    monkeypatch.setattr(pos_mod, "get_position_calibrator", lambda _m: SimpleNamespace(calibrate=lambda *_a, **_kw: None))
+    assert reprobe_player_on_map(rt, None, None, coord_mapper=mapper) is None
+
+
+def test_minimap_goto_cache_only_skips_pano_cache_and_waits_for_jump_prompt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """无 pano.png 时跳过 IslandPanoramaCache 实例；规划跳点在 `[␣]` 亮起前不盲按 Space，亮起后执行定时起跳且防连按。"""
+    import maapetit.agent.action.minimap_goto as mg_mod
+    from maapetit.agent.navigation.weighted_grid import WeightedPath, WeightedWaypoint
+
+    cache_root = tmp_path / "cache"
+    store = IslandCacheStore(cache_root / "islands")
+    island_id = "cache_step_jump"
+    cost = np.ones((16, 16), dtype=np.float32)
+    jump = np.zeros((16, 16), dtype=np.uint8)
+    tcode = np.full((16, 16), TERRAIN_FLAT, dtype=np.uint8)
+    grid = WeightedTraversableGrid(cost=cost, jump_mask=jump, terrain_code=tcode, resolution_px=32, pano_w=512, pano_h=512)
+    meta = {
+        "island_id": island_id,
+        "planet_name": "零全景台阶星",
+        "flat_rectified": True,
+        "pano_w": 512,
+        "pano_h": 512,
+        "tile_px": 32.0,
+        "grid_resolution_px": 32,
+        "world_grid": {"gx_min": 320, "gz_min": 128, "width": 16, "height": 16, "meters_per_cell": 0.6},
+    }
+    store.save_meta(island_id, meta)
+    store.save_grid(island_id, grid)
+    store.save_objects(island_id, MapObjectResult())
+
+    # 强制确认零全景模式绝不构建 IslandPanoramaCache
+    def _forbid_pano_cache(*_a: object, **_kw: object) -> object:
+        raise AssertionError("cache-only mode must not instantiate IslandPanoramaCache")
+
+    monkeypatch.setattr(mg_mod, "_build_in_memory_pano_cache", _forbid_pano_cache)
+    monkeypatch.setattr(
+        mg_mod,
+        "_locate_player_anchor",
+        lambda *a, **kw: SimpleNamespace(x=80.0, y=80.0, yaw_deg=90.0, yaw_known=True, confidence=0.95),
+    )
+    monkeypatch.setattr(mg_mod, "pitch_to_top_down", lambda *a, **kw: None)
+    # 规划一条包含显式跳跃路点的短路径
+    monkeypatch.setattr(
+        mg_mod,
+        "weighted_astar_plan",
+        lambda *_a, **_kw: WeightedPath(
+            waypoints=(
+                WeightedWaypoint(80.0, 80.0, False),
+                WeightedWaypoint(110.0, 80.0, True),
+                WeightedWaypoint(200.0, 80.0, False),
+            ),
+            total_cost=120.0,
+            reachable=True,
+        ),
+    )
+
+    # 第 1~2 帧 `[␣]` 未亮（必须 0 次按跳！），第 3~4 帧 `[␣]` 持续亮起（只触发 1 次定时跨阶跳！）
+    prompt_seq = iter([False, False, True, True, False, False, False, False])
+    monkeypatch.setattr(mg_mod, "has_jump_prompt", lambda *_a, **_kw: next(prompt_seq, False))
+
+    jump_taps: list[str] = []
+    releases: list[int] = []
+    fake_frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+
+    class _FakeAdapter:
+        bindings = {"jump": "space"}
+
+        def _down(self, key: object) -> None:
+            jump_taps.append(f"down:{key}")
+
+        def _up(self, key: object) -> None:
+            jump_taps.append(f"up:{key}")
+
+    class _FakeDriver:
+        adapter = _FakeAdapter()
+        sprint_controller = SimpleNamespace(is_active=lambda _f: False)
+
+        def move(self, _f: float, _s: float) -> None:
+            pass
+
+        def turn(self, _dx: int, _dy: int = 0) -> None:
+            pass
+
+        def set_sprint(self, _w: bool, **_: object) -> None:
+            pass
+
+        def release_all(self) -> None:
+            releases.append(1)
+
+    class _FakeRuntime:
+        stopped = False
+
+        def log(self, _m: str, **_: object) -> None:
+            pass
+
+        def sleep(self, _s: float) -> None:
+            pass
+
+        def capture(self) -> np.ndarray:
+            return fake_frame
+
+    res = run_minimap_goto(
+        _FakeRuntime(),
+        island_id=island_id,
+        target_x=200.0,
+        target_y=80.0,
+        standby_sec=0.0,
+        cache_root=cache_root / "islands",
+        motion_driver=_FakeDriver(),
+        fixed_camera=True,
+        prefer_navmesh=False,
+    )
+    assert res.succeeded
+    # 必须恰好触发 1 次定时跳跃（down+up space），绝不在提示亮前盲按、也不在亮起两帧内连按
+    assert jump_taps.count("down:space") == 1
+    assert len(releases) >= 2
+
+
+def test_coastal_route_test_cache_only_without_pano(tmp_path: Path) -> None:
+    """巡海路线测试在无 60 步拼接 pano.png 时，直接基于缓存地形栅格合成预览底图并成功导出环岛路线。"""
+    from maapetit.agent.action.coastal_route_test import run_coastal_route_test
+
+    cache_root = tmp_path / "cache"
+    store = IslandCacheStore(cache_root / "islands")
+    island_id = "coastal_cache_only"
+    gh, gw = 32, 32
+    cost = np.full((gh, gw), np.inf, dtype=np.float32)
+    tcode = np.full((gh, gw), TERRAIN_WATER_DEEP, dtype=np.uint8)
+    cost[6:26, 6:26] = 1.0
+    tcode[6:26, 6:26] = TERRAIN_FLAT
+    grid = WeightedTraversableGrid(
+        cost=cost,
+        jump_mask=np.zeros((gh, gw), dtype=np.uint8),
+        terrain_code=tcode,
+        resolution_px=32,
+        pano_w=gw * 32,
+        pano_h=gh * 32,
+    )
+    meta = {
+        "island_id": island_id,
+        "planet_name": "零全景巡海星",
+        "flat_rectified": True,
+        "pano_w": gw * 32,
+        "pano_h": gh * 32,
+        "tile_px": 32.0,
+        "grid_resolution_px": 32,
+        "world_grid": {"gx_min": 320, "gz_min": 128, "width": gw, "height": gh, "meters_per_cell": 0.6},
+    }
+    store.save_meta(island_id, meta)
+    store.save_grid(island_id, grid)
+    assert store.load_pano(island_id) is None
+
+    rt = SimpleNamespace(stopped=False, log=lambda *_a, **_kw: None)
+    res = run_coastal_route_test(
+        rt,
+        island_id=island_id,
+        export_only=True,
+        cache_root=cache_root / "islands",
+    )
+    assert res.succeeded
+    assert res.waypoint_count >= 8
+    assert Path(res.route_image_path).is_file()
