@@ -20,7 +20,6 @@ from maapetit.agent.task_control import TaskStopped
 from ._pose_reprobe import (
     DetailedPanoLocate, _strip_player_mask, _tile_preproc, locate_player_on_pano_720p, locate_player_on_pano_detailed,
 )
-from .digital_twin import MotionEvent, MotionEventKind, NavigationDigitalTwin, TwinPositionFix
 from .island_cache import DEFAULT_CALIBRATION, dpp_source_of
 from .map_panorama import IslandPanoramaCache, MAP_ZOOM_IN_PT, MAP_ZOOM_OUT_PT
 from .map_session import MapViewSession, _settle_center_roi
@@ -28,14 +27,6 @@ from .metric_field import MetricField
 from .models import CoordinateMapper, GameWindowClosed
 from .odometry import VisualOdometry2D
 from .player_locator import build_spiral_offsets, compute_directed_swipes, locate_player_adaptive  # 兼容旧测试/外部 patch
-from .time_cost_planner import (
-    GridPoint,
-    KeyMask,
-    MotionModel,
-    MotionProfile,
-    TwinFrame,
-    bearing_deg as _twin_bearing_deg,
-)
 
 # 与 `island_cache.DEFAULT_CALIBRATION` 同源，避免又一份 0.046 常量分叉。
 _DPP_DEFAULT: float = float(DEFAULT_CALIBRATION["deg_per_mouse_px"])
@@ -203,22 +194,12 @@ class PoseEstimator2D:
         metric: MetricField | None = None,
         yaw_known: bool = False,
         coord_mapper: CoordinateMapper | None = None,
-        digital_twin: NavigationDigitalTwin | None = None,
-        twin_origin_px: tuple[float, float] = (0.0, 0.0),
-        twin_px_per_cell: float | None = None,
     ) -> None:
         self.config = config if config is not None else PoseConfig()
         # 度规场是「物理等距空间 ↔ 图面像素」的唯一权威：标定得到的东西向速度是度规基准（sx≡1），南北向图面速度比落到 sy。
         self.field = metric if metric is not None else MetricField(1.0, float(self.config.y_speed_scale))
         self.odometry, self._clock = odometry, clock_fn
         self._coord_mapper: CoordinateMapper | None = coord_mapper
-        self._digital_twin: NavigationDigitalTwin | None = None
-        self._twin_origin_px: tuple[float, float] = (float(twin_origin_px[0]), float(twin_origin_px[1]))
-        self._twin_px_per_cell: float = float(self.config.tile_px if twin_px_per_cell is None else twin_px_per_cell)
-        self._twin_clock_origin_sec: float = float(self._clock())
-        self._twin_mono_origin_ms: int = 0
-        self._twin_last_mono_ms: int = 0
-        self._last_twin_frame: TwinFrame | None = None
         self.x, self.y, self.yaw_deg = float(x), float(y), _wrap_deg(yaw_deg)
         self.z: float | None = None
         self.z_source: str = "none"
@@ -244,182 +225,7 @@ class PoseEstimator2D:
         self._last_reprobe_attempt_at: float | None = None
         self._reset_online_accumulators()
         self._reset_vo_window()
-        if digital_twin is not None:
-            self.attach_digital_twin(
-                digital_twin,
-                origin_px=twin_origin_px,
-                px_per_cell=twin_px_per_cell,
-            )
         self._refresh_xyz()
-
-    @property
-    def digital_twin(self) -> NavigationDigitalTwin | None:
-        return self._digital_twin
-
-    @property
-    def last_twin_frame(self) -> TwinFrame | None:
-        return self._last_twin_frame
-
-    def attach_digital_twin(
-        self,
-        twin: NavigationDigitalTwin | None,
-        *,
-        origin_px: tuple[float, float] = (0.0, 0.0),
-        px_per_cell: float | None = None,
-        sync_yaw_from_twin: bool = True,
-    ) -> None:
-        """挂载或卸载可选历史回溯数字孪生通道（卸载后完全回退原有运动学/VO 行为）。
-
-        挂载且 `sync_yaw_from_twin=True` 时，以数字孪生 `camera_yaw_deg` 同步估计器相机航向，
-        避免双通道初始朝向分叉导致滞后重放偏航。
-        """
-        self._digital_twin = twin
-        self._twin_origin_px = (float(origin_px[0]), float(origin_px[1]))
-        scale = float(self.config.tile_px if px_per_cell is None else px_per_cell)
-        if not math.isfinite(scale) or scale <= 0.0:
-            raise ValueError(f"twin_px_per_cell must be positive finite, got {scale!r}")
-        self._twin_px_per_cell = scale
-        if twin is None:
-            self._last_twin_frame = None
-            return
-        self._twin_clock_origin_sec = float(self._clock())
-        cur = twin.current
-        self._twin_mono_origin_ms = int(cur.mono_ms)
-        self._twin_last_mono_ms = int(cur.mono_ms)
-        self._last_twin_frame = cur
-        if sync_yaw_from_twin and cur.north_trusted and math.isfinite(cur.state.camera_yaw_deg):
-            self.yaw_deg = _wrap_deg(cur.state.camera_yaw_deg)
-            if cur.body_known:
-                self.yaw_known = True
-
-    def _sec_to_twin_ms(self, sec: float) -> int:
-        return self._twin_mono_origin_ms + int(round((float(sec) - self._twin_clock_origin_sec) * 1000.0))
-
-    def _pano_to_twin_grid(self, px: float, py: float) -> GridPoint:
-        ox, oy = self._twin_origin_px
-        inv = 1.0 / self._twin_px_per_cell
-        return GridPoint(col=(float(px) - ox) * inv, row=(float(py) - oy) * inv)
-
-    def _twin_grid_to_pano(self, col: float, row: float) -> tuple[float, float]:
-        ox, oy = self._twin_origin_px
-        return (ox + float(col) * self._twin_px_per_cell, oy + float(row) * self._twin_px_per_cell)
-
-    @staticmethod
-    def _move_vector_to_dir_keys(move_forward: float, move_right: float) -> KeyMask:
-        rel_deg = _twin_bearing_deg(move_right, -move_forward)
-        sector = int(round(rel_deg / 45.0)) % 8
-        table: tuple[KeyMask, ...] = (
-            KeyMask.W,
-            KeyMask.W | KeyMask.D,
-            KeyMask.D,
-            KeyMask.S | KeyMask.D,
-            KeyMask.S,
-            KeyMask.S | KeyMask.A,
-            KeyMask.A,
-            KeyMask.W | KeyMask.A,
-        )
-        return table[sector]
-
-    def _record_twin_motion(
-        self,
-        dt_s: float,
-        *,
-        move_forward: float,
-        move_right: float,
-        sprinting: bool,
-        mdx: float,
-        now_sec: float | None,
-    ) -> None:
-        twin = self._digital_twin
-        if twin is None:
-            return
-        cur = twin.current
-        ref_sec = float(self._clock() if now_sec is None else now_sec)
-        prev_ms = max(self._twin_last_mono_ms, cur.mono_ms)
-        clock_ms = self._sec_to_twin_ms(ref_sec)
-        dt_ms = max(0, int(round(dt_s * 1000.0)))
-        # 兼容两种调用节拍：
-        # 1) 动作完成后记账（外部时钟已推进 >= dt_ms）：区间落在 [clock_ms - dt_ms, clock_ms]；
-        # 2) 动作前预推进或静止时钟模拟（clock_ms < prev_ms + dt_ms）：区间落在 [max(prev_ms, clock_ms), +dt_ms]。
-        if dt_ms > 0 and clock_ms >= prev_ms + dt_ms:
-            t1_ms = clock_ms
-            t0_ms = t1_ms - dt_ms
-        else:
-            t0_ms = max(prev_ms, clock_ms)
-            t1_ms = t0_ms + dt_ms
-
-        if abs(mdx) > 1e-6 and cur.state.active_keys == KeyMask.NONE:
-            dx_int = int(round(mdx))
-            if dx_int != 0:
-                cur = twin.apply(
-                    MotionEvent(seq=cur.seq + 1, mono_ms=t0_ms, kind=MotionEventKind.CAMERA_DX, dx=dx_int)
-                )
-
-        mag = math.hypot(move_forward, move_right)
-        if mag > 0.05 and dt_ms > 0 and cur.position_valid and cur.body_known and cur.north_trusted:
-            dir_keys = self._move_vector_to_dir_keys(move_forward, move_right)
-            move_keys = dir_keys | (KeyMask.SHIFT if sprinting else KeyMask.NONE)
-            target_yaw = MotionModel.heading(dir_keys, cur.state.camera_yaw_deg)
-            diff_deg = abs(_angle_diff_deg(cur.state.body_yaw_deg, target_yaw))
-            can_start = diff_deg <= MotionProfile.TURN_TOLERANCE_DEG
-            if not can_start and MotionModel.is_pulse_angle(diff_deg) and cur.state.active_keys == KeyMask.NONE:
-                pulse_ms = int(round(twin.model.profile.pulse_ms))
-                cur = twin.apply(
-                    MotionEvent(
-                        seq=cur.seq + 1,
-                        mono_ms=t0_ms,
-                        kind=MotionEventKind.TURN_PULSE,
-                        keys=dir_keys,
-                        pulse_ms=pulse_ms,
-                    )
-                )
-                can_start = True
-            elif not can_start and not sprinting:
-                # 步行 90°/180° 支持直接转向起步；非标定任意自由角度仅推进时钟不发非法方向键。
-                can_start = (
-                    abs(diff_deg - 90.0) <= MotionProfile.TURN_TOLERANCE_DEG
-                    or abs(diff_deg - 180.0) <= MotionProfile.TURN_TOLERANCE_DEG
-                )
-            if can_start:
-                cur = twin.apply(
-                    MotionEvent(seq=cur.seq + 1, mono_ms=t0_ms, kind=MotionEventKind.DOWN, keys=move_keys)
-                )
-                cur = twin.apply(
-                    MotionEvent(seq=cur.seq + 1, mono_ms=t1_ms, kind=MotionEventKind.UP, keys=move_keys)
-                )
-            else:
-                cur = twin.apply(MotionEvent(seq=cur.seq + 1, mono_ms=t1_ms, kind=MotionEventKind.TICK))
-        elif dt_ms > 0:
-            cur = twin.apply(MotionEvent(seq=cur.seq + 1, mono_ms=t1_ms, kind=MotionEventKind.TICK))
-
-        self._twin_last_mono_ms = max(self._twin_last_mono_ms, cur.mono_ms)
-        self._last_twin_frame = cur
-
-    def observe_waterline(
-        self,
-        normal_x: float,
-        normal_y: float,
-        *,
-        now_sec: float | None = None,
-    ) -> PoseEstimate:
-        """观测海岸水线法向 `(normal_x, normal_y)`：仅压缩垂直岸线方向漂移，保留沿海岸切向漂移。"""
-        if not (math.isfinite(normal_x) and math.isfinite(normal_y)) or (abs(normal_x) < 1e-9 and abs(normal_y) < 1e-9):
-            raise ValueError(f"Waterline normal must be finite and non-zero, got ({normal_x!r}, {normal_y!r})")
-        twin = self._digital_twin
-        if twin is not None:
-            ref_sec = float(self._clock() if now_sec is None else now_sec)
-            ts_ms = max(self._twin_last_mono_ms, twin.current.mono_ms, self._sec_to_twin_ms(ref_sec))
-            frame = twin.observe_waterline(normal_x, normal_y, mono_ms=ts_ms)
-            self._twin_last_mono_ms = max(self._twin_last_mono_ms, frame.mono_ms)
-            self._last_twin_frame = frame
-            compressed_px = frame.state.estimated_drift_cells * self._twin_px_per_cell
-            self.sigma_xy = max(float(self.config.sigma_xy_floor), min(self.sigma_xy, compressed_px))
-        else:
-            # 未挂载数字孪生时退化为各向同性正交约束的 1/sqrt(2) 切向残余上界。
-            self.sigma_xy = max(float(self.config.sigma_xy_floor), self.sigma_xy / math.sqrt(2.0))
-        self.source = "waterline"
-        self._refresh_xyz()
-        return self.snapshot()
 
     def set_coordinate_mapper(self, coord_mapper: CoordinateMapper | None) -> None:
         """注入或替换坐标映射器，并立即刷新当前位姿对应的 `(x, y, z)` 与格坐标。"""
@@ -553,15 +359,6 @@ class PoseEstimator2D:
         if abs(mdx) > 1e-6:
             self._net_mouse_dx += mdx
             self._abs_mouse_dx += abs(mdx)
-        if self._digital_twin is not None:
-            self._record_twin_motion(
-                dt_s,
-                move_forward=fwd,
-                move_right=rgt,
-                sprinting=sprinting,
-                mdx=mdx,
-                now_sec=now_sec,
-            )
         self._refresh_xyz()
         return (dx, dy, dyaw)
 
@@ -780,12 +577,6 @@ class PoseEstimator2D:
         self, x: float, y: float, yaw_deg: float, *, allow_online_cal: bool = True, now_sec: float | None = None,
         sigma_yaw_override: float | None = None, yaw_known: bool = True, preserve_camera_yaw: bool = False,
         calibration_mode: str = "",
-        captured_at: float | None = None,
-        captured_ms: int | None = None,
-        error_cells: float = 0.25,
-        layer: int | None = None,
-        elevation_m: float | None = None,
-        evidence_id: str = "map_anchor",
     ) -> PoseEstimate:
         """`M` 图硬锚定：解耦「角色身向(橙箭头)」与「相机航向」，原地转镜后绝不拿旧橙箭头覆盖镜头朝向。"""
         nx, ny, nyaw = float(x), float(y), _wrap_deg(yaw_deg)
@@ -794,129 +585,66 @@ class PoseEstimator2D:
         self.last_online_cal_updated = False
         self.last_speed_cal_updated = False
 
-        twin = self._digital_twin
-        has_lag_ts = twin is not None and (captured_ms is not None or captured_at is not None)
-        fix_ms: int | None = None
-        is_lagged_fix = False
-        if twin is not None:
-            fix_ms = (
-                int(captured_ms)
-                if captured_ms is not None
-                else (self._sec_to_twin_ms(captured_at) if captured_at is not None else twin.current.mono_ms)
-            )
-            is_lagged_fix = has_lag_ts and fix_ms < twin.current.mono_ms
-
-        replayed_sigma_xy: float | None = None
-        if twin is not None and is_lagged_fix and fix_ms is not None:
-            # 滞后锚定必须先回溯重放至当前时刻，且跳过基于“截至当前总行程”的在线标定与航向反推，
-            # 避免拿滞后时刻旧坐标除以总命令位移污染 v_walk_px_s / yaw_deg。
-            fix = TwinPositionFix(
-                map_key=twin.grid.metadata.key,
-                point=self._pano_to_twin_grid(nx, ny),
-                layer=layer,
-                elevation_m=elevation_m,
-                body_yaw_deg=nyaw if yaw_known and not preserve_camera_yaw else None,
-                error_cells=max(0.0, float(error_cells)),
-                score=1.0,
-                captured_ms=fix_ms,
-                evidence_id=str(evidence_id or "map_anchor"),
-            )
-            corrected = twin.correct(fix)
-            self._last_twin_frame = corrected
-            self._twin_last_mono_ms = max(self._twin_last_mono_ms, corrected.mono_ms)
-            nx, ny = self._twin_grid_to_pano(corrected.state.col, corrected.state.row)
-            replayed_sigma_xy = max(
-                float(self.config.sigma_xy_floor),
-                float(corrected.state.estimated_drift_cells) * self._twin_px_per_cell,
-            )
-            if preserve_camera_yaw:
-                nyaw = self.yaw_deg
-                eff_sy = max(float(self.config.sigma_yaw_init), min(float(self.sigma_yaw), 14.0)) if eff_sy is None else eff_sy
-            elif corrected.north_trusted and math.isfinite(corrected.state.camera_yaw_deg):
-                nyaw = _wrap_deg(corrected.state.camera_yaw_deg)
+        if preserve_camera_yaw:
+            # 调用方刚执行过纯原地转镜/砍树对准，橙箭头仍为旧身向：仅校正位置 (x,y)，保留当前相机航向。
+            nyaw, skip_cal = self.yaw_deg, True
+            eff_sy = max(float(self.config.sigma_yaw_init), min(float(self.sigma_yaw), 14.0)) if eff_sy is None else eff_sy
+        elif (
+            yaw_known and self.trees_since_anchor == 0 and abs(self._post_walk_dyaw_deg) >= 12.0
+            and self._walk_after_turn_px <= 1e-6
+            and abs(_angle_diff_deg(nyaw, self.yaw_deg)) > abs(_angle_diff_deg(_wrap_deg(nyaw + self._post_walk_dyaw_deg), self.yaw_deg)) + 10.0
+        ):
+            # 直行停步后纯原地转镜（未再按 W）立即开图：橙箭头仍是停步前身向，叠加纯转镜增量还原真实相机航向！
+            nyaw = _wrap_deg(nyaw + self._post_walk_dyaw_deg)
             skip_cal = True
-        else:
-            if preserve_camera_yaw:
-                # 调用方刚执行过纯原地转镜/砍树对准，橙箭头仍为旧身向：仅校正位置 (x,y)，保留当前相机航向。
-                nyaw, skip_cal = self.yaw_deg, True
-                eff_sy = max(float(self.config.sigma_yaw_init), min(float(self.sigma_yaw), 14.0)) if eff_sy is None else eff_sy
-            elif (
-                yaw_known and self.trees_since_anchor == 0 and abs(self._post_walk_dyaw_deg) >= 12.0
-                and self._walk_after_turn_px <= 1e-6
-                and abs(_angle_diff_deg(nyaw, self.yaw_deg)) > abs(_angle_diff_deg(_wrap_deg(nyaw + self._post_walk_dyaw_deg), self.yaw_deg)) + 10.0
-            ):
-                # 直行停步后纯原地转镜（未再按 W）立即开图：橙箭头仍是停步前身向，叠加纯转镜增量还原真实相机航向！
-                nyaw = _wrap_deg(nyaw + self._post_walk_dyaw_deg)
-                skip_cal = True
-                eff_sy = max(float(self.config.sigma_yaw_init), 8.0) if eff_sy is None else eff_sy
-            can_infer = (
-                (not preserve_camera_yaw) and self._anchor_xy is not None and (not self._had_stall)
-                and self.trees_since_anchor == 0 and (self._walk_sec + self._sprint_sec) >= 0.30 and self._cmd_path_len >= 6.0
-                and (self._cmd_fwd_len / max(1e-6, self._cmd_path_len)) >= 0.85
-                and (math.hypot(self._cmd_dx, self._cmd_dy) / self._cmd_path_len) >= 0.88 and self._walk_after_turn_px <= 6.0
-                and abs(self._walk_dyaw_deg) <= 95.0 and abs(self._post_walk_dyaw_deg) <= 95.0
-            )
-            if can_infer:
-                assert self._anchor_xy is not None
-                ax, ay = self._anchor_xy
-                real_dx, real_dy = nx - ax, ny - ay
-                mx, my = ax + 0.5 * real_dx, ay + 0.5 * real_dy
-                # 先还原到等距空间再求方位角：否则底图纵横比/剪切会被当成相机偏航写回 yaw_deg，形成斜向起步偏移的正反馈环。
-                real_de, real_dn = self.field.to_metric(mx, my, real_dx, real_dy)
-                real_net = math.hypot(real_de, real_dn)
-                if real_net >= 10.0:
-                    real_brg = _wrap_deg(math.degrees(math.atan2(real_de, real_dn)))
-                    inferred = _wrap_deg(real_brg + 0.5 * self._walk_dyaw_deg + self._post_walk_dyaw_deg)
-                    if not yaw_known:
-                        pred_de, pred_dn = self.field.to_metric(mx, my, self._cmd_dx, self._cmd_dy)
-                        pred_net = math.hypot(pred_de, pred_dn)
-                        pred_brg = _wrap_deg(math.degrees(math.atan2(pred_de, pred_dn))) if pred_net > 1e-6 else self.yaw_deg
-                        if self.sigma_yaw >= 18.0:
-                            # 起步真实航向未知（如 heading_probe）：直接采信无障直走位移方向。
-                            nyaw, self.last_yaw_inferred = inferred, True
-                            base_sy = float(self.config.sigma_yaw_init if eff_sy is None else eff_sy)
-                            eff_sy = min(base_sy, 10.0)
-                        elif pred_net > 1e-6 and real_net >= 0.78 * pred_net and abs(_angle_diff_deg(pred_brg, real_brg)) <= 28.0:
-                            # 航向已标定且本段无侧滑：仅做 0.5 柔化微调，消除累积转镜漂移。
-                            nyaw = _wrap_deg(self.yaw_deg + 0.5 * _angle_diff_deg(self.yaw_deg, inferred))
-                            self.last_yaw_inferred = True
-                            eff_sy = min(float(self.sigma_yaw), 10.0) if eff_sy is None else min(float(eff_sy), 10.0)
-                        else:
-                            # 航向已标定但真实位移偏角 >28° 或显著缩短：判定沿崖/墙/家具侧滑，严禁拿侧滑方向污染相机航向！
-                            nyaw, skip_cal = self.yaw_deg, True
-                            eff_sy = max(float(self.config.sigma_yaw_init), min(float(self.sigma_yaw), 14.0))
-                    elif (
-                        real_net >= 18.0 and abs(self._walk_dyaw_deg) <= 45.0 and abs(self._post_walk_dyaw_deg) <= 8.0
-                        and abs(_angle_diff_deg(nyaw, inferred)) >= 55.0
-                    ):
-                        nyaw, self.last_yaw_inferred, eff_sy, skip_cal = inferred, True, 12.0, True
-            if allow_online_cal and not skip_cal:
-                self._update_online_calibration(nx, ny, nyaw)
-            if twin is not None and fix_ms is not None:
-                fix = TwinPositionFix(
-                    map_key=twin.grid.metadata.key,
-                    point=self._pano_to_twin_grid(nx, ny),
-                    layer=layer,
-                    elevation_m=elevation_m,
-                    body_yaw_deg=nyaw if (yaw_known or self.last_yaw_inferred) and not preserve_camera_yaw else None,
-                    error_cells=max(0.0, float(error_cells)),
-                    score=1.0,
-                    captured_ms=fix_ms,
-                    evidence_id=str(evidence_id or "map_anchor"),
-                )
-                corrected = twin.correct(fix)
-                self._last_twin_frame = corrected
-                self._twin_last_mono_ms = max(self._twin_last_mono_ms, corrected.mono_ms)
-                if has_lag_ts:
-                    nx, ny = self._twin_grid_to_pano(corrected.state.col, corrected.state.row)
-                    replayed_sigma_xy = max(
-                        float(self.config.sigma_xy_floor),
-                        float(corrected.state.estimated_drift_cells) * self._twin_px_per_cell,
-                    )
+            eff_sy = max(float(self.config.sigma_yaw_init), 8.0) if eff_sy is None else eff_sy
+        can_infer = (
+            (not preserve_camera_yaw) and self._anchor_xy is not None and (not self._had_stall)
+            and self.trees_since_anchor == 0 and (self._walk_sec + self._sprint_sec) >= 0.30 and self._cmd_path_len >= 6.0
+            and (self._cmd_fwd_len / max(1e-6, self._cmd_path_len)) >= 0.85
+            and (math.hypot(self._cmd_dx, self._cmd_dy) / self._cmd_path_len) >= 0.88 and self._walk_after_turn_px <= 6.0
+            and abs(self._walk_dyaw_deg) <= 95.0 and abs(self._post_walk_dyaw_deg) <= 95.0
+        )
+        if can_infer:
+            assert self._anchor_xy is not None
+            ax, ay = self._anchor_xy
+            real_dx, real_dy = nx - ax, ny - ay
+            mx, my = ax + 0.5 * real_dx, ay + 0.5 * real_dy
+            # 先还原到等距空间再求方位角：否则底图纵横比/剪切会被当成相机偏航写回 yaw_deg，形成斜向起步偏移的正反馈环。
+            real_de, real_dn = self.field.to_metric(mx, my, real_dx, real_dy)
+            real_net = math.hypot(real_de, real_dn)
+            if real_net >= 10.0:
+                real_brg = _wrap_deg(math.degrees(math.atan2(real_de, real_dn)))
+                inferred = _wrap_deg(real_brg + 0.5 * self._walk_dyaw_deg + self._post_walk_dyaw_deg)
+                if not yaw_known:
+                    pred_de, pred_dn = self.field.to_metric(mx, my, self._cmd_dx, self._cmd_dy)
+                    pred_net = math.hypot(pred_de, pred_dn)
+                    pred_brg = _wrap_deg(math.degrees(math.atan2(pred_de, pred_dn))) if pred_net > 1e-6 else self.yaw_deg
+                    if self.sigma_yaw >= 18.0:
+                        # 起步真实航向未知（如 heading_probe）：直接采信无障直走位移方向。
+                        nyaw, self.last_yaw_inferred = inferred, True
+                        base_sy = float(self.config.sigma_yaw_init if eff_sy is None else eff_sy)
+                        eff_sy = min(base_sy, 10.0)
+                    elif pred_net > 1e-6 and real_net >= 0.78 * pred_net and abs(_angle_diff_deg(pred_brg, real_brg)) <= 28.0:
+                        # 航向已标定且本段无侧滑：仅做 0.5 柔化微调，消除累积转镜漂移。
+                        nyaw = _wrap_deg(self.yaw_deg + 0.5 * _angle_diff_deg(self.yaw_deg, inferred))
+                        self.last_yaw_inferred = True
+                        eff_sy = min(float(self.sigma_yaw), 10.0) if eff_sy is None else min(float(eff_sy), 10.0)
+                    else:
+                        # 航向已标定但真实位移偏角 >28° 或显著缩短：判定沿崖/墙/家具侧滑，严禁拿侧滑方向污染相机航向！
+                        nyaw, skip_cal = self.yaw_deg, True
+                        eff_sy = max(float(self.config.sigma_yaw_init), min(float(self.sigma_yaw), 14.0))
+                elif (
+                    real_net >= 18.0 and abs(self._walk_dyaw_deg) <= 45.0 and abs(self._post_walk_dyaw_deg) <= 8.0
+                    and abs(_angle_diff_deg(nyaw, inferred)) >= 55.0
+                ):
+                    nyaw, self.last_yaw_inferred, eff_sy, skip_cal = inferred, True, 12.0, True
+        if allow_online_cal and not skip_cal:
+            self._update_online_calibration(nx, ny, nyaw)
         self.x, self.y, self.yaw_deg = nx, ny, nyaw
         if yaw_known or self.last_yaw_inferred:
             self.yaw_known = True
-        self.sigma_xy = float(self.config.sigma_xy_init) if replayed_sigma_xy is None else replayed_sigma_xy
+        self.sigma_xy = float(self.config.sigma_xy_init)
         self.sigma_yaw = float(self.config.sigma_yaw_init if eff_sy is None else max(self.config.sigma_yaw_floor, eff_sy))
         self.confidence, self.source, self.trees_since_anchor = 1.0, "map_anchor", 0
         if calibration_mode:

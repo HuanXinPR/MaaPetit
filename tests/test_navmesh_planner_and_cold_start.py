@@ -793,7 +793,7 @@ def test_local_occluded_north_orange_arrow_detected_with_discrete_rect_fill() ->
 
 def test_continuous_vector_modulator_360_accuracy_and_capture_jitter_compensation() -> None:
     """Shift-Left 回归测试：主轴长按 ΔΣ 调制器须全 360° 保持高精度，并在 240ms 截屏抖动下零航向偏漂。"""
-    from maapetit.agent.navigation.time_cost_planner import ContinuousVectorModulator, DeadReckoningKinematics
+    from maapetit.agent.navigation.motion_kinematics import ContinuousVectorModulator, DeadReckoningKinematics
 
     # 1. 全 360° 任意角平均合成方向与有效速度系数检验
     for deg in range(-180, 180, 7):

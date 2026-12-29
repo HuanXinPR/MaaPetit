@@ -73,7 +73,7 @@ from maapetit.agent.navigation.terrain_cost import (
     TERRAIN_WATER_DEEP,
     _apply_hazard_soft_buffer,
 )
-from maapetit.agent.navigation.time_cost_planner import (
+from maapetit.agent.navigation.motion_kinematics import (
     ContinuousVectorModulator,
     DeadReckoningKinematics,
     MotionProfile,
