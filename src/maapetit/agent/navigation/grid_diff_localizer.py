@@ -1074,9 +1074,9 @@ def _estimate_coarse_prior_from_min_zoom(
     fh, fw = int(min_zoom_bgr.shape[0]), int(min_zoom_bgr.shape[1])
     gh, gw = int(gt_land_1x.shape[0]), int(gt_land_1x.shape[1])
     hs = max(0.35, min(1.5, float(horizontal_scale)))
-    # 避开顶部 3D 球面弯曲天海弧线（y < 0.20 会被误认成北海岸导致 -36 格系统偏置）与底部友邻栏
+    # 避开顶部 3D 球面弯曲天海弧线（y < 0.16）与底部友邻栏（y > 0.68）
     x0, x1 = int(round(fw * 0.12)), int(round(fw * 0.90))
-    y0, y1 = int(round(fh * 0.20)), int(round(fh * 0.65))
+    y0, y1 = int(round(fh * 0.16)), int(round(fh * 0.68))
     if x1 <= x0 + 64 or y1 <= y0 + 64:
         return None
     crop = min_zoom_bgr[y0:y1, x0:x1]
@@ -1095,7 +1095,8 @@ def _estimate_coarse_prior_from_min_zoom(
 
     pad = 64
     ref = cv2.copyMakeBorder(gt_land_1x, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=(0.0,))
-    for px_per_cell_x720 in (7.8, 8.4, 9.0, 9.6):
+    # 覆盖国服 zoom=min 实测水平尺度（~10.56 px/cell，16.2 / 0.895 / 1.714）及宽屏/不同缩放档浮动范围。
+    for px_per_cell_x720 in (8.4, 9.2, 10.0, 10.8, 11.6):
         ppc_x = px_per_cell_x720 * scale_y_base * hs
         ppc_y = px_per_cell_x720 * scale_y_base * 0.895
         tw = max(16, int(round(crop.shape[1] / ppc_x)))
@@ -1112,19 +1113,19 @@ def _estimate_coarse_prior_from_min_zoom(
         _, peak, _, loc = cv2.minMaxLoc(comb)
         if not math.isfinite(peak):
             continue
-        # 抑制主峰 ±14 格邻域后读取真实次峰，拒绝平坦重名区
+        # 100×40 格广角模板的自相关主峰宽约 ±20 格：抑制主峰肩部后读取真实次峰，防止中心岛屿被主峰肩部误杀。
         supp = comb.copy()
         lx, ly = int(loc[0]), int(loc[1])
-        supp[max(0, ly - 14) : min(supp.shape[0], ly + 15), max(0, lx - 14) : min(supp.shape[1], lx + 15)] = -1.0
+        supp[max(0, ly - 20) : min(supp.shape[0], ly + 21), max(0, lx - 20) : min(supp.shape[1], lx + 21)] = -1.0
         _, sec, _, _ = cv2.minMaxLoc(supp)
         margin = float(peak) - (float(sec) if math.isfinite(sec) else 0.0)
-        if float(peak) > best_score:
+        if float(peak) >= 0.56 and margin >= 0.040 and float(peak) > best_score:
             best_score = float(peak)
             best_margin = margin
             u_est = float(lx - pad) + px_crop / ppc_x
             v_est = float(ly - pad) + py_crop / ppc_y
             best_pt = GridPoint(col=u_est, row=v_est)
-    if best_pt is None or best_score < 0.56 or best_margin < 0.045:
+    if best_pt is None or best_score < 0.56 or best_margin < 0.040:
         return None
     if not (-6.0 <= best_pt.col <= gw + 6.0 and -6.0 <= best_pt.row <= gh + 6.0):
         return None
@@ -2787,6 +2788,39 @@ class GridDiffCalibrator:
                                     )
                                     if pl_res2 is not None:
                                         pl_res = pl_res2
+                        # 热相位锁 3×3 邻块防解缠错块自愈护栏：
+                        # 若长距离盲走导致先验漂跨 16×16 区块边界（>8 格），用同帧 plain_bgr 仅校验周围 3×3 候选块（~2ms）；
+                        # 仅当邻块以高分(>=0.56)且显著次峰间隔(>=0.12)压倒性胜出时自动纠正错块，零额外开图、内陆平地零误切。
+                        chunk_wrap_healed = False
+                        if phase_mapper.elevation_provider is not None:
+                            local_bounds = MapSearchBounds(
+                                min_col=max(0.0, pl_res.point.col - 22.0),
+                                max_col=min(float(phase_mapper.world_grid.width - 1), pl_res.point.col + 22.0),
+                                min_row=max(0.0, pl_res.point.row - 22.0),
+                                max_row=min(float(phase_mapper.world_grid.height - 1), pl_res.point.row + 22.0),
+                            )
+                            local_chk = resolve_cold_start_phase_lock_without_atlas(
+                                frame,
+                                eff_grid_frame,
+                                eff_phase_anchor,
+                                world_grid=phase_mapper.world_grid,
+                                elevation_provider=phase_mapper.elevation_provider,
+                                row_offset_cells=eff_phase_row_offset,
+                                horizontal_scale=eff_hs,
+                                search_bounds=local_bounds,
+                            )
+                            if (
+                                local_chk is not None
+                                and local_chk.score >= 0.56
+                                and local_chk.second_peak_margin >= 0.12
+                                and math.hypot(
+                                    local_chk.point.col - pl_res.point.col,
+                                    local_chk.point.row - pl_res.point.row,
+                                )
+                                >= 8.0
+                            ):
+                                pl_res = local_chk
+                                chunk_wrap_healed = True
                         # 热相位锁陆地可站立硬护栏：若解缠坐标及其 ±1 格邻域全落入深海，说明先验已漂跨 16×16 区块，
                         # 禁止返回深海误坐标，直接转交零先验冷启动全局重新锁块！
                         hot_in_deep_sea = False
@@ -2820,6 +2854,7 @@ class GridDiffCalibrator:
                                     "used_perspective_grid": True,
                                     "error_cells": round(float(pl_res.error_cells), 3),
                                     "zero_atlas_phase_lock": True,
+                                    "chunk_wrap_healed": chunk_wrap_healed,
                                 },
                             )
                         pl_res = None
@@ -2848,6 +2883,21 @@ class GridDiffCalibrator:
                             min_zoom_frame=min_zoom_frame,
                             min_zoom_player_uv=min_zoom_player_uv,
                         )
+                        # 若平移里程计粗象限误剪掉了真实区块（如开图首步盲扫南/东），立即解除象限裁剪做全岛 8ms 枚举！
+                        if cold_res is None and cold_bounds is not None:
+                            cold_bounds = None
+                            cold_res = resolve_cold_start_phase_lock_without_atlas(
+                                frame,
+                                eff_grid_frame,
+                                eff_phase_anchor,
+                                world_grid=phase_mapper.world_grid,
+                                elevation_provider=phase_mapper.elevation_provider,
+                                row_offset_cells=eff_phase_row_offset,
+                                horizontal_scale=eff_hs,
+                                search_bounds=None,
+                                min_zoom_frame=min_zoom_frame,
+                                min_zoom_player_uv=min_zoom_player_uv,
+                            )
                         if (
                             cold_res is None
                             and plain_frame is None
@@ -2873,10 +2923,18 @@ class GridDiffCalibrator:
                                 win_han = cv2.createHanningWindow((x1_c - x0_c, y1_c - y0_c), cv2.CV_32F)
                                 extra_views: list[tuple[Frame, float, float]] = []
                                 cum_du, cum_dv = 0.0, 0.0
-                                for pan_act in ("left", "forward", "right", "backward"):
+                                # 沿南→西→北外扩搜索海岸/河道/悬崖地标（旧版四向绕小方框会回到原地，在岛屿中心永远碰不到海边）。
+                                for pan_act, pan_dur in (
+                                    ("backward", 0.34),
+                                    ("backward", 0.34),
+                                    ("left", 0.34),
+                                    ("left", 0.34),
+                                    ("forward", 0.42),
+                                    ("forward", 0.42),
+                                ):
                                     if getattr(runtime, "stopped", False):
                                         break
-                                    runtime.hold_key(pan_act, 0.24)
+                                    runtime.hold_key(pan_act, pan_dur)
                                     sleep_fn = getattr(runtime, "sleep", None)
                                     if callable(sleep_fn):
                                         sleep_fn(0.18)
@@ -2886,7 +2944,7 @@ class GridDiffCalibrator:
                                     cur_g = cv2.cvtColor(fr_sh[y0_c:y1_c, x0_c:x1_c], cv2.COLOR_BGR2GRAY).astype(np.float32)
                                     (dx_p, dy_p), resp_p = cv2.phaseCorrelate(prev_g, cur_g, win_han)
                                     prev_g = cur_g
-                                    if resp_p < 0.08 or math.hypot(dx_p, dy_p) < 8.0:
+                                    if resp_p < 0.06 or math.hypot(dx_p, dy_p) < 6.0:
                                         continue
                                     # 背景图像移动 (dx_p, dy_p) 意味着视口中心在世界地图上反向移动 (-dx_p/ppc_x, -dy_p/ppc_y)
                                     cum_du -= float(dx_p) / ppc_x

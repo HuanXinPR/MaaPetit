@@ -771,6 +771,154 @@ class DeadReckoningKinematics:
             return (22.0 if is_bearing_trimmed else 20.0, 3.2)
         return (14.0, 2.2)
 
+    @staticmethod
+    def cn_turn_loss_seconds(turn_angle_deg: float, *, continuous: bool = False) -> float:
+        """国服 CN-0.2 实机标定的起步/连续转向等效时间损耗（秒）。
+
+        - 静止起步（`continuous=False`）：`0°..45°=0.070s`、`90°=0.260s`、`180°=0.170s` 线性分段插值；
+        - 连续不停顿切弦（`continuous=True`，路点间不抬键）：仅计入角色圆弧转向损耗（`<20°:0s`、`20°..65°:0.035s`、`65°..125°:0.065s`、`>125°:0.110s`）。
+        """
+        if not math.isfinite(turn_angle_deg):
+            return 0.0 if continuous else 0.070
+        abs_deg = abs(wrap_180(turn_angle_deg))
+        if continuous:
+            if abs_deg < 20.0:
+                return 0.0
+            if abs_deg < 65.0:
+                return 0.035
+            if abs_deg <= 125.0:
+                return 0.065
+            return 0.110
+        if abs_deg <= 45.0:
+            return 0.070
+        if abs_deg <= 90.0:
+            return 0.070 + ((abs_deg - 45.0) / 45.0) * (0.260 - 0.070)
+        return 0.260 + ((abs_deg - 90.0) / 90.0) * (0.170 - 0.260)
+
+    @classmethod
+    def compute_cn_chord_hold_s(
+        cls,
+        distance_m: float,
+        *,
+        speed_mps: float = MotionProfile.WALK_MPS_DEFAULT,
+        modulator_speed_factor: float = 1.0,
+        turn_angle_deg: float = 0.0,
+        continuous: bool = False,
+        min_hold_s: float = 0.060,
+    ) -> float:
+        """计算国服任意连续角度弦段的精确按键持续时长（秒）。"""
+        if not math.isfinite(distance_m) or distance_m <= 0.0:
+            return 0.0
+        eff_v = max(0.5, float(speed_mps)) * _clamp(float(modulator_speed_factor), 0.70, 1.0)
+        loss_s = cls.cn_turn_loss_seconds(turn_angle_deg, continuous=continuous)
+        return max(float(min_hold_s), (float(distance_m) / eff_v) + loss_s)
+
+    @classmethod
+    def estimate_cn_chord_meters(
+        cls,
+        elapsed_s: float,
+        *,
+        speed_mps: float = MotionProfile.WALK_MPS_DEFAULT,
+        modulator_speed_factor: float = 1.0,
+        turn_angle_deg: float = 0.0,
+        continuous: bool = False,
+    ) -> float:
+        """按实耗按键时长反算弦段已推进的物理距离（米），用于中途撞墙中断时无损记账。"""
+        if not math.isfinite(elapsed_s) or elapsed_s <= 0.0:
+            return 0.0
+        loss_s = cls.cn_turn_loss_seconds(turn_angle_deg, continuous=continuous)
+        eff_t = max(0.0, float(elapsed_s) - loss_s)
+        eff_v = max(0.5, float(speed_mps)) * _clamp(float(modulator_speed_factor), 0.70, 1.0)
+        return eff_t * eff_v
+
+
+class ContinuousVectorModulator:
+    """一阶 ΔΣ 主轴长按连续角度 WASD 调制器（对齐 BPP `VectorMoveModulator` 并适配国服实测）。
+
+    核心原理：
+    - 固定视角下保持主轴按键全程不松（零抬键刹车滑行），仅按 40 ms 节拍调制垂直副轴；
+    - 副轴占空比采用 Unity 归一化对角输入精确解：`p = tanθ / (1/√2 + (1 - 1/√2) * tanθ)`；
+    - 结合国服 40 ms 输入平滑特性输出 `effective_speed_factor`，使任意 0°..360° 直弦兼具低航向误差与厘米级步距精度。
+    """
+
+    INV_SQRT2: float = 1.0 / math.sqrt(2.0)
+    TICK_SECONDS: float = 0.040
+    # 40 ms 调制下 Unity 角色转向平滑使实际合速度略高于瞬切理论下界 cos(22.5°)=0.9239（实测 ~0.966）。
+    SMOOTHING_RECOVERY: float = 0.55
+
+    def __init__(self, rel_yaw_deg: float) -> None:
+        self.rel_yaw_deg: float = wrap_180(float(rel_yaw_deg))
+        rad = math.radians(self.rel_yaw_deg)
+        uf = math.cos(rad)
+        ur = math.sin(rad)
+        abs_f, abs_r = abs(uf), abs(ur)
+        sign_f = 1.0 if uf >= 0.0 else -1.0
+        sign_r = 1.0 if ur >= 0.0 else -1.0
+
+        if abs_f >= abs_r:
+            self._major: tuple[float, float] = (sign_f, 0.0)
+            self._minor: tuple[float, float] = (0.0, sign_r)
+            tan_theta = abs_r / max(1e-9, abs_f)
+        else:
+            self._major = (0.0, sign_r)
+            self._minor = (sign_f, 0.0)
+            tan_theta = abs_f / max(1e-9, abs_r)
+
+        if tan_theta < 0.03:
+            self.duty: float = 0.0
+            self.ideal_speed_factor: float = 1.0
+            self.effective_speed_factor: float = 1.0
+        elif tan_theta > 0.96:
+            self.duty = 1.0
+            self.ideal_speed_factor = 1.0
+            self.effective_speed_factor = 1.0
+        else:
+            inv = self.INV_SQRT2
+            p = tan_theta / (inv + (1.0 - inv) * tan_theta)
+            self.duty = _clamp(p, 0.0, 1.0)
+            self.ideal_speed_factor = math.hypot((1.0 - self.duty) + self.duty * inv, self.duty * inv)
+            self.effective_speed_factor = 1.0 - (1.0 - self.SMOOTHING_RECOVERY) * (1.0 - self.ideal_speed_factor)
+        # 时间加权副轴赤字（单位：秒）：即使中途被 200~300ms 截屏阻塞，后续拍也会自动偿还偏差保持净占空比恒定。
+        self._acc_s: float = 0.0
+        self._last_minor_on: bool = False
+        self._started: bool = False
+
+    @property
+    def is_modulated(self) -> bool:
+        """是否处于需要周期切换副轴的连续调制态（非纯正交/纯 45° 对角）。"""
+        return 0.0 < self.duty < 1.0
+
+    def reset(self) -> None:
+        self._acc_s = 0.0
+        self._last_minor_on = False
+        self._started = False
+
+    def tick(self, dt_s: float | None = None) -> tuple[float, float]:
+        """推进一拍调制状态，返回可直接送入 `driver.move(fwd, right)` 的按键分量。
+
+        传入 `dt_s`（距上一拍实际经过的秒数）时执行时间加权 ΔΣ 积分，彻底抵消截屏/调度抖动对平均航向的拉偏；
+        省略 `dt_s` 时按标称 `TICK_SECONDS`（40 ms）推进。
+        """
+        if self.duty <= 0.0:
+            self._last_minor_on = False
+            self._started = True
+            return self._major
+        if self.duty >= 1.0:
+            self._last_minor_on = True
+            self._started = True
+            return (self._major[0] + self._minor[0], self._major[1] + self._minor[1])
+        h = self.TICK_SECONDS
+        if self._started:
+            step = h if dt_s is None else max(0.0, float(dt_s))
+            self._acc_s += (self.duty - (1.0 if self._last_minor_on else 0.0)) * step
+            self._acc_s = _clamp(self._acc_s, -0.40, 0.40)
+        self._started = True
+        want_minor = self._acc_s >= (0.5 - self.duty) * h - 1e-12
+        self._last_minor_on = want_minor
+        if want_minor:
+            return (self._major[0] + self._minor[0], self._major[1] + self._minor[1])
+        return self._major
+
 
 class MotionModel:
     """tick 无关的累计位移运动学积分器（严格对齐 BPP `V2.Twin.MotionModel`）。"""
@@ -2544,6 +2692,7 @@ __all__ = [
     "AnchorPolicy",
     "BlockScope",
     "CellId",
+    "ContinuousVectorModulator",
     "DIRECTIONS_MASK",
     "DeadReckoningKinematics",
     "DriftBounds",

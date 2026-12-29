@@ -789,3 +789,278 @@ def test_local_occluded_north_orange_arrow_detected_with_discrete_rect_fill() ->
     arrow = _find_local_orange_arrow(img, (220, 146, 64, 16), 720.0 / 1080.0)
     assert arrow is not None
     assert arrow.mean_lab_a >= 142.0
+
+
+def test_continuous_vector_modulator_360_accuracy_and_capture_jitter_compensation() -> None:
+    """Shift-Left 回归测试：主轴长按 ΔΣ 调制器须全 360° 保持高精度，并在 240ms 截屏抖动下零航向偏漂。"""
+    from maapetit.agent.navigation.time_cost_planner import ContinuousVectorModulator, DeadReckoningKinematics
+
+    # 1. 全 360° 任意角平均合成方向与有效速度系数检验
+    for deg in range(-180, 180, 7):
+        mod = ContinuousVectorModulator(float(deg))
+        sum_f, sum_r = 0.0, 0.0
+        for _ in range(200):
+            kf, kr = mod.tick(0.040)
+            n = math.hypot(kf, kr)
+            assert n >= 0.99, "主轴必须全程保持按住，不得在调制中出现零输入空拍"
+            sum_f += kf / n
+            sum_r += kr / n
+        avg_ang = math.degrees(math.atan2(sum_r, sum_f))
+        err = abs(((avg_ang - float(deg) + 180.0) % 360.0) - 180.0)
+        assert err < 1.8, f"deg={deg} avg={avg_ang:.2f} err={err:.2f}"
+        assert 0.92 <= mod.ideal_speed_factor <= 1.0001
+        assert mod.ideal_speed_factor <= mod.effective_speed_factor <= 1.0001
+
+    # 2. 注入 240ms 截屏阻塞抖动：时间加权赤字积分必须自动偿还，保持 22.5° 航向误差 < 0.6°
+    mod22 = ContinuousVectorModulator(22.5)
+    t_f, t_r = 0.0, 0.0
+    dts = [0.240 if (i % 12 == 3) else 0.040 for i in range(120)]
+    prev_dt: float | None = None
+    for dt in dts:
+        kf, kr = mod22.tick(prev_dt)
+        n = math.hypot(kf, kr)
+        t_f += (kf / n) * dt
+        t_r += (kr / n) * dt
+        prev_dt = dt
+    jitter_ang = math.degrees(math.atan2(t_r, t_f))
+    assert abs(jitter_ang - 22.5) < 0.6, f"capture jitter shifted bearing to {jitter_ang:.2f}°"
+
+    # 3. CN-0.2 弦段时长与反算互逆，且连续切弦 90° 损耗显著小于静止重起 90°
+    loss_stop_90 = DeadReckoningKinematics.cn_turn_loss_seconds(90.0, continuous=False)
+    loss_cont_90 = DeadReckoningKinematics.cn_turn_loss_seconds(90.0, continuous=True)
+    assert loss_cont_90 < loss_stop_90 * 0.4
+    hold_s = DeadReckoningKinematics.compute_cn_chord_hold_s(
+        5.4, speed_mps=2.92, modulator_speed_factor=mod22.effective_speed_factor, turn_angle_deg=90.0, continuous=True,
+    )
+    est_m = DeadReckoningKinematics.estimate_cn_chord_meters(
+        hold_s, speed_mps=2.92, modulator_speed_factor=mod22.effective_speed_factor, turn_angle_deg=90.0, continuous=True,
+    )
+    assert abs(est_m - 5.4) < 1e-6
+
+
+def test_minimap_goto_low_density_long_multiturn_zero_midwalk_map_opens(tmp_path: Path, monkeypatch) -> None:
+    """Shift-Left 回归测试：20m 复杂绕墙路线在 low 档下必须实现 0 次中途开图（仅起点+可选末段精近）。"""
+    import maapetit.agent.action.minimap_goto as mg_mod
+
+    cache_root = tmp_path / "cache"
+    store = IslandCacheStore(cache_root / "islands")
+    island_id = "low_open_l_route"
+    gh, gw = 48, 48
+    cost = np.ones((gh, gw), dtype=np.float32)
+    tcode = np.full((gh, gw), TERRAIN_FLAT, dtype=np.uint8)
+    # 中央放一堵 24×6 建筑墙迫使规划器走出完整绕行多拐弯路线（>20m）
+    cost[10:34, 18:24] = np.inf
+    tcode[10:34, 18:24] = 4
+    grid = WeightedTraversableGrid(
+        cost=cost,
+        jump_mask=np.zeros((gh, gw), dtype=np.uint8),
+        terrain_code=tcode,
+        resolution_px=32,
+        pano_w=gw * 32,
+        pano_h=gh * 32,
+    )
+    meta = {
+        "island_id": island_id,
+        "planet_name": "零中途开图测试星",
+        "flat_rectified": True,
+        "pano_w": gw * 32,
+        "pano_h": gh * 32,
+        "tile_px": 32.0,
+        "grid_resolution_px": 32,
+        "world_grid": {"gx_min": 320, "gz_min": 128, "width": gw, "height": gh, "meters_per_cell": 0.6},
+    }
+    store.save_meta(island_id, meta)
+    store.save_grid(island_id, grid)
+    store.save_objects(island_id, MapObjectResult())
+
+    locate_calls: list[tuple[float, float] | None] = []
+    start_xy = (10 * 32.0 + 16.0, 20 * 32.0 + 16.0)
+    goal_xy = (34 * 32.0 + 16.0, 20 * 32.0 + 16.0)
+
+    def _fake_locate(*_a: object, **kw: object) -> SimpleNamespace:
+        pred = kw.get("predicted_xy")
+        locate_calls.append(pred if isinstance(pred, tuple) else None)
+        if pred is None:
+            return SimpleNamespace(x=start_xy[0], y=start_xy[1], yaw_deg=15.0, yaw_known=True, confidence=0.95)
+        return SimpleNamespace(x=float(pred[0]), y=float(pred[1]), yaw_deg=15.0, yaw_known=True, confidence=0.95)
+
+    monkeypatch.setattr(mg_mod, "_locate_player_anchor", _fake_locate)
+    monkeypatch.setattr(mg_mod, "pitch_to_top_down", lambda *_a, **_kw: None)
+
+    fake_frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+
+    class _FakeRuntime:
+        stopped = False
+
+        def log(self, _m: str, **_: object) -> None:
+            pass
+
+        def sleep(self, _s: float) -> None:
+            pass
+
+        def capture(self) -> np.ndarray:
+            return fake_frame
+
+    class _FakeDriver:
+        adapter = SimpleNamespace(bindings={})
+        sprint_controller = SimpleNamespace(is_active=lambda _f: False)
+
+        def move(self, _f: float, _s: float) -> None:
+            pass
+
+        def turn(self, _dx: int, _dy: int = 0) -> None:
+            pass
+
+        def set_sprint(self, _w: bool, **_: object) -> None:
+            pass
+
+        def release_all(self) -> None:
+            pass
+
+    # 1. 纯开环（precision_final_approach=False）：全长 >20m 绕墙路线仅开图 1 次（起点），0 次中途开图！
+    res_blind = run_minimap_goto(
+        _FakeRuntime(),
+        island_id=island_id,
+        target_x=goal_xy[0],
+        target_y=goal_xy[1],
+        standby_sec=0.0,
+        cache_root=cache_root / "islands",
+        motion_driver=_FakeDriver(),
+        checkpoint_density="low",
+        fixed_camera=True,
+        prefer_navmesh=False,
+        precision_final_approach=False,
+    )
+    assert res_blind.succeeded
+    assert len(locate_calls) == 1, f"Expected 1 total map open (0 mid-walk), got {len(locate_calls)}"
+
+    # 2. 开启末段精近（precision_final_approach=True）：仅起点 1 次 + 到达精近 1 次 = 总计 2 次，中途依然 0 次！
+    locate_calls.clear()
+    res_trim = run_minimap_goto(
+        _FakeRuntime(),
+        island_id=island_id,
+        target_x=goal_xy[0],
+        target_y=goal_xy[1],
+        standby_sec=0.0,
+        cache_root=cache_root / "islands",
+        motion_driver=_FakeDriver(),
+        checkpoint_density="low",
+        fixed_camera=True,
+        prefer_navmesh=False,
+        precision_final_approach=True,
+    )
+    assert res_trim.succeeded
+    assert len(locate_calls) == 2, f"Expected 2 total map opens (start + 1 final trim), got {len(locate_calls)}"
+
+
+def test_minimap_goto_never_skips_lookahead_cliff_lip_jump(tmp_path: Path, monkeypatch) -> None:
+    """Shift-Left 回归测试：3D SSFA 崖沿入口 #1 -> 跨阶落点 #2[跳] -> 重复落点 #3 必须触发定时跨阶，绝不静默跳过。"""
+    import maapetit.agent.action.minimap_goto as mg_mod
+    from maapetit.agent.navigation.weighted_grid import WeightedPath, WeightedWaypoint
+
+    cache_root = tmp_path / "cache"
+    store = IslandCacheStore(cache_root / "islands")
+    island_id = "cliff_lip_lookahead"
+    gh, gw = 24, 24
+    grid = WeightedTraversableGrid(
+        cost=np.ones((gh, gw), dtype=np.float32),
+        jump_mask=np.zeros((gh, gw), dtype=np.uint8),
+        terrain_code=np.full((gh, gw), TERRAIN_FLAT, dtype=np.uint8),
+        resolution_px=32,
+        pano_w=gw * 32,
+        pano_h=gh * 32,
+    )
+    meta = {
+        "island_id": island_id,
+        "planet_name": "崖沿跨阶回归星",
+        "flat_rectified": True,
+        "pano_w": gw * 32,
+        "pano_h": gh * 32,
+        "tile_px": 32.0,
+        "grid_resolution_px": 32,
+        "world_grid": {"gx_min": 320, "gz_min": 128, "width": gw, "height": gh, "meters_per_cell": 0.6},
+    }
+    store.save_meta(island_id, meta)
+    store.save_grid(island_id, grid)
+    store.save_objects(island_id, MapObjectResult())
+
+    monkeypatch.setattr(
+        mg_mod,
+        "_locate_player_anchor",
+        lambda *_a, **_kw: SimpleNamespace(x=100.0, y=100.0, yaw_deg=180.0, yaw_known=True, confidence=0.95),
+    )
+    monkeypatch.setattr(mg_mod, "pitch_to_top_down", lambda *_a, **_kw: None)
+    # 复现真实 3D SSFA 崖沿序列：#0(起点) -> #1(距 0.33m 崖沿入口, jump=False) -> #2(跨阶落点, jump=True) -> #3(重复落点) -> #4(终点)
+    monkeypatch.setattr(
+        mg_mod,
+        "weighted_astar_plan",
+        lambda *_a, **_kw: WeightedPath(
+            waypoints=(
+                WeightedWaypoint(100.0, 100.0, False),
+                WeightedWaypoint(100.0, 118.0, False),
+                WeightedWaypoint(100.0, 146.0, True),
+                WeightedWaypoint(100.0, 146.0, False),
+                WeightedWaypoint(100.0, 320.0, False),
+            ),
+            total_cost=220.0,
+            reachable=True,
+        ),
+    )
+
+    prompt_seq = iter([False, False, True, False, False])
+    monkeypatch.setattr(mg_mod, "has_jump_prompt", lambda *_a, **_kw: next(prompt_seq, False))
+    space_events: list[str] = []
+    fake_frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+
+    class _FakeAdapter:
+        bindings = {"jump": "space"}
+
+        def _down(self, key: object) -> None:
+            space_events.append(f"down:{key}")
+
+        def _up(self, key: object) -> None:
+            space_events.append(f"up:{key}")
+
+    class _FakeDriver:
+        adapter = _FakeAdapter()
+        sprint_controller = SimpleNamespace(is_active=lambda _f: False)
+
+        def move(self, _f: float, _s: float) -> None:
+            pass
+
+        def turn(self, _dx: int, _dy: int = 0) -> None:
+            pass
+
+        def set_sprint(self, _w: bool, **_: object) -> None:
+            pass
+
+        def release_all(self) -> None:
+            pass
+
+    class _FakeRuntime:
+        stopped = False
+
+        def log(self, _m: str, **_: object) -> None:
+            pass
+
+        def sleep(self, _s: float) -> None:
+            pass
+
+        def capture(self) -> np.ndarray:
+            return fake_frame
+
+    res = run_minimap_goto(
+        _FakeRuntime(),
+        island_id=island_id,
+        target_x=100.0,
+        target_y=320.0,
+        standby_sec=0.0,
+        cache_root=cache_root / "islands",
+        motion_driver=_FakeDriver(),
+        checkpoint_density="low",
+        fixed_camera=True,
+        prefer_navmesh=False,
+        precision_final_approach=False,
+    )
+    assert res.succeeded
+    assert space_events.count("down:space") == 1, f"Expected exactly 1 timed jump at cliff lip, got {space_events}"
