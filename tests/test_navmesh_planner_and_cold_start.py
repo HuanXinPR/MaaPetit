@@ -13,6 +13,7 @@ from maapetit.agent.navigation.coordinates import IslandCoordinateMapper, Island
 from maapetit.agent.navigation.game_cache import NavPolygon, WorldGrid
 from maapetit.agent.navigation.grid_diff_localizer import (
     GridDiffCalibrator,
+    PHASE_LOCK_NAMEPLATE_FOOT_DY_NORM,
     PHASE_LOCK_NAMEPLATE_ROW_OFFSET_CELLS,
     resolve_cold_start_phase_lock_without_atlas,
 )
@@ -187,11 +188,12 @@ def test_snow_nameplate_lateral_bleed_guard_falls_back_x_to_player_pos(monkeypat
     # 模拟真实角色中心在 x=640.0，但左侧树影把铭牌框拉宽 60px -> plate_cx = 610.0（差 30px > 16px！）
     true_x_px = 640.0
     plate_cy_px = 280.0
+    foot_y_px = plate_cy_px + PHASE_LOCK_NAMEPLATE_FOOT_DY_NORM * fh
     col_phase = true_u % 16.0
-    row_phase = (true_v - PHASE_LOCK_NAMEPLATE_ROW_OFFSET_CELLS) % 16.0
+    row_phase = true_v % 16.0
     step_x, step_y = 256.0, 229.0
     x0 = true_x_px - (col_phase / 16.0) * step_x
-    y0 = plate_cy_px - (row_phase / 16.0) * step_y
+    y0 = foot_y_px - (row_phase / 16.0) * step_y
     for xl in (x0 - step_x, x0, x0 + step_x, x0 + 2 * step_x):
         xi = int(round(xl))
         if 115 <= xi <= fw - 35:
@@ -644,3 +646,146 @@ def test_coastal_route_test_cache_only_without_pano(tmp_path: Path) -> None:
     assert res.succeeded
     assert res.waypoint_count >= 8
     assert Path(res.route_image_path).is_file()
+
+
+def test_closed_loop_locator_rejects_unverified_npc_nameplate_without_orange_arrow() -> None:
+    """Shift-Left 回归测试：闭环定位严禁把无橙色箭头、未匹配玩家名的 NPC/友邻铭牌（如乌乌乌哩）当成玩家。"""
+    from maapetit.agent.navigation.map_player_locator import locate_player_on_map_closed_loop
+
+    # 构造带无橙箭头白底深描边 NPC 铭牌的地图帧
+    frame = np.full((720, 1280, 3), (88, 128, 86), dtype=np.uint8)
+    cv2.rectangle(frame, (271, 246), (336, 264), (42, 42, 42), -1)
+    cv2.rectangle(frame, (274, 249), (333, 261), (242, 242, 242), -1)
+    cv2.putText(frame, "NPC", (282, 259), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (40, 40, 40), 1)
+
+    class _FakeRt:
+        stopped = False
+
+        def capture(self) -> np.ndarray:
+            return frame
+
+        def log(self, _m: str, **_: object) -> None:
+            pass
+
+        def sleep(self, _s: float) -> None:
+            pass
+
+        def hold_key(self, _a: str, _d: float) -> None:
+            pass
+
+    summary = locate_player_on_map_closed_loop(
+        _FakeRt(),
+        target_name=None,
+        max_steps=2,
+        ensure_map_open=False,
+        close_on_finish=False,
+        zoom_max_after_found=False,
+        settle_s=0.0,
+    )
+    assert not summary.succeeded
+    assert summary.final_state == MapPlayerLocateState.NOT_FOUND
+
+
+def test_locked_camera_pose_is_immune_to_orb_yaw_drift_and_edge_elevation_fallback() -> None:
+    """验证锁定相机下 ORB 旋转噪声绝不污染 yaw，且 5×5 高程邻域兜底补齐海滩外沿 NaN 格。"""
+    from maapetit.agent.navigation.pose_fusion import PoseConfig, PoseEstimator2D
+
+    class _FakeOrbOdom:
+        last_method = "orb"
+        last_sampled = True
+        last_confidence = 0.95
+        last_dtheta_deg = 12.0  # 故意注入 +12° 假旋转噪声
+
+        def step(self, _frame: object, _dt: float) -> object:
+            return SimpleNamespace(dx=0.0, dy=-5.0, hard_stalled=False, stalled=False)
+
+    pose = PoseEstimator2D(
+        x=100.0, y=100.0, yaw_deg=255.0,
+        config=PoseConfig(tile_px=32.0, max_vo_weight=0.5),
+        odometry=_FakeOrbOdom(),
+        yaw_known=True,
+    )
+    pose.lock_camera(True)
+    pose.predict_motion(0.1, move_forward=1.0, move_right=0.0, dx_mouse=0.0)
+    pose.observe_visual_frame(np.zeros((100, 100, 3), dtype=np.uint8), 0.1)
+    assert abs(pose.yaw_deg - 255.0) < 1e-6
+
+    # 2 格外的浅滩斜坡高程（-0.49m）应通过 5×5 反距离插值补齐，绝不退回 None/0.0m
+    th = np.full((12, 12), np.nan, dtype=np.float32)
+    th[6, 8] = -0.49
+    ep = IslandElevationProvider(terrain_height=th, world_grid_shape=(12, 12))
+    z_m, z_src, _ = ep.sample_elevation(6.2, 6.2)
+    assert z_src == "navmesh" and z_m is not None and abs(z_m - (-0.49)) < 0.02
+
+
+def test_terrace_flat_walk_with_height_terrain_emits_zero_bogus_jumps() -> None:
+    """沿 +0.60 m 台地悬崖边平走（无高度跨越）时，jmask 保持全 0，绝不把平地路点标成连续十跳。"""
+    from maapetit.agent.navigation.jump_edges import build_grid_terrain
+    from maapetit.agent.navigation.weighted_grid import weighted_astar_plan
+
+    gh, gw = 16, 24
+    heights = np.full((gh, gw), 0.0, dtype=np.float32)
+    heights[4:10, 4:20] = 0.60  # 中间台地，南北两侧均为 0.60m 悬崖边（全是 jumps.by_src！）
+    walkable = np.ones((gh, gw), dtype=bool)
+    terrain = build_grid_terrain(heights, walkable=walkable, grid_shape=(gh, gw), cell_meters=0.6)
+    assert terrain is not None and terrain.jumps is not None and len(terrain.jumps.by_src) > 10
+
+    grid = WeightedTraversableGrid(
+        cost=np.ones((gh, gw), dtype=np.float32),
+        jump_mask=np.zeros((gh, gw), dtype=np.uint8),  # 有 HeightTerrain 时 jmask 必须全 0
+        terrain_code=np.full((gh, gw), TERRAIN_FLAT, dtype=np.uint8),
+        terrain=terrain,
+        resolution_px=32,
+        pano_w=gw * 32,
+        pano_h=gh * 32,
+    )
+    # 沿台地北沿 (row=4) 从 col=5 平走到 col=18（全程 y=+0.60m，0 跨层！）
+    p_flat = weighted_astar_plan(grid, (5.5 * 32.0, 4.5 * 32.0), (18.5 * 32.0, 4.5 * 32.0))
+    assert p_flat.reachable
+    assert sum(1 for w in p_flat.waypoints if w.jump) == 0
+
+    # 从 L0 平地 (row=2) 跨上 L1 台地 (row=6) 必须恰好只标 1 次真实跳跃
+    p_up = weighted_astar_plan(grid, (10.5 * 32.0, 2.5 * 32.0), (10.5 * 32.0, 6.5 * 32.0))
+    assert p_up.reachable
+    assert sum(1 for w in p_up.waypoints if w.jump) == 1
+
+
+def test_land_mask_rejects_green_trees_and_snow_shadows_and_recovers_fragmented_plate() -> None:
+    """Shift-Left：水陆掩码拒绝森林绿树与雪地冷蓝阴影，且铭牌精修可从单字残片还原完整字带中心。"""
+    import maapetit.agent.navigation.grid_diff_localizer as gdl
+
+    # 1) 构造含纯白雪地、冷蓝雪影、绿树与高饱和青蓝海洋的色块
+    patch = np.zeros((40, 80, 3), dtype=np.uint8)
+    patch[0:20, 0:40] = (232, 238, 236)   # 纯白雪地
+    patch[0:20, 40:80] = (106, 113, 89)   # 绿树/草坑（H~76, S~54, B-R=17）
+    patch[20:40, 0:40] = (168, 138, 88)   # 雪地冷蓝阴影（H~101, G-R=50, 但 B>G）——高饱和青蓝除外：测试中低饱和雪影
+    patch[20:40, 0:40] = (165, 152, 135)  # 真实雪地浅蓝阴影（S~46, B-R=30, G-R=17）
+    patch[20:40, 40:80] = (155, 130, 52)  # 真实青蓝海洋（H=97, S=169, B-R=103, G-R=78）
+    land = gdl._segment_map_land_mask(patch)
+    assert float(land[0:20, 0:40].mean()) == 1.0
+    assert float(land[0:20, 40:80].mean()) == 1.0
+    assert float(land[20:40, 0:40].mean()) == 1.0
+    assert float(land[20:40, 40:80].mean()) == 0.0
+
+    # 2) 在 720p 亮白雪地上绘制 4 个深棕描边+亮白字芯字符（x=500..563, y=180..195），仅传入尾字残片 (548, 182, 15, 12)
+    img = np.full((720, 1280, 3), (226, 232, 230), dtype=np.uint8)
+    for gx in (500, 516, 532, 548):
+        cv2.rectangle(img, (gx, 180), (gx + 13, 195), (95, 100, 110), -1)   # 深棕描边
+        cv2.rectangle(img, (gx + 2, 182), (gx + 11, 193), (242, 246, 248), -1)  # 亮白字芯
+    cx, cy = gdl._refine_nameplate_subpixel_center(img, (548, 182, 15, 12))
+    # 完整 4 字范围 x=[500..561], y=[180..195]，中心应精确回归至 (~530.5, ~187.5)
+    assert abs(cx - 530.5) <= 1.5, f"cx={cx} failed to recover full 4-char nameplate"
+    assert abs(cy - 187.5) <= 1.5, f"cy={cy} failed to recover full nameplate height"
+
+
+def test_local_occluded_north_orange_arrow_detected_with_discrete_rect_fill() -> None:
+    """Shift-Left：朝北贴崖仅露出 11×5 (~30px) 鲜橙箭尖时，离散 rect_fill 与局部纯橙门槛应准确检出。"""
+    from maapetit.agent.navigation.map_player_locator import _find_local_orange_arrow
+
+    img = np.full((720, 1280, 3), (218, 224, 222), dtype=np.uint8)
+    # 模拟铭牌 (220, 146, 64, 16) 右下方紧贴悬崖处露出 11×5 纯 UI 橙色小三角尖 (BGR=(45, 125, 225) -> Lab_a~152, H~13)
+    pts = np.array([[258, 179], [269, 174], [269, 179]], dtype=np.int32)
+    cv2.fillConvexPoly(img, pts, (45, 125, 225))
+    arrow = _find_local_orange_arrow(img, (220, 146, 64, 16), 720.0 / 1080.0)
+    assert arrow is not None
+    assert arrow.mean_lab_a >= 142.0

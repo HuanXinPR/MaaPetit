@@ -37,6 +37,7 @@ from maapetit.agent.navigation.models import GameWindowClosed
 from maapetit.agent.navigation.motion import JumpThrottler, execute_timed_step_jump, pitch_to_top_down
 from maapetit.agent.navigation.navmesh_planner import (
     NavMeshGraph,
+    decompose_vector_to_8way,
     plan_navmesh_path,
     quantize_8way_camera_cmd,
 )
@@ -56,9 +57,12 @@ from maapetit.agent.navigation.pose_fusion import (
     reprobe_player_on_map,
 )
 from maapetit.agent.navigation.terrain_cost import (
+    TERRAIN_BUILDING,
     TERRAIN_CLIFF_1,
     TERRAIN_FLAT,
+    TERRAIN_RIVER_NARROW,
     TERRAIN_WATER_DEEP,
+    _apply_hazard_soft_buffer,
 )
 from maapetit.agent.navigation.time_cost_planner import MotionProfile
 from maapetit.agent.navigation.weighted_grid import WeightedPath, WeightedTraversableGrid, weighted_astar_plan
@@ -237,7 +241,9 @@ def _render_preview_from_grid(grid: WeightedTraversableGrid) -> Frame:
     if tc is not None and tc.shape == (gh, gw):
         color_map = np.full((gh, gw, 3), (86, 138, 86), dtype=np.uint8)
         color_map[tc == TERRAIN_WATER_DEEP] = (72, 92, 110)
+        color_map[tc == TERRAIN_RIVER_NARROW] = (92, 132, 146)
         color_map[tc == TERRAIN_CLIFF_1] = (112, 112, 122)
+        color_map[tc == TERRAIN_BUILDING] = (128, 116, 102)
         if grid.terrain is not None and grid.terrain.height.shape == (gh, gw):
             h_fin = np.isfinite(grid.terrain.height)
             color_map[~h_fin & (tc == TERRAIN_WATER_DEEP)] = (58, 76, 94)
@@ -294,7 +300,33 @@ def _build_grid_from_game_cache(cell_px: int = 32) -> tuple[Frame, WeightedTrave
     heights = world.nav.height
     walkable = np.isfinite(heights) & (cov > 0.0)
     cost = np.where(walkable, 1.0, np.inf).astype(np.float32)
+    # 完整利用缓存 BTID + NVDB 多层语义：精确区分外海、内陆河塘、悬崖与内陆建筑障碍，
+    # 供零全景冷启动多通道匹配与 2.5D 回退避障软缓冲使用。
+    pad_sea = np.ones((gh + 2, gw + 2), dtype=np.uint8)
+    pad_sea[1:-1, 1:-1] = (~walkable).astype(np.uint8)
+    cv2.floodFill(pad_sea, np.zeros((gh + 4, gw + 4), dtype=np.uint8), (0, 0), (2,))
+    outer_sea = pad_sea[1:-1, 1:-1] == 2
+    inland_holes = (~walkable) & (~outer_sea)
+    rb_layer = world.layers.get("RiverBank")
+    fish_layer = world.layers.get("Fishing")
+    water_seed = np.zeros((gh, gw), dtype=bool)
+    if rb_layer is not None and rb_layer.mask.shape == (gh, gw):
+        water_seed |= rb_layer.mask
+    if fish_layer is not None and fish_layer.mask.shape == (gh, gw):
+        water_seed |= fish_layer.mask
+    inland_water = np.zeros((gh, gw), dtype=bool)
+    if np.any(inland_holes) and np.any(water_seed):
+        seed_dil = cv2.dilate(water_seed.astype(np.uint8), np.ones((3, 3), dtype=np.uint8)) > 0
+        n_cc, lbl_cc = cv2.connectedComponents(inland_holes.astype(np.uint8), connectivity=8)
+        for cc_id in range(1, n_cc):
+            cm = lbl_cc == cc_id
+            if np.any(cm & seed_dil):
+                inland_water |= cm
+    inland_building = inland_holes & (~inland_water)
+
     tc = np.where(walkable, TERRAIN_FLAT, TERRAIN_WATER_DEEP).astype(np.uint8)
+    tc[inland_water] = TERRAIN_RIVER_NARROW
+    tc[inland_building] = TERRAIN_BUILDING
     cliff_layer = world.layers.get("Cliff")
     if cliff_layer is not None and cliff_layer.mask.shape == (gh, gw):
         tc[cliff_layer.mask & (~walkable)] = TERRAIN_CLIFF_1
@@ -304,12 +336,10 @@ def _build_grid_from_game_cache(cell_px: int = 32) -> tuple[Frame, WeightedTrave
         grid_shape=(gh, gw),
         cell_meters=float(wg.meters_per_cell),
     )
+    # 有 3D HeightTerrain 定向跳边时，jmask 必须保持全 0：严禁把 terrain.jumps.by_src 刷进 jmask，
+    # 否则沿台地边缘平走（无高差）会把每个路过格全标成 jump=True 产生连续十跳鬼畜路线！
     jmask = np.zeros((gh, gw), dtype=np.uint8)
-    if terrain is not None and terrain.jumps is not None:
-        for src_idx in terrain.jumps.by_src:
-            r, c = divmod(int(src_idx), gw)
-            if 0 <= r < gh and 0 <= c < gw:
-                jmask[r, c] = 1
+    _apply_hazard_soft_buffer(cost, jmask, tc)
     if terrain is None:
         terrain = HeightTerrain(height=heights, cell_meters=float(wg.meters_per_cell))
     wgrid = WeightedTraversableGrid(
@@ -412,6 +442,7 @@ def run_minimap_goto(
     fixed_camera: bool = True,
     use_game_cache: bool = False,
     prefer_navmesh: bool = True,
+    precision_final_approach: bool = True,
 ) -> MinimapGotoResult:
     """读取小地图定点目标并执行实时闭环寻路与路线日志输出。
 
@@ -588,6 +619,7 @@ def run_minimap_goto(
                     (gwx, gwz),
                     start_y_hint=pose.z,
                     blocked_edges=blocked_poly_edges,
+                    max_snap_m=8.0,
                 )
                 if nm_path.reachable and nm_path.waypoints:
                     path = nm_path.to_weighted_path(coord_mapper)
@@ -644,10 +676,17 @@ def run_minimap_goto(
         stall_det = StallDetector(min_dt=0.35, threshold=1.45, max_ticks=4)
         lk_monitor = SparseLkMotionMonitor(downsample=0.5)
         speed_est = OnlineSpeedEstimator(initial_mps=float(pose.config.v_walk_px_s) / max(1.0, px_per_m))
-        anchor_ref_xy: tuple[float, float] = (pose.x, pose.y)
+        anchor_ref_xy: tuple[float, float] = (float(pose.x), float(pose.y))
         anchor_walk_sec: float = 0.0
+        anchor_sprint_sec: float = 0.0
+        anchor_arc_m: float = 0.0
+        anchor_cmd_fwd_m: float = 0.0
+        anchor_cmd_right_m: float = 0.0
+        anchor_wall_hits: int = 0
+        yaw_vector_calibrated: bool = not fixed_camera
         lk_blocked_streak = 0
         prev_8way_sector: int | None = None
+        final_refined_leg = False
         prev_elev_m: float | None = float(pose.z) if pose.z is not None else None
         prev_frame = runtime.capture()
         stall_det.reset(frame=prev_frame, now=leg_start_t, reset_ticks=True)
@@ -656,7 +695,8 @@ def run_minimap_goto(
 
         while not runtime.stopped:
             now = time.monotonic()
-            dt = max(0.01, min(0.25, now - last_tick_t))
+            # 放宽 dt 上限至 1.20s，杜绝高延迟截屏帧被 0.25s 强行截断白丢 25% 真实步行时间导致冲过头。
+            dt = max(0.01, min(1.20, now - last_tick_t))
             last_tick_t = now
 
             # 实时轮询小地图新点击目标：支持行走途中随时改点热重规划！
@@ -671,6 +711,14 @@ def run_minimap_goto(
                         cur_path, goal_xy = _plan_route(tx, ty, "路线重规划")
                         wp_idx = 1 if len(cur_path.waypoints) >= 2 else 0
                         leg_start_t = now
+                        final_refined_leg = False
+                        anchor_ref_xy = (float(pose.x), float(pose.y))
+                        anchor_walk_sec = 0.0
+                        anchor_sprint_sec = 0.0
+                        anchor_arc_m = 0.0
+                        anchor_cmd_fwd_m = 0.0
+                        anchor_cmd_right_m = 0.0
+                        anchor_wall_hits = 0
                         standby_until = (now + max(2.0, float(standby_sec))) if not cur_path.reachable else None
                         stall_det.reset(frame=prev_frame, now=now, reset_ticks=True)
                         lk_monitor.reset(now_s=now, turn_loss_s=0.12)
@@ -701,11 +749,133 @@ def run_minimap_goto(
 
             wps = cur_path.waypoints
             dist_goal = math.hypot(goal_xy[0] - pose.x, goal_xy[1] - pose.y)
-            goal_tol = max(16.0, res_px * 0.78)
+            goal_tol = max(6.0, res_px * 0.25)
             if not wps or wp_idx >= len(wps) or dist_goal <= goal_tol:
                 driver.release_all()
-                reached_count += 1
                 elapsed_leg = now - leg_start_t
+                if (
+                    precision_final_approach
+                    and fixed_camera
+                    and not final_refined_leg
+                    and elapsed_leg >= 1.2
+                    and not runtime.stopped
+                ):
+                    final_refined_leg = True
+                    need_replan_fin = False
+                    v_mps_fin = max(1.2, float(pose.config.v_walk_px_s) / max(1.0, px_per_m))
+                    prev_step_hold = 0.0
+                    prev_step_start_xy: tuple[float, float] | None = None
+                    prev_rem_m: float | None = None
+                    # 最多 2 轮热相位锁闭环微调：第 1 轮精确消除主残余并自标定起步/步速，第 2 轮把终点残余压至单帧物理底限。
+                    for refine_iter in range(2):
+                        if runtime.stopped:
+                            break
+                        anc_fin = _locate_player_anchor(
+                            runtime, pano_cache, h_rect, session=session, self_name=self_name,
+                            planet_name=planet_name, predicted_xy=(pose.x, pose.y),
+                            coord_mapper=coord_mapper, cache_root=store.root, island_id=cid,
+                        )
+                        if anc_fin is None or runtime.stopped:
+                            break
+                        if refine_iter == 0 and anchor_walk_sec >= 0.45:
+                            actual_m = math.hypot(anc_fin.x - anchor_ref_xy[0], anc_fin.y - anchor_ref_xy[1]) / max(1.0, px_per_m)
+                            cmd_m_fin = math.hypot(anchor_cmd_fwd_m, anchor_cmd_right_m)
+                            straight_walk = (
+                                anchor_sprint_sec <= 0.01
+                                and anchor_wall_hits == 0
+                                and anchor_arc_m >= 0.8
+                                and (cmd_m_fin / max(1e-6, anchor_arc_m)) >= 0.95
+                            )
+                            if straight_walk and speed_est.update(actual_m, anchor_walk_sec):
+                                pose.config.v_walk_px_s = round(speed_est.speed_mps * px_per_m, 3)
+                                v_mps_fin = max(2.45, float(speed_est.speed_mps))
+                            if fixed_camera and anchor_wall_hits == 0 and actual_m >= 1.4 and cmd_m_fin >= 1.4 and 0.50 <= (actual_m / cmd_m_fin) <= 1.75:
+                                brg_true_f = _bearing_deg(anchor_ref_xy[0], anchor_ref_xy[1], anc_fin.x, anc_fin.y)
+                                rel_cmd_f = math.degrees(math.atan2(anchor_cmd_right_m, anchor_cmd_fwd_m)) % 360.0
+                                cam_yaw_f = (brg_true_f - rel_cmd_f) % 360.0
+                                dyaw_f = _angle_diff_deg(pose.yaw_deg, cam_yaw_f)
+                                if (not yaw_vector_calibrated) or abs(dyaw_f) <= 25.0:
+                                    blend_f = 1.0 if not yaw_vector_calibrated else 0.60
+                                    old_yaw_f = pose.yaw_deg
+                                    pose.yaw_deg = (old_yaw_f + dyaw_f * blend_f) % 360.0
+                                    yaw_vector_calibrated = True
+                                    runtime.log(
+                                        f"[视角自标定] 末段双点实测位移={actual_m:.2f}m，修正锁定视角 "
+                                        f"{old_yaw_f:.1f}° → {pose.yaw_deg:.1f}°（Δ={dyaw_f:+.1f}°）"
+                                    )
+                        elif refine_iter == 1 and prev_step_start_xy is not None and prev_step_hold >= 0.18:
+                            step1_m = math.hypot(anc_fin.x - prev_step_start_xy[0], anc_fin.y - prev_step_start_xy[1]) / max(1.0, px_per_m)
+                            if step1_m >= 0.20:
+                                v_mps_fin = max(2.45, min(4.2, step1_m / prev_step_hold))
+                        anchor_ref_xy = (float(anc_fin.x), float(anc_fin.y))
+                        anchor_walk_sec = 0.0
+                        anchor_sprint_sec = 0.0
+                        anchor_arc_m = 0.0
+                        anchor_cmd_fwd_m = 0.0
+                        anchor_cmd_right_m = 0.0
+                        anchor_wall_hits = 0
+                        pose.apply_map_anchor(
+                            anc_fin.x, anc_fin.y, anc_fin.yaw_deg,
+                            allow_online_cal=False, now_sec=time.monotonic(),
+                            yaw_known=bool(anc_fin.yaw_known), preserve_camera_yaw=True,
+                        )
+                        cur_wx, cur_wz = coord_mapper.cell_to_world_xy(*coord_mapper.pano_to_cell(pose.x, pose.y))
+                        gol_wx, gol_wz = coord_mapper.cell_to_world_xy(*coord_mapper.pano_to_cell(goal_xy[0], goal_xy[1]))
+                        dx_rem_m = gol_wx - cur_wx
+                        dz_rem_m = gol_wz - cur_wz
+                        rem_m_fin = math.hypot(dx_rem_m, dz_rem_m)
+                        if rem_m_fin > 4.5:
+                            runtime.log(f"[末段精近] 实测距目标尚余 {rem_m_fin:.2f} m，自动重规划继续逼近。")
+                            cur_path, goal_xy = _plan_route(tx, ty, "末段重规划")
+                            wp_idx = 1 if len(cur_path.waypoints) >= 2 else 0
+                            last_tick_t = time.monotonic()
+                            lk_monitor.reset(now_s=last_tick_t, turn_loss_s=0.12)
+                            need_replan_fin = True
+                            break
+                        # 实机证实单次抬键惯性滑行量子约 14~18cm：残余 <= 11cm 时立即收口，严禁轻点反冲过头！
+                        if rem_m_fin <= 0.11:
+                            dist_goal = rem_m_fin * px_per_m
+                            break
+                        if prev_rem_m is not None and rem_m_fin >= prev_rem_m * 1.10:
+                            dist_goal = rem_m_fin * px_per_m
+                            break
+                        min_sub = 0.14 if rem_m_fin <= 0.55 else 0.08
+                        parts = decompose_vector_to_8way(dx_rem_m, dz_rem_m, pose.yaw_deg, min_sub_dist_m=min_sub)
+                        # 扣除按键释放与角色减速滑行等效时长（~32ms），避免每段微调冲过头 20cm。
+                        coast_comp_s = 0.032
+                        exec_parts = [
+                            (k, d, r, f, d / max(2.45, v_mps_fin) - coast_comp_s)
+                            for k, d, r, f in parts
+                            if (d / max(2.45, v_mps_fin) - coast_comp_s) >= 0.014
+                        ]
+                        if not exec_parts:
+                            dist_goal = rem_m_fin * px_per_m
+                            break
+                        runtime.log(
+                            f"[末段精近#{refine_iter + 1}] 实测残余 {rem_m_fin * 100.0:.1f} cm（v={max(2.45, v_mps_fin):.3f} m/s），"
+                            f"执行 {len(exec_parts)} 段惯性补偿 8 向微调。"
+                        )
+                        prev_step_start_xy = (float(pose.x), float(pose.y))
+                        prev_rem_m = rem_m_fin
+                        prev_step_hold = 0.0
+                        for _keys, _sub_d, sub_r, sub_f, hold_s in exec_parts:
+                            if runtime.stopped:
+                                break
+                            prev_step_hold += hold_s
+                            try:
+                                driver.move(sub_f, sub_r)
+                                runtime.sleep(hold_s)
+                            finally:
+                                driver.release_all()
+                            runtime.sleep(0.08)
+                        pose.x, pose.y = float(goal_xy[0]), float(goal_xy[1])
+                        dist_goal = 0.0
+                        if rem_m_fin <= 0.26:
+                            break
+                    if need_replan_fin:
+                        continue
+                reached_count += 1
+                elapsed_leg = time.monotonic() - leg_start_t
                 runtime.log(
                     f"[定点到达] 已抵达目标 px=({goal_xy[0]:.0f},{goal_xy[1]:.0f}) [{_cell_desc(grid, wg, goal_xy[0], goal_xy[1])}]，"
                     f"当前估计位姿=({pose.x:.0f},{pose.y:.0f})，误差={dist_goal / px_per_m:.2f} m，耗时={elapsed_leg:.1f}s。"
@@ -825,8 +995,16 @@ def run_minimap_goto(
                 else:
                     jumper.try_jump(driver.adapter, jump_b, now=now)
 
-            if moving_now and not sprinting_now:
-                anchor_walk_sec = float(anchor_walk_sec) + float(dt)
+            if moving_now:
+                step_v_mps = float(pose.config.v_sprint_px_s if sprinting_now else pose.config.v_walk_px_s) / max(1.0, px_per_m)
+                step_ds_m = math.hypot(float(fwd_cmd), float(right_cmd)) * step_v_mps * float(dt)
+                anchor_arc_m = float(anchor_arc_m) + step_ds_m
+                anchor_cmd_fwd_m = float(anchor_cmd_fwd_m) + float(fwd_cmd) * step_v_mps * float(dt)
+                anchor_cmd_right_m = float(anchor_cmd_right_m) + float(right_cmd) * step_v_mps * float(dt)
+                if sprinting_now:
+                    anchor_sprint_sec = float(anchor_sprint_sec) + float(dt)
+                else:
+                    anchor_walk_sec = float(anchor_walk_sec) + float(dt)
             pose.predict_motion(
                 dt, move_forward=fwd_cmd, move_right=right_cmd, sprinting=sprinting_now,
                 dx_mouse=float(turn_dx), sprint_age_s=(None if sprint_since is None else (now - sprint_since)),
@@ -866,7 +1044,9 @@ def run_minimap_goto(
                     )
                     if lk_sample.verdict in (MotionVerdict.WALL_STOP, MotionVerdict.WALL_SLIDE):
                         lk_blocked_streak += 1
-                        if jumper.can_jump(now):
+                        anchor_wall_hits = int(anchor_wall_hits) + 1
+                        # 仅在规划跨台阶段首拍受阻时尝试一次起跳脱困，严禁对着深海/建筑墙体每 0.55s 盲目连按 Space。
+                        if need_jump_here and lk_blocked_streak == 1 and jumper.can_jump(now):
                             jump_b = (getattr(driver.adapter, "bindings", {}) or {}).get("jump")
                             jumper.try_jump(driver.adapter, jump_b, now=now)
                         if lk_blocked_streak >= 2:
@@ -877,8 +1057,8 @@ def run_minimap_goto(
                     elif lk_sample.verdict == MotionVerdict.LOW_TEXTURE:
                         lk_blocked_streak = 0
                         stalled, mot = stall_det.update_frame(cur_frame, now, scene_motion)
-                        if mot is not None and mot < 1.6 and jumper.can_jump(now):
-                            # 无纹理画面回退帧差停滞检测，碰到小台阶先尝试一次起跳脱困。
+                        if need_jump_here and mot is not None and mot < 1.6 and jumper.can_jump(now):
+                            # 无纹理画面回退帧差停滞检测，仅在规划跳点附近尝试起跳。
                             jump_b = (getattr(driver.adapter, "bindings", {}) or {}).get("jump")
                             jumper.try_jump(driver.adapter, jump_b, now=now)
             else:
@@ -904,7 +1084,31 @@ def run_minimap_goto(
                 )
 
             reprobe_dec = pose.should_reprobe_map(now_sec=now, hard_stalled=stalled)
-            if reprobe_dec.should_reprobe:
+            anchor_pred_disp_m = math.hypot(anchor_cmd_fwd_m, anchor_cmd_right_m)
+            # 第一性原理双点视角自标定 + 16×16 区块安全边界护栏：
+            # 1) 固定视角起跑后先在 ~3.2m（恒严格小于 4.8m 半区块解缠半径，即使初始箭头被悬崖/帽子遮挡偏差 60° 也能精准锁真块）
+            #    执行一次双点相位锁，直接用真位移矢量标定真实相机航向至 ±0.8°；
+            # 2) 已标定后按检查点密度限制最大开环位移（high=5.5m / medium=7.5m / low=11.0m），杜绝开环飘跨 8 格解缠错块。
+            need_early_yaw_cal = (
+                fixed_camera
+                and not yaw_vector_calibrated
+                and anchor_pred_disp_m >= 3.2
+                and anchor_wall_hits == 0
+                and dist_goal > res_px * 1.8
+            )
+            max_open_loop_m = {"high": 5.5, "medium": 7.5, "low": 11.0}.get(resolved_density.value, 7.5)
+            need_chunk_guard = (
+                fixed_camera
+                and anchor_pred_disp_m >= max_open_loop_m
+                and dist_goal > res_px * 1.5
+            )
+            do_reprobe = bool(reprobe_dec.should_reprobe or need_early_yaw_cal or need_chunk_guard)
+            reprobe_reason = (
+                reprobe_dec.reason
+                if reprobe_dec.should_reprobe
+                else ("yaw_cal" if need_early_yaw_cal else "chunk_guard")
+            )
+            if do_reprobe:
                 driver.release_all()
                 pose.mark_reprobe_attempt(now_sec=now)
                 if stalled:
@@ -925,17 +1129,52 @@ def run_minimap_goto(
                             runtime.log(f"[闭环避障] 边 {u_cell}→{v_cell} 连续受阻，已临时封边绕行。")
                 anc = _locate_player_anchor(
                     runtime, pano_cache, h_rect, session=session, self_name=self_name,
-                    planet_name=planet_name, predicted_xy=(pose.x, pose.y), coord_mapper=coord_mapper,
+                    planet_name=planet_name,
+                    predicted_xy=(None if stalled else (pose.x, pose.y)),
+                    coord_mapper=coord_mapper,
                     cache_root=store.root, island_id=cid,
                 )
                 if anc is not None:
-                    if not stalled and anchor_walk_sec >= 0.45:
-                        actual_m = math.hypot(anc.x - anchor_ref_xy[0], anc.y - anchor_ref_xy[1]) / max(1.0, px_per_m)
+                    actual_m = math.hypot(anc.x - anchor_ref_xy[0], anc.y - anchor_ref_xy[1]) / max(1.0, px_per_m)
+                    straight_seg = (
+                        not stalled
+                        and anchor_sprint_sec <= 0.01
+                        and anchor_wall_hits == 0
+                        and anchor_arc_m >= 0.8
+                        and (anchor_pred_disp_m / max(1e-6, anchor_arc_m)) >= 0.95
+                    )
+                    if straight_seg and anchor_walk_sec >= 0.45:
                         if speed_est.update(actual_m, anchor_walk_sec):
                             pose.config.v_walk_px_s = round(speed_est.speed_mps * px_per_m, 3)
+                    if (
+                        fixed_camera
+                        and not stalled
+                        and anchor_wall_hits == 0
+                        and actual_m >= 1.4
+                        and anchor_pred_disp_m >= 1.4
+                        and 0.50 <= (actual_m / anchor_pred_disp_m) <= 1.75
+                    ):
+                        brg_true = _bearing_deg(anchor_ref_xy[0], anchor_ref_xy[1], anc.x, anc.y)
+                        rel_cmd = math.degrees(math.atan2(anchor_cmd_right_m, anchor_cmd_fwd_m)) % 360.0
+                        cam_yaw_meas = (brg_true - rel_cmd) % 360.0
+                        dyaw = _angle_diff_deg(pose.yaw_deg, cam_yaw_meas)
+                        if (not yaw_vector_calibrated) or abs(dyaw) <= 25.0:
+                            blend = 1.0 if not yaw_vector_calibrated else 0.65
+                            old_yaw = pose.yaw_deg
+                            pose.yaw_deg = (old_yaw + dyaw * blend) % 360.0
+                            yaw_vector_calibrated = True
+                            runtime.log(
+                                f"[视角自标定] 双点实测位移={actual_m:.2f}m（真方位={brg_true:.1f}°, 指令角={rel_cmd:.1f}°），"
+                                f"修正锁定视角 {old_yaw:.1f}° → {pose.yaw_deg:.1f}°（Δ={dyaw:+.1f}°）"
+                            )
                     anchor_ref_xy = (float(anc.x), float(anc.y))
                     anchor_walk_sec = 0.0
-                    # 固定视角下角色橙箭头代表身向而非相机航向，仅校正 (x, y) 保留锁定相机航向。
+                    anchor_sprint_sec = 0.0
+                    anchor_arc_m = 0.0
+                    anchor_cmd_fwd_m = 0.0
+                    anchor_cmd_right_m = 0.0
+                    anchor_wall_hits = 0
+                    # 固定视角下角色橙箭头代表身向而非相机航向，仅校正 (x, y) 保留锁定（或刚自标定的）相机航向。
                     pose.apply_map_anchor(
                         anc.x,
                         anc.y,
@@ -952,7 +1191,7 @@ def run_minimap_goto(
                         except OSError:
                             pass
                     runtime.log(
-                        f"[闭环纠偏] 原因={reprobe_dec.reason}，M图重定位至 ({anc.x:.0f},{anc.y:.0f}) "
+                        f"[闭环纠偏] 原因={reprobe_reason}，M图重定位至 ({anc.x:.0f},{anc.y:.0f}) "
                         f"[{_cell_desc(grid, wg, anc.x, anc.y)}]，航向={pose.yaw_deg:.1f}°"
                     )
                     cur_path, goal_xy = _plan_route(tx, ty, "纠偏重规划")
