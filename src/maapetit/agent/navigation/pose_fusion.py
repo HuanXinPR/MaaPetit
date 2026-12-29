@@ -647,8 +647,8 @@ class PoseEstimator2D:
                 self.sigma_xy = max(float(self.config.sigma_xy_floor), self.sigma_xy - pred_dist * float(self.config.sigma_xy_per_px) * w_vo * 0.45)
                 self.source = f"fused_{method}"
 
-        if method == "orb" and w_vo > 1e-6 and not turn_mismatch:
-            # 背景顺时针转 ang>0 对应相机逆时针左转，故相机航向增量为 -last_dtheta_deg。
+        if method == "orb" and w_vo > 1e-6 and not turn_mismatch and not self.camera_locked:
+            # 锁定相机时绝不用 ORB 地面旋转噪声污染 yaw；仅在非锁定转镜态融合航向增量。
             self.yaw_deg = _wrap_deg(self.yaw_deg + w_vo * (vo_dyaw - eff_dyaw))
             self.sigma_yaw = max(float(self.config.sigma_yaw_floor), math.sqrt(max(0.0, self.sigma_yaw ** 2 - (abs(eff_dyaw) * float(self.config.sigma_yaw_per_deg) * w_vo * 0.4) ** 2)))
 

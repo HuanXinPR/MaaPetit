@@ -176,29 +176,31 @@ class IslandElevationProvider:
                 if math.isfinite(val):
                     z = round(val, 3)
                     return (z, "navmesh", self._tier_from_height(z))
-                # 落在 NavMesh 空洞（如树干/礁石边缘 NaN 格）时，用 3×3 有限邻域反距离加权插值补齐高程。
-                w_sum = 0.0
-                v_sum = 0.0
-                for dr in (-1, 0, 1):
-                    nr = row + dr
-                    if nr < 0 or nr >= gh:
-                        continue
-                    for dc in (-1, 0, 1):
-                        if dr == 0 and dc == 0:
+                # 落在 NavMesh 空洞（如树干/礁石/浅滩边缘 NaN 格）时，先尝试 3×3 再扩至 5×5 反距离加权插值补齐高程，
+                # 消除海滩与台地外沿因单格 NaN 退回 0.0m 造成的 ~43 cm 高程视差偏置。
+                for radius in (1, 2):
+                    w_sum = 0.0
+                    v_sum = 0.0
+                    for dr in range(-radius, radius + 1):
+                        nr = row + dr
+                        if nr < 0 or nr >= gh:
                             continue
-                        nc = col + dc
-                        if nc < 0 or nc >= gw:
-                            continue
-                        nv = float(self.terrain_height[nr, nc])
-                        if not math.isfinite(nv):
-                            continue
-                        dist = math.hypot(gx - (nc + 0.5), gy - (nr + 0.5))
-                        w = 1.0 / max(1e-3, dist)
-                        w_sum += w
-                        v_sum += w * nv
-                if w_sum > 0.0:
-                    z = round(v_sum / w_sum, 3)
-                    return (z, "navmesh", self._tier_from_height(z))
+                        for dc in range(-radius, radius + 1):
+                            if dr == 0 and dc == 0:
+                                continue
+                            nc = col + dc
+                            if nc < 0 or nc >= gw:
+                                continue
+                            nv = float(self.terrain_height[nr, nc])
+                            if not math.isfinite(nv):
+                                continue
+                            dist = math.hypot(gx - (nc + 0.5), gy - (nr + 0.5))
+                            w = 1.0 / max(1e-3, dist)
+                            w_sum += w
+                            v_sum += w * nv
+                    if w_sum > 0.0:
+                        z = round(v_sum / w_sum, 3)
+                        return (z, "navmesh", self._tier_from_height(z))
 
         tiers = self._get_inferred_tiers()
         if tiers is not None:

@@ -410,13 +410,22 @@ def _detect_nameplate_candidates(
         ring_m[sy - ry1 : sy - ry1 + sbh, sx - rx1 : sx - rx1 + sbw] = False
         if not np.any(ring_m) or float(lum[ry1:ry2, rx1:rx2][ring_m].mean()) < 180.0:
             continue
-        # 与任意常规铭牌存在像素交叠或邻近即跳过，避免臃肿外框取代精准常规框。
-        if any(
-            not (sx + sbw + 10 < px or px + pw + 10 < sx or sy + sbh + 10 < py or py + ph + 10 < sy)
-            for px, py, pw, ph in plates
-        ):
+        # 若雪地补充框与某个常规单字残片（如仅检出尾字 15×13）同基线重合且显著更完整，则替换为完整铭牌框；
+        # 若与已完整的常规铭牌交叠/邻近，则跳过以保留精准常规框。
+        replaced_fragment = False
+        has_overlap = False
+        for idx_p, (px, py, pw, ph) in enumerate(plates):
+            if not (sx + sbw + 10 < px or px + pw + 10 < sx or sy + sbh + 10 < py or py + ph + 10 < sy):
+                has_overlap = True
+                same_line = abs(sy - py) <= max(4, int(round(6.0 * scale))) and abs((sy + sbh) - (py + ph)) <= max(4, int(round(6.0 * scale)))
+                if same_line and sx <= px + 2 and (sx + sbw) >= (px + pw - 2) and sbw >= int(round(pw * 1.45)):
+                    plates[idx_p] = (sx, sy, sbw, sbh)
+                    replaced_fragment = True
+                    break
+        if has_overlap and not replaced_fragment:
             continue
-        plates.append((sx, sy, sbw, sbh))
+        if not replaced_fragment:
+            plates.append((sx, sy, sbw, sbh))
 
     plates.sort(key=lambda rect: (rect[1], rect[0]))
     return plates, cream_mask, stroke_blobs
@@ -500,7 +509,9 @@ def _extract_orange_arrow(
         return None
 
     (_, _), (rw, rh), _ = cv2.minAreaRect(cnt)
-    rect_fill = float(area) / max(1.0, float(rw * rh))
+    # minAreaRect 基于像素中心坐标返回 (w-1, h-1)，加 1.0 还原真实离散外接矩形像素面积，
+    # 避免朝北/贴崖小面积箭头（如 11×5 px）因围栏误差被高估 fill 比而误杀。
+    rect_fill = float(area) / max(1.0, float((rw + 1.0) * (rh + 1.0)))
     max_rect_fill = 0.75 if strict else (0.88 if relaxed_blur else 0.82)
     if rect_fill > max_rect_fill:
         return None
@@ -529,7 +540,8 @@ def _extract_orange_arrow(
     span1 = float(p1.max() - p1.min())
     span2 = float(p2.max() - p2.min())
     min_span, max_span = min(span1, span2), max(span1, span2)
-    if min_span < 3.0 or max_span < 4.0 or (max_span / max(1e-6, min_span)) > 3.20:
+    min_span_req = 3.0 if (strict or player_hint is None) else 2.4
+    if min_span < min_span_req or max_span < 4.0 or (max_span / max(1e-6, min_span)) > 3.20:
         return None
 
     # Evaluate standardized 3rd-moment skewness on BOTH principal axes so wide
@@ -579,7 +591,8 @@ def _extract_orange_arrow(
     proj_ortho = dx_a * (-fy) + dy_a * fx
     height_len = float(proj_facing.max() - proj_facing.min())
     base_len = float(proj_ortho.max() - proj_ortho.min())
-    if height_len < 3.0 or base_len < 3.0:
+    min_axis_req = 3.0 if (strict or player_hint is None) else 2.4
+    if height_len < min_axis_req or base_len < min_axis_req:
         return None
 
     sorted_pf = np.sort(proj_facing)
@@ -655,7 +668,14 @@ def _search_orange_in_mask(
     if num <= 1:
         return None
 
-    min_a = max(20.0, (220.0 if strict else (90.0 if relaxed_blur else 130.0)) * scale * scale)
+    base_min_a = max(20.0, (220.0 if strict else (90.0 if relaxed_blur else 130.0)) * scale * scale)
+    # 局部搜索已由深描边铭牌锁定正下方小区域：角色朝北/贴崖时橙箭头在低倍率下仅露出 20~38 px，
+    # 允许下探至 ~21 px，但强制以纯 UI 橙色（Lab_a>=142, S>=120, H<=16）把关，杜绝棕帽/土崖误报。
+    min_a = (
+        max(16.0, (46.0 if relaxed_blur else 50.0) * scale * scale)
+        if (player_hint is not None and not strict)
+        else base_min_a
+    )
     max_a = (1600.0 if strict else 2600.0) * scale * scale
 
     best: MapOrangeArrowInfo | None = None
@@ -684,6 +704,9 @@ def _search_orange_in_mask(
         )
         if info is None:
             continue
+        if area < base_min_a:
+            if not (info.mean_lab_a >= 142.0 and info.mean_s >= 120.0 and (info.mean_h <= 16.0 or info.mean_h >= 175.0)):
+                continue
 
         score = info.confidence
         if player_hint is not None:
@@ -759,7 +782,9 @@ def _find_nameplate_above_orange_arrow(
     x1 = max(0, int(round(ax - 75.0 * scale)))
     x2 = min(w, int(round(ax + 75.0 * scale)))
     y1 = max(0, int(round(ay - 85.0 * scale)))
-    y2 = max(y1 + 4, int(round(ay - 12.0 * scale)))
+    # 箭头朝南时其上方紧邻角色头部/深色外衣，抬高下界避免把 14×18 角色头像误认作铭牌。
+    bottom_gap = 20.0 if orange.facing_vec[1] > 0.25 else 12.0
+    y2 = max(y1 + 4, int(round(ay - bottom_gap * scale)))
     if x2 - x1 < 12 or y2 - y1 < 6:
         return None
     roi = frame_bgr[y1:y2, x1:x2]
@@ -773,11 +798,11 @@ def _find_nameplate_above_orange_arrow(
     merged = cv2.morphologyEx(edge_pair, cv2.MORPH_CLOSE, np.ones((kh, kw), dtype=np.uint8))
     num, _, stats, _ = cv2.connectedComponentsWithStats(merged, connectivity=8)
     best: tuple[int, tuple[int, int, int, int]] | None = None
-    min_bw = max(10, int(round(16.0 * scale)))
+    min_bw = max(14, int(round(22.0 * scale)))
     max_bw = int(round(260.0 * scale))
     min_bh = max(5, int(round(8.0 * scale)))
-    max_bh = max(12, int(round(34.0 * scale)))
-    min_area = max(18, int(round(35.0 * scale * scale)))
+    max_bh = max(12, int(round(28.0 * scale)))
+    min_area = max(24, int(round(45.0 * scale * scale)))
     for i in range(1, num):
         bx = int(stats[i, cv2.CC_STAT_LEFT])
         by = int(stats[i, cv2.CC_STAT_TOP])
@@ -785,6 +810,8 @@ def _find_nameplate_above_orange_arrow(
         bh = int(stats[i, cv2.CC_STAT_HEIGHT])
         area = int(stats[i, cv2.CC_STAT_AREA])
         if bw < min_bw or bw > max_bw or bh < min_bh or bh > max_bh or area < min_area:
+            continue
+        if float(bw) < float(bh) * 1.15:
             continue
         cx = x1 + bx + bw * 0.5
         if abs(cx - ax) > 45.0 * scale:
@@ -1475,6 +1502,7 @@ def plan_pan_direction(
     not_found_step: int = 0,
     zoomed_max: bool = False,
     last_offscreen_dir: str | None = None,
+    tight_pre_zoom: bool = False,
 ) -> tuple[str | None, int, str]:
     """Plan the next map pan command: ``(direction, hold_ms, reason)``.
 
@@ -1489,11 +1517,11 @@ def plan_pan_direction(
     res_mul = 1.0 if (fw >= 2200 or fh >= 1300) else 1.20
     sweep_res_mul = 1.0 if (fw >= 2200 or fh >= 1300) else 1.15
     tol_mul = 1.18 if zoomed_max else 1.0
-    min_h = (32.0 if zoomed_max else 50.0) * res_mul
-    max_h = (72.0 if zoomed_max else 120.0) * res_mul
-    gain_h = (145.0 if zoomed_max else 240.0) * res_mul
+    min_h = (22.0 if zoomed_max else 40.0) * res_mul
+    max_h = (52.0 if zoomed_max else 85.0) * res_mul
+    gain_h = (120.0 if zoomed_max else 190.0) * res_mul
 
-    def _damp_reversal(direction: str, raw_hold: float, floor_ms: float = 22.0) -> int:
+    def _damp_reversal(direction: str, raw_hold: float, floor_ms: float = 16.0) -> int:
         damp = 0.52 if (last_dir is not None and direction == _OPPOSITE_DIR.get(last_dir)) else 1.0
         return int(round(max(floor_ms, raw_hold * damp)))
 
@@ -1504,8 +1532,8 @@ def plan_pan_direction(
         ex = nx - TARGET_CENTER_X
         ey = ny - TARGET_CENTER_Y
         is_blurred = bool(det.orange_arrow is not None and det.orange_arrow.is_blurred)
-        clear_x = min(CLEAR_TOL_X, 0.14) if zoomed_max else CLEAR_TOL_X
-        clear_y = min(CLEAR_TOL_Y, 0.12) if zoomed_max else CLEAR_TOL_Y
+        clear_x = min(CLEAR_TOL_X, 0.14) if zoomed_max else (0.12 if tight_pre_zoom else CLEAR_TOL_X)
+        clear_y = min(CLEAR_TOL_Y, 0.12) if zoomed_max else (0.10 if tight_pre_zoom else CLEAR_TOL_Y)
         tol_x = (BLUR_TOL_X if is_blurred else clear_x) * tol_mul
         tol_y = (BLUR_TOL_Y if is_blurred else clear_y) * tol_mul
 
@@ -1574,12 +1602,12 @@ def plan_pan_direction(
             )
         if direction is None:
             return (None, 0, "off_screen_boundary_stalled")
-        pull_base = (135.0 if zoomed_max else 165.0) * sweep_res_mul
-        return (direction, _damp_reversal(direction, pull_base, floor_ms=55.0), "pull_off_screen")
+        pull_base = (72.0 if zoomed_max else 105.0) * sweep_res_mul
+        return (direction, _damp_reversal(direction, pull_base, floor_ms=36.0), "pull_off_screen")
 
     # NOT_FOUND：若上一帧刚看到离屏白箭头，先沿记忆方向半步阻尼推进（避免闪现 NOT_FOUND 时立刻重置回 south 死循环）。
     if last_offscreen_dir is not None and not stalled_map.get(last_offscreen_dir, False):
-        mem_hold = int(round((115.0 if zoomed_max else 145.0) * sweep_res_mul))
+        mem_hold = int(round((40.0 if zoomed_max else 92.0) * sweep_res_mul))
         return (last_offscreen_dir, mem_hold, "not_found_memory_continue")
 
     # 螺旋外扩盲扫：前两步连续 south 彻底脱出底部友邻头像栏遮挡区，随后按外扩螺旋覆盖全岛而不绕回原点。
@@ -1781,6 +1809,7 @@ def locate_player_on_map_closed_loop(
     best_zoomed_hit: tuple[float, Frame, MapPlayerLocateFrameResult] | None = None
     min_zoom_snapshot: tuple[Frame, tuple[float, float]] | None = None
     prev_step_in_view_dir: str | None = None
+    offscreen_mem_left = 0
     try:
         from .grid_diff_localizer import MapZoomReader
 
@@ -1819,6 +1848,31 @@ def locate_player_on_map_closed_loop(
                 ocr_reader=ocr_reader,
                 horizontal_scale=hs,
             )
+            # 防误抓 NPC / 友邻铭牌（无橙色箭头）：
+            # 1) 处于最大倍率（或无需放大）时，必须检出真实橙色箭头或显式 OCR 匹配本人姓名，绝不把无箭头铭牌当成最终定位；
+            # 2) 仅在低倍率（not zoomed_to_max）且后续会自动放大验证（zoom_max_after_found）时，允许用清晰铭牌引导居中并放大，
+            #    解决角色面朝正北（yaw≈345°..15°）且紧贴悬崖/建筑时低倍率橙箭头被完全遮挡的死角（放大后仍强制校验橙箭头）。
+            if (
+                result.state == MapPlayerLocateState.IN_VIEW
+                and result.primary is not None
+                and result.primary.source == "nameplate_only_arrow_occluded"
+                and result.primary.orange_arrow is None
+                and (zoomed_to_max or not zoom_max_after_found)
+            ):
+                ocr_matched = bool(
+                    target_name
+                    and result.primary.name_text
+                    and str(target_name).strip() in str(result.primary.name_text)
+                )
+                if not ocr_matched:
+                    result = MapPlayerLocateFrameResult(
+                        state=MapPlayerLocateState.NOT_FOUND,
+                        primary=None,
+                        all_detections=(),
+                        candidate_plate_count=result.candidate_plate_count,
+                        frame_width=result.frame_width,
+                        frame_height=result.frame_height,
+                    )
             last_result = result
             if zoomed_to_max and result.state == MapPlayerLocateState.IN_VIEW and result.primary is not None:
                 fw_r, fh_r = float(max(1, result.frame_width)), float(max(1, result.frame_height))
@@ -1831,15 +1885,17 @@ def locate_player_on_map_closed_loop(
 
             if result.state == MapPlayerLocateState.NOT_FOUND:
                 not_found_step += 1
-                # 若上一步角色还在屏内、居中微调一步后突然消失，说明推过头出界，记忆反方向立即回拉！
+                # 若上一步角色还在屏内、居中微调一步后突然消失，说明推过头出界，记忆反方向立即回拉 1 步！
                 if prev_step_in_view_dir is not None and last_offscreen_dir is None:
                     rev_dir = _OPPOSITE_DIR.get(prev_step_in_view_dir)
                     if rev_dir is not None:
                         last_offscreen_dir = rev_dir
+                        offscreen_mem_left = 1
                 prev_step_in_view_dir = None
             elif result.state == MapPlayerLocateState.IN_VIEW:
                 not_found_step = 0
                 last_offscreen_dir = None
+                offscreen_mem_left = 0
             else:
                 prev_step_in_view_dir = None
 
@@ -1867,9 +1923,14 @@ def locate_player_on_map_closed_loop(
                 fw_q, fh_q = float(max(1, result.frame_width)), float(max(1, result.frame_height))
                 nx_q = result.primary.player_pos[0] / fw_q
                 ny_q = result.primary.player_pos[1] / fh_q
-                # 放大至 max 约绕球心 (0.50, 0.46) 放大 2.4×：仅当角色已居中进内框 [0.38..0.62]×[0.34..0.54] 才直奔放大，
-                # 保证放大后仍 100% 留在屏内不被甩出上/下视口。
-                if 0.38 <= nx_q <= 0.62 and 0.34 <= ny_q <= 0.54:
+                # 放大至 max 约绕球心 (0.50, 0.46) 放大 2.4×：角色进入内框即直奔放大，
+                # 一旦出现同轴反向微调（axis_reversals>=1）则放宽至 [0.22..0.78]×[0.20..0.64]，彻底杜绝低倍率 48ms↔58ms 极限环！
+                zoom_box_ok = (
+                    (0.22 <= nx_q <= 0.78 and 0.20 <= ny_q <= 0.64)
+                    if axis_reversals >= 1
+                    else (0.30 <= nx_q <= 0.70 and 0.26 <= ny_q <= 0.60)
+                )
+                if zoom_box_ok:
                     zoomed_to_max = True
                     zoom_step_start = step + 1
                     axis_reversals = 0
@@ -1889,20 +1950,32 @@ def locate_player_on_map_closed_loop(
                 not_found_step=max(0, not_found_step - 1),
                 zoomed_max=zoomed_to_max,
                 last_offscreen_dir=last_offscreen_dir,
+                tight_pre_zoom=(zoom_max_after_found and not zoomed_to_max),
             )
             if result.state == MapPlayerLocateState.OFF_SCREEN and direction is not None:
                 last_offscreen_dir = direction
+                offscreen_mem_left = 2
                 prev_step_in_view_dir = None
             elif result.state == MapPlayerLocateState.IN_VIEW and direction is not None:
                 prev_step_in_view_dir = direction
             elif reason == "not_found_memory_continue":
-                # 消费一次离屏记忆，若下一帧仍找不到则转入螺旋外扩盲扫
-                last_offscreen_dir = None
+                # 允许多步（最多 3 步）沿离屏记忆方向连续回拉，防止放大 2.4× 甩出视口后仅拉 1 步就反向盲扫。
+                offscreen_mem_left = max(0, offscreen_mem_left - 1)
+                if offscreen_mem_left <= 0:
+                    last_offscreen_dir = None
                 prev_step_in_view_dir = None
             if direction is not None and last_dir is not None and direction == _OPPOSITE_DIR.get(last_dir):
                 axis_reversals += 1
                 if axis_reversals >= 2 and result.state == MapPlayerLocateState.IN_VIEW and result.primary is not None:
-                    direction, hold_ms, reason = None, 0, "centered_damped"
+                    fw_d, fh_d = float(max(1, result.frame_width)), float(max(1, result.frame_height))
+                    nx_d = result.primary.player_pos[0] / fw_d
+                    ny_d = result.primary.player_pos[1] / fh_d
+                    # 仅当角色已落在中央安全平场内（避开 y<0.22 球缘与 y>0.62 底部 Dock）才允许阻尼早停，
+                    # 否则继续减半步长拉回中央，严禁把贴顶边 (y=80) 当作居中结果交给透视网格拟合。
+                    if 0.18 <= nx_d <= 0.82 and 0.22 <= ny_d <= 0.62:
+                        direction, hold_ms, reason = None, 0, "centered_damped"
+                    else:
+                        hold_ms = max(18, int(round(hold_ms * 0.48)))
                 elif axis_reversals >= 2 and not zoomed_to_max:
                     hold_ms = max(45, int(round(hold_ms * 0.55)))
 
@@ -1922,6 +1995,22 @@ def locate_player_on_map_closed_loop(
                     stalled.clear()
                     stall_hits.clear()
                     last_dir = None
+                    # 若放大前因地图卷动止点导致角色仍偏离中心（如极西/极东海岸），预设放大后离屏回拉记忆方向，
+                    # 防止放大 2.4× 甩出视口后盲扫往反方向漂走。
+                    if result.primary is not None:
+                        fw_z, fh_z = float(max(1, result.frame_width)), float(max(1, result.frame_height))
+                        ex_z = result.primary.player_pos[0] / fw_z - TARGET_CENTER_X
+                        ey_z = result.primary.player_pos[1] / fh_z - 0.46
+                        if abs(ex_z) >= abs(ey_z) and abs(ex_z) > 0.12:
+                            last_offscreen_dir = "west" if ex_z < 0.0 else "east"
+                            offscreen_mem_left = 3
+                        elif abs(ey_z) > 0.10:
+                            last_offscreen_dir = "north" if ey_z < 0.0 else "south"
+                            offscreen_mem_left = 3
+                        else:
+                            last_offscreen_dir = None
+                            offscreen_mem_left = 0
+                        prev_step_in_view_dir = None
                     runtime.log("[map_player_locator] 已找到并居中角色，正在放大地图至最大倍率以消除球面曲面影响…")
                     z_fr = _zoom_map_to_max(runtime, clicks=8)
                     if z_fr is not None:

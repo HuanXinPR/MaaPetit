@@ -41,7 +41,12 @@ from .map_player_locator import (
 from .map_session import close_map_safe, is_map_visible, open_map as open_map_session
 from .models import GameWindowClosed, PlayerPosition3D
 from .action_guard import ReversibleActionGuard
-from .terrain_cost import TERRAIN_WATER_DEEP
+from .terrain_cost import (
+    TERRAIN_BUILDING,
+    TERRAIN_CLIFF_1,
+    TERRAIN_RIVER_NARROW,
+    TERRAIN_WATER_DEEP,
+)
 
 Uv = tuple[float, float]
 UvRect = tuple[float, float, float, float]  # (left, top, right, bottom) in [0, 1]
@@ -52,6 +57,10 @@ ELEVATION_PARALLAX_CELLS_PER_LAYER: float = 0.765
 PHASE_LOCK_PARALLAX_CELLS_PER_LAYER: float = 0.883
 # 实机四正交朝向（N/E/S/W）标定：角色铭牌中心在屏幕空间严格位于脚底正上方 2.553±0.0014 格（±0.84 mm），
 # 360° 完全不受橙色箭头公转半径与 PCA 翻转影响。
+# 铭牌中心相对角色脚底的屏幕空间 2D Billboard 纵向偏置（归一化帧高，720p 下约 43.1 px）。
+# 实机跨 300px 纵屏标定（y_norm=0.26 与 0.68）证实：直接将 (plate_cx, plate_cy + dy_px)
+# 经 PerspectiveGridFit 透视投影且 row_offset_cells=0.0，可将全屏透视畸变从 ±29 cm 压至 ±2.5 cm。
+PHASE_LOCK_NAMEPLATE_FOOT_DY_NORM: float = 43.1 / 720.0
 PHASE_LOCK_NAMEPLATE_ROW_OFFSET_CELLS: float = 2.553
 
 
@@ -836,8 +845,9 @@ def resolve_phase_lock_without_atlas(
 def _segment_map_land_mask(bgr: Frame) -> NDArray[np.float32]:
     """跨昼夜/雪季提取 M 图实景陆地掩码（1.0=陆地/沙滩/雪地/广场，0.0=海洋/河流）。
 
-    物理不变量：游戏海面与河水在晴天/黄昏/夜晚/冬雪下均呈现显著青蓝冷色相（B > R + 6 且 H ∈ [74, 134]），
-    而陆地（草地、纯白雪地、暖黄沙滩、灰白广场、建筑）均不落入深海青蓝冷区。
+    物理不变量：游戏真海面与河道为高饱和青蓝色（H∈[82..132], S>=82, B-R>=28, G-R>=14），
+    显式排除森林绿树（H=73..81, S~45, B-R~12）与纯白雪地冷蓝阴影（S~40..75, G≈R），
+    避免纯内陆雪地/绿植误判为海面。
     """
     hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
     b = bgr[:, :, 0].astype(np.int16)
@@ -846,10 +856,117 @@ def _segment_map_land_mask(bgr: Frame) -> NDArray[np.float32]:
     h_ch = hsv[:, :, 0]
     s_ch = hsv[:, :, 1]
     v_ch = hsv[:, :, 2]
-    # 浅海/深海青蓝水域：色相青蓝且具备冷色饱和度，或者暗海面 B 显著高于 R 且偏青绿。
-    is_cyan_water = (h_ch >= 74) & (h_ch <= 134) & (s_ch >= 26) & ((b >= r + 4) | (g >= r + 10))
-    is_dark_water = (v_ch < 118) & (b >= r + 6) & (g >= r + 4)
-    return np.where(is_cyan_water | is_dark_water, 0.0, 1.0).astype(np.float32)
+    is_turquoise_water = (h_ch >= 82) & (h_ch <= 128) & (s_ch >= 82) & (b >= r + 28) & (g >= r + 14)
+    is_deep_sea = (h_ch >= 84) & (h_ch <= 132) & (s_ch >= 62) & (v_ch < 135) & (b >= r + 24) & (g >= r + 12)
+    return np.where(is_turquoise_water | is_deep_sea, 0.0, 1.0).astype(np.float32)
+
+
+def _refine_nameplate_subpixel_center(frame_bgr: Frame, plate_bbox: tuple[int, int, int, int]) -> tuple[float, float]:
+    """还原深描边+亮字芯铭牌的完整外接字形框，返回与绿线峰坐标一致的 0-indexed 像素中心 `(cx, cy)`。
+
+    相比仅用原检出框中心或亮度加权质心，同时消除三类误差：
+    1. 雪地局部框裁掉顶行/底行（如 11px 缺顶 5px -> 16px 全框）导致的 15~20 cm 纵偏；
+    2. 汉字左右笔画墨量不对称导致的 10~15 cm 横向重心偏移（改用完整字形左右外缘中点）；
+    3. `px + pw * 0.5` 与 0-indexed 像素中心 `(x_lo + x_hi) * 0.5` 之间的 0.5 px（1.9 cm）围栏偏置。
+    """
+    px, py, pw, ph = plate_bbox
+    fh, fw = int(frame_bgr.shape[0]), int(frame_bgr.shape[1])
+    cx_def = float(px) + float(max(1, pw) - 1) * 0.5
+    cy_def = float(py) + float(max(1, ph) - 1) * 0.5
+    if fh < 64 or fw < 64 or pw <= 2 or ph <= 2:
+        return (cx_def, cy_def)
+
+    scale720 = float(fh) / 720.0
+    # 横向按同基线字形连通扩搜，可将雪地仅检出 1 个尾字的残片（如 15×13）完整还原为全铭牌（如 66×16），
+    # 遇 >7px 空白字间距即止，避免吞并远处的树影或建筑边。
+    pad_x = max(60, int(round(80.0 * scale720))) if pw < int(round(48.0 * scale720)) else max(6, int(round(8.0 * scale720)))
+    pad_y = max(8, int(round(10.0 * scale720)))
+    x0 = max(0, int(px) - pad_x)
+    x1 = min(fw, int(px + pw) + pad_x)
+    y0 = max(0, int(py) - pad_y)
+    y1 = min(fh, int(py + ph) + pad_y)
+    if x1 <= x0 + 4 or y1 <= y0 + 4:
+        return (cx_def, cy_def)
+
+    patch = frame_bgr[y0:y1, x0:x1]
+    gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY) if patch.ndim == 3 else patch
+    # 用原检测框内亮度分布自适应区分亮白字芯与深棕描边，兼容昼间雪地、黄昏与深色水草背景
+    ix0, ix1 = max(0, int(px) - x0), min(gray.shape[1], int(px + pw) - x0)
+    iy0, iy1 = max(0, int(py) - y0), min(gray.shape[0], int(py + ph) - y0)
+    inner = gray[iy0:iy1, ix0:ix1]
+    if inner.size < 9:
+        return (cx_def, cy_def)
+    p85 = float(np.percentile(inner, 85))
+    bright_thr = max(160.0, min(188.0, p85 - 24.0))
+    dark_thr = min(162.0, p85 - 38.0)
+    if dark_thr < 45.0 or (bright_thr - dark_thr) < 16.0:
+        return (cx_def, cy_def)
+
+    bright_core = (gray > bright_thr).astype(np.uint8)
+    dark_pair = (gray < dark_thr) & (cv2.dilate(bright_core, np.ones((3, 3), dtype=np.uint8)) > 0)
+    # 先在原框横向范围内锁定精确纵行带 [r_top..r_bot]，再沿该 16px 字带向左右扩找连续字符
+    seed_x0 = max(0, ix0 - 2)
+    seed_x1 = min(gray.shape[1], ix1 + 2)
+    row_cnt = dark_pair[:, seed_x0:seed_x1].sum(axis=1)
+    mid_r = max(0, min(len(row_cnt) - 1, int(round(cy_def)) - y0))
+    if int(row_cnt[max(0, mid_r - 2) : min(len(row_cnt), mid_r + 3)].max(initial=0)) < 2:
+        return (cx_def, cy_def)
+
+    max_band_h = max(12, int(round(22.0 * scale720)))
+    r_top, r_bot = mid_r, mid_r
+    while r_top > 0 and row_cnt[r_top - 1] >= 2 and (r_bot - (r_top - 1) + 1) <= max_band_h:
+        r_top -= 1
+    while r_bot + 1 < len(row_cnt) and row_cnt[r_bot + 1] >= 2 and ((r_bot + 1) - r_top + 1) <= max_band_h:
+        r_bot += 1
+
+    col_cnt = dark_pair[r_top : r_bot + 1, :].sum(axis=0)
+    max_gap = max(5, int(round(7.0 * scale720)))
+    c_l = max(0, min(len(col_cnt) - 1, ix0))
+    c_r = max(c_l, min(len(col_cnt) - 1, ix1 - 1))
+    # 向左扩找同基线连续字符（允许 <= max_gap 的字间距）
+    gap = 0
+    k = c_l - 1
+    while k >= 0:
+        if col_cnt[k] >= 2:
+            c_l = k
+            gap = 0
+        else:
+            gap += 1
+            if gap > max_gap:
+                break
+        k -= 1
+    # 向右扩找同基线连续字符
+    gap = 0
+    k = c_r + 1
+    while k < len(col_cnt):
+        if col_cnt[k] >= 2:
+            c_r = k
+            gap = 0
+        else:
+            gap += 1
+            if gap > max_gap:
+                break
+        k += 1
+    # 收紧两端空白像素，并用全字符宽重新精修精确顶/底行边界
+    while c_l < c_r and col_cnt[c_l] < 2:
+        c_l += 1
+    while c_r > c_l and col_cnt[c_r] < 2:
+        c_r -= 1
+    full_w = c_r - c_l + 1
+    if full_w < 6 or full_w > int(round(160.0 * scale720)):
+        return (cx_def, cy_def)
+    row_cnt_full = dark_pair[:, c_l : c_r + 1].sum(axis=1)
+    r_top2, r_bot2 = mid_r, mid_r
+    while r_top2 > 0 and row_cnt_full[r_top2 - 1] >= 3 and (r_bot2 - (r_top2 - 1) + 1) <= max_band_h:
+        r_top2 -= 1
+    while r_bot2 + 1 < len(row_cnt_full) and row_cnt_full[r_bot2 + 1] >= 3 and ((r_bot2 + 1) - r_top2 + 1) <= max_band_h:
+        r_bot2 += 1
+    cx = float(x0) + 0.5 * float(c_l + c_r)
+    cy = float(y0) + 0.5 * float(r_top2 + r_bot2)
+    max_cx_shift = max(10.0, float(full_w) * 0.55) if pw < int(round(48.0 * scale720)) else (10.0 * scale720)
+    if abs(cx - cx_def) > max_cx_shift or abs(cy - cy_def) > 8.0 * scale720:
+        return (cx_def, cy_def)
+    return (cx, cy)
 
 
 def _build_cache_geometry_maps(
@@ -858,7 +975,14 @@ def _build_cache_geometry_maps(
     *,
     cell_scale: int = 2,
 ) -> tuple[NDArray[np.float32], NDArray[np.float32], NDArray[np.bool_]] | None:
-    """直接从本地只读缓存（NVDB 高程场 / 地形码）构建零全景几何参考图（陆地掩码 + 海岸/悬崖边缘图）。"""
+    """直接从本地只读缓存（NVDB 高程场 + BTID 多层地形码）构建多层零全景几何参考图。
+
+    同时利用缓存地图全部信息：
+    - `true_land`：保留真实外海与内陆河塘（`TERRAIN_WATER_DEEP | TERRAIN_RIVER_NARROW` 为 0），
+      内陆建筑/不可走陆地（`TERRAIN_BUILDING`）填为陆地 1，与俯视地图视觉水陆完全一致；
+    - `feat`：融合海岸线 + 河岸线 + 0.6 m 高度阶跃（`|∇h| + TERRAIN_CLIFF_1`）+ 内陆建筑轮廓，
+      为纯内陆无海岸区域提供强结构消歧特征。
+    """
     gw, gh = int(world_grid.width), int(world_grid.height)
     if gw <= 0 or gh <= 0 or elevation_provider is None:
         return None
@@ -878,18 +1002,42 @@ def _build_cache_geometry_maps(
     if th_arr is not None:
         h_grid = _resize_grid(np.isfinite(th_arr).astype(np.float32), True)
         land = np.maximum(land, (h_grid > 0.5).astype(np.float32))
+    tc_resized: NDArray[np.uint8] | None = None
     if tc_arr is not None:
-        tc_grid = _resize_grid((tc_arr != TERRAIN_WATER_DEEP).astype(np.float32), True)
-        land = np.maximum(land, (tc_grid > 0.5).astype(np.float32))
+        tc_resized = (
+            tc_arr.astype(np.uint8)
+            if tc_arr.shape == (gh, gw)
+            else cv2.resize(tc_arr.astype(np.uint8), (gw, gh), interpolation=cv2.INTER_NEAREST)
+        )
+        tc_walk = (tc_resized != TERRAIN_WATER_DEEP) & (tc_resized != TERRAIN_RIVER_NARROW) & (tc_resized != TERRAIN_BUILDING)
+        land = np.maximum(land, tc_walk.astype(np.float32))
     if float(land.mean()) < 0.01 or float(land.mean()) > 0.995:
         return None
 
     walkable_cells = land > 0.5
-    # 海岸线边界梯度
-    gx_l = cv2.Sobel(land, cv2.CV_32F, 1, 0, ksize=3)
-    gy_l = cv2.Sobel(land, cv2.CV_32F, 0, 1, ksize=3)
+    # 用外海 4-邻域泛洪区分外海与内陆空洞，同时保留显式标注的河塘水体 (`TERRAIN_RIVER_NARROW`) 与建筑 (`TERRAIN_BUILDING`)
+    pad_s = np.ones((gh + 2, gw + 2), dtype=np.uint8)
+    pad_s[1:-1, 1:-1] = (~walkable_cells).astype(np.uint8)
+    cv2.floodFill(pad_s, np.zeros((gh + 4, gw + 4), dtype=np.uint8), (0, 0), (2,))
+    outer_sea = pad_s[1:-1, 1:-1] == 2
+    inland_water = (tc_resized == TERRAIN_RIVER_NARROW) if tc_resized is not None else np.zeros((gh, gw), dtype=bool)
+    inland_building = (
+        ((tc_resized == TERRAIN_BUILDING) | ((~walkable_cells) & (~outer_sea) & (~inland_water)))
+        if tc_resized is not None
+        else ((~walkable_cells) & (~outer_sea))
+    )
+    true_land = (~(outer_sea | inland_water)).astype(np.float32)
+
+    # 海岸线 + 内陆河塘岸线梯度
+    gx_l = cv2.Sobel(true_land, cv2.CV_32F, 1, 0, ksize=3)
+    gy_l = cv2.Sobel(true_land, cv2.CV_32F, 0, 1, ksize=3)
     edge = np.hypot(gx_l, gy_l)
-    # 若有 NVDB 真实高程，叠加 0.6 m 悬崖/台地阶梯边缘以支持纯内陆消歧
+    # 叠加内陆建筑/不可走障碍轮廓（俯视地图中建筑与平地雪面具有显著边缘对比）
+    if np.any(inland_building):
+        edge = edge + 0.65 * cv2.GaussianBlur(inland_building.astype(np.float32), (3, 3), 0.8)
+    if tc_resized is not None and np.any(tc_resized == TERRAIN_CLIFF_1):
+        edge = edge + 0.70 * (tc_resized == TERRAIN_CLIFF_1).astype(np.float32)
+    # 叠加 NVDB 0.6 m 悬崖/台地阶梯边缘以支持纯内陆消歧
     if th_arr is not None:
         h_raw = np.asarray(th_arr, dtype=np.float32)
         h_fin = np.isfinite(h_raw)
@@ -899,17 +1047,17 @@ def _build_cache_geometry_maps(
                 h_fill = cv2.resize(h_fill, (gw, gh), interpolation=cv2.INTER_LINEAR).astype(np.float32)
             gx_h = cv2.Sobel(h_fill, cv2.CV_32F, 1, 0, ksize=3)
             gy_h = cv2.Sobel(h_fill, cv2.CV_32F, 0, 1, ksize=3)
-            edge = edge + 0.75 * np.clip(np.hypot(gx_h, gy_h), 0.0, 3.0)
+            edge = edge + 0.85 * np.clip(np.hypot(gx_h, gy_h), 0.0, 3.0)
     emax = float(edge.max())
     if emax > 1e-6:
         edge = edge / emax
 
     sc = max(1, int(cell_scale))
     if sc > 1:
-        land_hi = cv2.resize(land, (gw * sc, gh * sc), interpolation=cv2.INTER_NEAREST).astype(np.float32)
+        land_hi = cv2.resize(true_land, (gw * sc, gh * sc), interpolation=cv2.INTER_NEAREST).astype(np.float32)
         edge_hi = cv2.resize(edge, (gw * sc, gh * sc), interpolation=cv2.INTER_LINEAR).astype(np.float32)
     else:
-        land_hi, edge_hi = land, edge
+        land_hi, edge_hi = true_land, edge
     return land_hi, edge_hi, walkable_cells
 
 
@@ -919,35 +1067,35 @@ def _estimate_coarse_prior_from_min_zoom(
     gt_land_1x: NDArray[np.float32],
     *,
     horizontal_scale: float = 1.0,
-) -> GridPoint | None:
-    """用广角 `zoom=0.0` 画面提取的整岛海岸轮廓与本地缓存 `gt_land` 互相关，给出 `±3 m` 级冷启动粗先验。"""
+) -> tuple[GridPoint, float] | None:
+    """用广角 `zoom=0.0` 中央去球缘视口与缓存 `gt_land` 做双指标（相关+一致率）及次峰门控粗配准。"""
     if min_zoom_bgr.size == 0 or gt_land_1x.size == 0:
         return None
     fh, fw = int(min_zoom_bgr.shape[0]), int(min_zoom_bgr.shape[1])
     gh, gw = int(gt_land_1x.shape[0]), int(gt_land_1x.shape[1])
     hs = max(0.35, min(1.5, float(horizontal_scale)))
-    # 裁剪去 HUD 中央地图视口（避开顶栏、底栏与左侧缩放滑块）
-    x0, x1 = int(round(fw * 0.095)), int(round(fw * 0.94))
-    y0, y1 = int(round(fh * 0.09)), int(round(fh * 0.67))
+    # 避开顶部 3D 球面弯曲天海弧线（y < 0.20 会被误认成北海岸导致 -36 格系统偏置）与底部友邻栏
+    x0, x1 = int(round(fw * 0.12)), int(round(fw * 0.90))
+    y0, y1 = int(round(fh * 0.20)), int(round(fh * 0.65))
     if x1 <= x0 + 64 or y1 <= y0 + 64:
         return None
     crop = min_zoom_bgr[y0:y1, x0:x1]
     f_land = _segment_map_land_mask(crop)
     frac_land = float(f_land.mean())
-    if frac_land < 0.04 or frac_land > 0.96:
+    # 只要视口内包含至少 3% 真实高饱和海面（排除纯内陆 <3% 或纯海面 >90%），即可高置信锁定全岛粗区块
+    if frac_land < 0.10 or frac_land > 0.97:
         return None
 
-    # 720p 下 zoom=0.0 整屏约覆盖 148×92 格（每格约 6.8~8.6 px，按 fh/720 普适缩放）
     scale_y_base = float(fh) / 720.0
     best_score = -1.0
+    best_margin = 0.0
     best_pt: GridPoint | None = None
     px_crop = float(min_zoom_player_uv[0]) * fw - float(x0)
     py_crop = float(min_zoom_player_uv[1]) * fh - float(y0)
 
-    # 给 gt_land 外圈补 32 格纯海（0.0），容忍广角画面超出岛屿栅格边界
-    pad = 36
+    pad = 64
     ref = cv2.copyMakeBorder(gt_land_1x, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=(0.0,))
-    for px_per_cell_x720 in (6.4, 7.2, 8.0, 8.8):
+    for px_per_cell_x720 in (7.8, 8.4, 9.0, 9.6):
         ppc_x = px_per_cell_x720 * scale_y_base * hs
         ppc_y = px_per_cell_x720 * scale_y_base * 0.895
         tw = max(16, int(round(crop.shape[1] / ppc_x)))
@@ -955,22 +1103,37 @@ def _estimate_coarse_prior_from_min_zoom(
         if tw >= ref.shape[1] or th >= ref.shape[0]:
             continue
         tmpl = cv2.resize(f_land, (tw, th), interpolation=cv2.INTER_AREA).astype(np.float32)
-        if float(np.std(tmpl)) < 0.08:
+        if float(np.std(tmpl)) < 0.09:
             continue
-        resp = cv2.matchTemplate(ref, tmpl, cv2.TM_CCOEFF_NORMED)
-        _, peak, _, loc = cv2.minMaxLoc(resp)
-        if math.isfinite(peak) and float(peak) > best_score:
+        cc = cv2.matchTemplate(ref, tmpl, cv2.TM_CCOEFF_NORMED)
+        sq = cv2.matchTemplate(ref, tmpl, cv2.TM_SQDIFF) / float(max(1, tw * th))
+        agree = np.clip(1.0 - np.sqrt(np.maximum(0.0, sq)), 0.0, 1.0)
+        comb = (0.62 * np.maximum(0.0, cc) + 0.38 * agree).astype(np.float32)
+        _, peak, _, loc = cv2.minMaxLoc(comb)
+        if not math.isfinite(peak):
+            continue
+        # 抑制主峰 ±14 格邻域后读取真实次峰，拒绝平坦重名区
+        supp = comb.copy()
+        lx, ly = int(loc[0]), int(loc[1])
+        supp[max(0, ly - 14) : min(supp.shape[0], ly + 15), max(0, lx - 14) : min(supp.shape[1], lx + 15)] = -1.0
+        _, sec, _, _ = cv2.minMaxLoc(supp)
+        margin = float(peak) - (float(sec) if math.isfinite(sec) else 0.0)
+        if float(peak) > best_score:
             best_score = float(peak)
-            u_est = float(loc[0] - pad) + px_crop / ppc_x
-            v_est = float(loc[1] - pad) + py_crop / ppc_y
+            best_margin = margin
+            u_est = float(lx - pad) + px_crop / ppc_x
+            v_est = float(ly - pad) + py_crop / ppc_y
             best_pt = GridPoint(col=u_est, row=v_est)
-    if best_pt is None or best_score < 0.42:
+    if best_pt is None or best_score < 0.56 or best_margin < 0.045:
         return None
     if not (-6.0 <= best_pt.col <= gw + 6.0 and -6.0 <= best_pt.row <= gh + 6.0):
         return None
-    return GridPoint(
-        col=max(0.0, min(float(gw - 1), best_pt.col)),
-        row=max(0.0, min(float(gh - 1), best_pt.row)),
+    return (
+        GridPoint(
+            col=max(0.0, min(float(gw - 1), best_pt.col)),
+            row=max(0.0, min(float(gh - 1), best_pt.row)),
+        ),
+        float(best_score),
     )
 
 
@@ -987,6 +1150,7 @@ def resolve_cold_start_phase_lock_without_atlas(
     search_bounds: MapSearchBounds | None = None,
     min_zoom_frame: Frame | None = None,
     min_zoom_player_uv: Uv | None = None,
+    extra_views: Sequence[tuple[Frame, float, float]] = (),
     chunk_cells: int = 16,
 ) -> RegistrationResult | None:
     """真正零全景冷启动定位：无需 60 步拼接底图，仅凭本地 `NVDB/BTID` 几何真值 + 16×16 绿线相位锁完成全局定位。
@@ -1021,14 +1185,17 @@ def resolve_cold_start_phase_lock_without_atlas(
     gh, gw = int(world_grid.height), int(world_grid.width)
 
     coarse_prior: GridPoint | None = None
+    coarse_score: float = 0.0
     if min_zoom_frame is not None and min_zoom_player_uv is not None:
-        gt_land_1x = walkable_cells.astype(np.float32)
-        coarse_prior = _estimate_coarse_prior_from_min_zoom(
+        gt_solid_1x = cv2.resize(gt_land_hi, (gw, gh), interpolation=cv2.INTER_NEAREST).astype(np.float32)
+        coarse_hit = _estimate_coarse_prior_from_min_zoom(
             min_zoom_frame,
             min_zoom_player_uv,
-            gt_land_1x,
+            gt_solid_1x,
             horizontal_scale=horizontal_scale,
         )
+        if coarse_hit is not None:
+            coarse_prior, coarse_score = coarse_hit
 
     # 用 PerspectiveGridFit 的 4 个 16×16 区块角点建立「屏幕像素 -> 相对格坐标(2px/格)」精确单应矩阵。
     fh, fw = int(plain_bgr.shape[0]), int(plain_bgr.shape[1])
@@ -1063,31 +1230,43 @@ def resolve_cold_start_phase_lock_without_atlas(
         dtype=np.float32,
     )
     h_mat = cv2.getPerspectiveTransform(src_quad, dst_quad)
-    # 屏蔽地图 HUD（顶栏、底栏、左滑块）后做单应拉正
-    valid_src = np.zeros((fh, fw), dtype=np.uint8)
-    valid_src[int(round(fh * 0.085)) : int(round(fh * 0.71)), int(round(fw * 0.095)) : int(round(fw * 0.96))] = 255
-    # 屏蔽右上角开关与角色铭牌区
-    valid_src[0 : int(round(fh * 0.14)), int(round(fw * 0.74)) : fw] = 0
-    ax_p, ay_p = int(round(anchor_uv[0] * fw)), int(round(anchor_uv[1] * fh))
-    valid_src[max(0, ay_p - 28) : min(fh, ay_p + 44), max(0, ax_p - 55) : min(fw, ax_p + 55)] = 0
+    def _prepare_warped_view(view_bgr: Frame, mask_player: bool) -> tuple[NDArray[np.float32], NDArray[np.float32], NDArray[np.bool_], NDArray[np.bool_], float] | None:
+        vsrc = np.zeros((fh, fw), dtype=np.uint8)
+        vsrc[int(round(fh * 0.085)) : int(round(fh * 0.71)), int(round(fw * 0.095)) : int(round(fw * 0.96))] = 255
+        vsrc[0 : int(round(fh * 0.14)), int(round(fw * 0.74)) : fw] = 0
+        if mask_player:
+            ax_p, ay_p = int(round(anchor_uv[0] * fw)), int(round(anchor_uv[1] * fh))
+            vsrc[max(0, ay_p - 28) : min(fh, ay_p + 44), max(0, ax_p - 55) : min(fw, ax_p + 55)] = 0
+        wb = cv2.warpPerspective(view_bgr, h_mat, (win_w, win_h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
+        wv = cv2.warpPerspective(vsrc, h_mat, (win_w, win_h), flags=cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT) > 128
+        if int(wv.sum()) < int(win_w * win_h * 0.25):
+            return None
+        fl = _segment_map_land_mask(wb)
+        gw_gray = cv2.cvtColor(wb, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
+        gx_w = cv2.Sobel(gw_gray, cv2.CV_32F, 1, 0, ksize=3)
+        gy_w = cv2.Sobel(gw_gray, cv2.CV_32F, 0, 1, ksize=3)
+        fe = np.hypot(gx_w, gy_w)
+        iv = cv2.erode(wv.astype(np.uint8) * 255, np.ones((5, 5), dtype=np.uint8)) > 0
+        if int(iv.sum()) < 100:
+            iv = wv
+        fe_max = float(fe[iv].max()) if np.any(iv) else 0.0
+        if fe_max > 1e-6:
+            fe = np.clip(fe / fe_max, 0.0, 1.0)
+        wf = 1.0 - float(fl[wv].mean())
+        return (fl, fe, wv, iv, wf)
 
-    warp_bgr = cv2.warpPerspective(plain_bgr, h_mat, (win_w, win_h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
-    warp_v = cv2.warpPerspective(valid_src, h_mat, (win_w, win_h), flags=cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT) > 128
-    if int(warp_v.sum()) < int(win_w * win_h * 0.25):
+    base_view = _prepare_warped_view(plain_bgr, mask_player=True)
+    if base_view is None:
         return None
-    f_land = _segment_map_land_mask(warp_bgr)
-    gray_w = cv2.cvtColor(warp_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
-    gx_w = cv2.Sobel(gray_w, cv2.CV_32F, 1, 0, ksize=3)
-    gy_w = cv2.Sobel(gray_w, cv2.CV_32F, 0, 1, ksize=3)
-    f_edge = np.hypot(gx_w, gy_w)
-    # 抹除有效掩码边界伪梯度
-    inner_v = cv2.erode(warp_v.astype(np.uint8) * 255, np.ones((5, 5), dtype=np.uint8)) > 0
-    if int(inner_v.sum()) < 100:
-        inner_v = warp_v
-    f_edge_max = float(f_edge[inner_v].max()) if np.any(inner_v) else 0.0
-    if f_edge_max > 1e-6:
-        f_edge = np.clip(f_edge / f_edge_max, 0.0, 1.0)
-    water_frac = 1.0 - float(f_land[warp_v].mean())
+    views_ready: list[tuple[NDArray[np.float32], NDArray[np.float32], NDArray[np.bool_], NDArray[np.bool_], float, float, float]] = [
+        (*base_view, 0.0, 0.0)
+    ]
+    for ex_bgr, du_sh, dv_sh in extra_views:
+        if ex_bgr is not None and ex_bgr.shape[:2] == (fh, fw):
+            ev = _prepare_warped_view(ex_bgr, mask_player=False)
+            if ev is not None:
+                views_ready.append((*ev, float(du_sh), float(dv_sh)))
+    water_frac = base_view[4]
 
     max_kx = max(1, int(math.ceil(gw / cs)))
     max_ky = max(1, int(math.ceil(gh / cs)))
@@ -1141,31 +1320,36 @@ def resolve_cold_start_phase_lock_without_atlas(
             if not bool(np.any(walkable_cells[y_lo:y_hi, x_lo:x_hi])):
                 continue
 
-            # 构造与拉正窗口对齐的缓存几何裁剪片（超界部分视作深海 0.0）
-            cx_hi = int(round((u_c - half_w_c) * sc))
-            cy_hi = int(round((v_c - half_h_c) * sc))
-            ref_land = np.zeros((win_h, win_w), dtype=np.float32)
-            ref_edge = np.zeros((win_h, win_w), dtype=np.float32)
-            sx0, sy0 = max(0, cx_hi), max(0, cy_hi)
-            sx1, sy1 = min(gt_w_hi, cx_hi + win_w), min(gt_h_hi, cy_hi + win_h)
-            if sx1 <= sx0 or sy1 <= sy0:
-                continue
-            dx0, dy0 = sx0 - cx_hi, sy0 - cy_hi
-            ref_land[dy0 : dy0 + (sy1 - sy0), dx0 : dx0 + (sx1 - sx0)] = gt_land_hi[sy0:sy1, sx0:sx1]
-            ref_edge[dy0 : dy0 + (sy1 - sy0), dx0 : dx0 + (sx1 - sx0)] = gt_edge_hi[sy0:sy1, sx0:sx1]
+            # 联合主视口与可选平移视口在缓存几何图上联合打分（无曲变多视口消歧）
+            v_scores: list[float] = []
+            for v_land, v_edge, v_mask, v_inner, v_wf, du_sh, dv_sh in views_ready:
+                cx_hi = int(round((u_c + du_sh - half_w_c) * sc))
+                cy_hi = int(round((v_c + dv_sh - half_h_c) * sc))
+                ref_land = np.zeros((win_h, win_w), dtype=np.float32)
+                ref_edge = np.zeros((win_h, win_w), dtype=np.float32)
+                sx0, sy0 = max(0, cx_hi), max(0, cy_hi)
+                sx1, sy1 = min(gt_w_hi, cx_hi + win_w), min(gt_h_hi, cy_hi + win_h)
+                if sx1 <= sx0 or sy1 <= sy0:
+                    continue
+                dx0, dy0 = sx0 - cx_hi, sy0 - cy_hi
+                ref_land[dy0 : dy0 + (sy1 - sy0), dx0 : dx0 + (sx1 - sx0)] = gt_land_hi[sy0:sy1, sx0:sx1]
+                ref_edge[dy0 : dy0 + (sy1 - sy0), dx0 : dx0 + (sx1 - sx0)] = gt_edge_hi[sy0:sy1, sx0:sx1]
 
-            land_agree = 1.0 - float(np.mean(np.abs(f_land[warp_v] - ref_land[warp_v])))
-            edge_corr = max(0.0, _masked_ncc(f_edge, ref_edge, inner_v))
-            if 0.05 <= water_frac <= 0.95:
-                land_corr = max(0.0, _masked_ncc(f_land, ref_land, warp_v))
-                sc_val = 0.45 * land_corr + 0.30 * land_agree + 0.25 * edge_corr
-            else:
-                sc_val = 0.30 * land_agree + 0.70 * edge_corr
+                land_agree = 1.0 - float(np.mean(np.abs(v_land[v_mask] - ref_land[v_mask])))
+                edge_corr = max(0.0, _masked_ncc(v_edge, ref_edge, v_inner))
+                if 0.05 <= v_wf <= 0.95:
+                    land_corr = max(0.0, _masked_ncc(v_land, ref_land, v_mask))
+                    v_scores.append(0.42 * land_corr + 0.33 * land_agree + 0.25 * edge_corr)
+                else:
+                    v_scores.append(0.30 * land_agree + 0.70 * edge_corr)
+            if not v_scores:
+                continue
+            sc_val = float(sum(v_scores) / len(v_scores))
 
             if coarse_prior is not None:
                 d_prior = math.hypot(u_c - coarse_prior.col, v_c - coarse_prior.row)
-                # 广角轮廓先验引导：距离越近加权越高，消除纯内陆无海岸重名块歧义
-                sc_val += 0.35 * math.exp(-0.5 * (d_prior / 10.0) ** 2)
+                prior_w = 0.28 if coarse_score >= 0.65 else 0.18
+                sc_val += prior_w * math.exp(-0.5 * (d_prior / 8.0) ** 2)
             scored.append((sc_val, u_c, v_c))
 
     if not scored:
@@ -1174,39 +1358,17 @@ def resolve_cold_start_phase_lock_without_atlas(
     best_sc, best_u, best_v = scored[0]
     second_sc = scored[1][0] if len(scored) >= 2 else 0.0
     margin = best_sc - second_sc
-    min_req = 0.48 if coarse_prior is not None else 0.44
-    min_margin = 0.035 if len(scored) >= 2 else 0.0
+    min_req = 0.44
+    min_margin = 0.060 if len(scored) >= 2 else 0.0
+    # 严禁在次峰间隔不足时瞎猜位置下地乱走：直接返回 None 触发上层大地图平移多视口消歧或显式报错！
     if best_sc < min_req or (len(scored) >= 2 and margin < min_margin):
-        # 若有高质量广角粗先验且单块相位解缠直接有效，则以广角先验兜底解缠（避免在极平坦内陆雪地无故失败）
-        if coarse_prior is not None:
-            ez_f, _, _ = elevation_provider.sample_elevation(coarse_prior.col, coarse_prior.row)
-            ev_f = max(-1.5, min(8.0, float(ez_f))) if (ez_f is not None and math.isfinite(float(ez_f))) else 0.0
-            fb_u, fb_v = world_grid.green_grid_phase_to_continuous(
-                rel.col,
-                rel.row,
-                prior_u=coarse_prior.col,
-                prior_v=coarse_prior.row,
-                elevation_m=ev_f,
-                parallax_cells_per_layer=parallax_cells_per_layer,
-                row_offset_cells=row_offset_cells,
-                chunk_size=chunk_cells,
-            )
-            if 0.0 <= fb_u < float(gw) and 0.0 <= fb_v < float(gh):
-                return RegistrationResult(
-                    point=GridPoint(col=fb_u, row=fb_v),
-                    score=min(0.88, max(0.55, best_sc)),
-                    second_peak_margin=max(0.0, margin),
-                    error_cells=0.18,
-                    used_perspective_grid=True,
-                    stage="cold_phase_lock",
-                )
         return None
 
     return RegistrationResult(
         point=GridPoint(col=best_u, row=best_v),
-        score=min(0.95, float(best_sc)),
+        score=min(0.96, float(best_sc)),
         second_peak_margin=max(0.0, float(margin)),
-        error_cells=0.12,
+        error_cells=0.10,
         used_perspective_grid=True,
         stage="cold_phase_lock",
     )
@@ -2517,6 +2679,13 @@ class GridDiffCalibrator:
                 if det is None:
                     # 在线定位未在视口内检测到角色时严禁拿屏幕中心伪坐标冒充高精度定位，直接显式返回 None。
                     return None
+                if (
+                    det.source == "nameplate_only_arrow_occluded"
+                    and det.orange_arrow is None
+                    and not (self_name and det.name_text and self_name in det.name_text)
+                ):
+                    # 绝不把无橙色箭头的 NPC / 友邻铭牌当成玩家定位。
+                    return None
                 if det is not None:
                     fx, fy = det.effective_foot_pos
                     eff_anchor = (float(fx) / float(fw), float(fy) / float(fh))
@@ -2524,15 +2693,16 @@ class GridDiffCalibrator:
                     eff_player_anchor = (float(px_c) / float(fw), float(py_c) / float(fh))
                     if det.nameplate_bbox is not None:
                         px, py, pw, ph = det.nameplate_bbox
-                        plate_cx = float(px) + float(pw) * 0.5
-                        plate_cy = float(py) + float(ph) * 0.5
-                        # 实机四正交朝向证实：白色铭牌纵向中心为 360° 零公转锚点（std=0.0014 格）；
-                        # 纯白雪地边缘若左侧/右侧树影粘连拉宽铭牌框（|plate_cx - player_pos_x| > 16px@720p），
-                        # 横向回退 player_pos_x，纵向仍保留零公转 plate_cy。
+                        plate_cx, plate_cy = _refine_nameplate_subpixel_center(frame, det.nameplate_bbox)
+                        # 实机跨 300px 纵屏标定证实：铭牌中心在屏幕空间严格位于角色脚底正上方恒定 2D Billboard
+                        # 偏移 `PHASE_LOCK_NAMEPLATE_FOOT_DY_NORM * fh`（720p 下 43.1px，360° 零公转误差），
+                        # 直接投射脚底像素并置 `row_offset_cells=0.0` 可消除上下屏透视压缩导致的 ±29cm 漂移。
+                        # 纯白雪地边缘若树影粘连拉宽铭牌框（|plate_cx - player_pos_x| > 16px@720p），横向回退 player_pos_x。
                         max_x_diff = 16.0 * (float(fh) / 720.0)
                         eff_px = float(px_c) if abs(plate_cx - float(px_c)) > max_x_diff else plate_cx
-                        eff_phase_anchor = (eff_px / float(fw), plate_cy / float(fh))
-                        eff_phase_row_offset = PHASE_LOCK_NAMEPLATE_ROW_OFFSET_CELLS
+                        eff_foot_py = min(float(fh - 1), plate_cy + PHASE_LOCK_NAMEPLATE_FOOT_DY_NORM * float(fh))
+                        eff_phase_anchor = (eff_px / float(fw), eff_foot_py / float(fh))
+                        eff_phase_row_offset = 0.0
                         if eff_plate_box is None:
                             eff_plate_box = (
                                 max(0.0, px / float(fw)),
@@ -2617,30 +2787,45 @@ class GridDiffCalibrator:
                                     )
                                     if pl_res2 is not None:
                                         pl_res = pl_res2
-                        return phase_mapper.cell_to_position3d(
-                            pl_res.point.col,
-                            pl_res.point.row,
-                            yaw_deg=yaw_deg,
-                            yaw_known=(yaw_deg is not None),
-                            calibration_mode=self.mode,
-                            source="grid_diff:phase_lock",
-                            confidence=float(pl_res.score),
-                            timestamp=time.time(),
-                            meta={
-                                "swipes_used": pan_steps,
-                                "opened_map_here": opened_here,
-                                "cardinal8": cardinal8,
-                                "zoom_fraction": zoom_reading.fraction,
-                                "zoom_endpoint": zoom_reading.endpoint.value,
-                                "registration_stage": pl_res.stage,
-                                "used_perspective_grid": True,
-                                "error_cells": round(float(pl_res.error_cells), 3),
-                                "zero_atlas_phase_lock": True,
-                            },
-                        )
-                elif phase_mapper.elevation_provider is not None:
-                    # 零先验冷启动零全景通路：当磁盘无 60 步拼接 pano.png 时，直接利用本地缓存 NVDB/BTID 几何轮廓
-                    # 与 16×16 绿线透视拉正枚举稀疏 chunk，彻底摆脱对拼接底图的依赖。
+                        # 热相位锁陆地可站立硬护栏：若解缠坐标及其 ±1 格邻域全落入深海，说明先验已漂跨 16×16 区块，
+                        # 禁止返回深海误坐标，直接转交零先验冷启动全局重新锁块！
+                        hot_in_deep_sea = False
+                        if phase_mapper.elevation_provider is not None:
+                            tc_chk = getattr(phase_mapper.elevation_provider, "terrain_code", None)
+                            if tc_chk is not None and tc_chk.ndim == 2:
+                                th_c, tw_c = int(tc_chk.shape[0]), int(tc_chk.shape[1])
+                                ci_c = int(math.floor(pl_res.point.col))
+                                ri_c = int(math.floor(pl_res.point.row))
+                                if 0 <= ri_c < th_c and 0 <= ci_c < tw_c:
+                                    patch_tc = tc_chk[max(0, ri_c - 1) : min(th_c, ri_c + 2), max(0, ci_c - 1) : min(tw_c, ci_c + 2)]
+                                    if patch_tc.size > 0 and bool(np.all(patch_tc == TERRAIN_WATER_DEEP)):
+                                        hot_in_deep_sea = True
+                        if not hot_in_deep_sea:
+                            return phase_mapper.cell_to_position3d(
+                                pl_res.point.col,
+                                pl_res.point.row,
+                                yaw_deg=yaw_deg,
+                                yaw_known=(yaw_deg is not None),
+                                calibration_mode=self.mode,
+                                source="grid_diff:phase_lock",
+                                confidence=float(pl_res.score),
+                                timestamp=time.time(),
+                                meta={
+                                    "swipes_used": pan_steps,
+                                    "opened_map_here": opened_here,
+                                    "cardinal8": cardinal8,
+                                    "zoom_fraction": zoom_reading.fraction,
+                                    "zoom_endpoint": zoom_reading.endpoint.value,
+                                    "registration_stage": pl_res.stage,
+                                    "used_perspective_grid": True,
+                                    "error_cells": round(float(pl_res.error_cells), 3),
+                                    "zero_atlas_phase_lock": True,
+                                },
+                            )
+                        pl_res = None
+                if (direct_prior is None or pl_res is None) and phase_mapper.elevation_provider is not None:
+                    # 零先验冷启动零全景通路：当磁盘无 60 步拼接 pano.png 时，直接利用本地缓存 NVDB/BTID 多层几何
+                    # 与 16×16 绿线透视拉正枚举稀疏 chunk；单帧纯内陆若次峰不足，原地平移大地图 1~2 步联合消歧！
                     has_disk_pano = bool(
                         store is not None
                         and any((store.load_pano(cand_c) is not None) for cand_c in cids)
@@ -2663,6 +2848,65 @@ class GridDiffCalibrator:
                             min_zoom_frame=min_zoom_frame,
                             min_zoom_player_uv=min_zoom_player_uv,
                         )
+                        if (
+                            cold_res is None
+                            and plain_frame is None
+                            and callable(getattr(runtime, "hold_key", None))
+                            and callable(getattr(runtime, "capture", None))
+                            and not getattr(runtime, "stopped", False)
+                        ):
+                            # 单帧纯内陆平地存在重名块时，保持角色原地不动，仅平移 M 大地图（zoom=max 无曲变）
+                            # 1~2 步引入邻近海岸/河道/悬崖地标联合投票消歧！
+                            fit0 = extract_green_grid_perspective_fit(
+                                frame, eff_grid_frame, horizontal_scale=eff_hs, anchor_uv=eff_phase_anchor
+                            )
+                            if fit0 is not None:
+                                fh_p, fw_p = int(frame.shape[0]), int(frame.shape[1])
+                                y_mid = 0.5 * (fit0.y0_norm + fit0.y1_norm)
+                                x0_mid = fit0.x0_intercept_norm + fit0.x0_slope_per_y_norm * y_mid
+                                x1_mid = fit0.x1_intercept_norm + fit0.x1_slope_per_y_norm * y_mid
+                                ppc_x = max(6.0, abs(x1_mid - x0_mid) * fw_p / 16.0)
+                                ppc_y = max(6.0, abs(fit0.y1_norm - fit0.y0_norm) * fh_p / 16.0)
+                                x0_c, x1_c = int(fw_p * 0.18), int(fw_p * 0.84)
+                                y0_c, y1_c = int(fh_p * 0.14), int(fh_p * 0.66)
+                                prev_g = cv2.cvtColor(frame[y0_c:y1_c, x0_c:x1_c], cv2.COLOR_BGR2GRAY).astype(np.float32)
+                                win_han = cv2.createHanningWindow((x1_c - x0_c, y1_c - y0_c), cv2.CV_32F)
+                                extra_views: list[tuple[Frame, float, float]] = []
+                                cum_du, cum_dv = 0.0, 0.0
+                                for pan_act in ("left", "forward", "right", "backward"):
+                                    if getattr(runtime, "stopped", False):
+                                        break
+                                    runtime.hold_key(pan_act, 0.24)
+                                    sleep_fn = getattr(runtime, "sleep", None)
+                                    if callable(sleep_fn):
+                                        sleep_fn(0.18)
+                                    fr_sh = runtime.capture()
+                                    if fr_sh is None or fr_sh.shape[:2] != (fh_p, fw_p):
+                                        break
+                                    cur_g = cv2.cvtColor(fr_sh[y0_c:y1_c, x0_c:x1_c], cv2.COLOR_BGR2GRAY).astype(np.float32)
+                                    (dx_p, dy_p), resp_p = cv2.phaseCorrelate(prev_g, cur_g, win_han)
+                                    prev_g = cur_g
+                                    if resp_p < 0.08 or math.hypot(dx_p, dy_p) < 8.0:
+                                        continue
+                                    # 背景图像移动 (dx_p, dy_p) 意味着视口中心在世界地图上反向移动 (-dx_p/ppc_x, -dy_p/ppc_y)
+                                    cum_du -= float(dx_p) / ppc_x
+                                    cum_dv -= float(dy_p) / ppc_y
+                                    extra_views.append((fr_sh, cum_du, cum_dv))
+                                    cold_res = resolve_cold_start_phase_lock_without_atlas(
+                                        frame,
+                                        eff_grid_frame,
+                                        eff_phase_anchor,
+                                        world_grid=phase_mapper.world_grid,
+                                        elevation_provider=phase_mapper.elevation_provider,
+                                        row_offset_cells=eff_phase_row_offset,
+                                        horizontal_scale=eff_hs,
+                                        search_bounds=cold_bounds,
+                                        min_zoom_frame=min_zoom_frame,
+                                        min_zoom_player_uv=min_zoom_player_uv,
+                                        extra_views=extra_views,
+                                    )
+                                    if cold_res is not None:
+                                        break
                         if cold_res is not None:
                             return phase_mapper.cell_to_position3d(
                                 cold_res.point.col,
