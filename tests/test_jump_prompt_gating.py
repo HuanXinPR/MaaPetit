@@ -365,3 +365,173 @@ def test_minimap_goto_planned_jump_without_prompt_blocks_edge_and_detours(
     assert all(k != "space" for _, k in adapter.events)
     assert any(((8, 10), (8, 9)) in bset for bset in seen_blocked_edges)
     assert any("已封禁不可跳边" in m for m in logs)
+
+
+def test_execute_timed_step_jump_skips_count_and_settle_when_tap_jump_returns_false() -> None:
+    """`tap_jump` 返回 False（未实际发出按键输入）时，绝不可累计跳跃次数或等待落地收招。"""
+    t = [0.0]
+    sleeps: list[float] = []
+    tap_calls = [0]
+
+    def _sleep(dt: float) -> None:
+        sleeps.append(dt)
+        t[0] += dt
+
+    def _tap_refused() -> bool:
+        tap_calls[0] += 1
+        return False
+
+    outcome = execute_timed_step_jump(
+        press_dir=lambda: None,
+        release_dir=lambda: None,
+        tap_jump=_tap_refused,
+        has_prompt=lambda: True,
+        post_space_hold_s=0.20,
+        landing_settle_s=0.80,
+        max_approach_s=0.15,
+        poll_interval_s=0.05,
+        sleep_fn=_sleep,
+        monotonic_fn=lambda: t[0],
+    )
+    assert tap_calls[0] >= 1
+    assert outcome.jumps_triggered == 0
+    assert outcome.triggered_at_s == ()
+    assert outcome.timed_out
+    assert all(dt < 0.5 for dt in sleeps)
+
+
+def test_coastal_route_test_gates_all_jump_branches_on_prompt_visible(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """巡海路径中规划跳点、光流受阻和低纹理停滞分支均须由 `has_jump_prompt` 统一门控。"""
+    import maapetit.agent.action.coastal_route_test as crt_mod
+    from maapetit.agent.action.coastal_route_test import CoastalPatrolPlan, CoastalWaypoint, run_coastal_route_test
+
+    cache_root = tmp_path / "cache"
+    store = IslandCacheStore(cache_root / "islands")
+    island_id = "coastal_jump_gate_island"
+    gh, gw, res_px = 16, 16, 32
+    pano = np.full((gh * res_px, gw * res_px, 3), (110, 155, 110), dtype=np.uint8)
+    grid = WeightedTraversableGrid(
+        cost=np.ones((gh, gw), dtype=np.float32),
+        jump_mask=np.zeros((gh, gw), dtype=np.uint8),
+        terrain_code=np.full((gh, gw), TERRAIN_FLAT, dtype=np.uint8),
+        resolution_px=res_px,
+        pano_w=gw * res_px,
+        pano_h=gh * res_px,
+    )
+    meta = {
+        "island_id": island_id,
+        "planet_name": "巡海门控测试星",
+        "flat_rectified": True,
+        "pano_w": gw * res_px,
+        "pano_h": gh * res_px,
+        "tile_px": float(res_px),
+        "grid_resolution_px": res_px,
+        "world_grid": {"gx_min": 320, "gz_min": 128, "width": gw, "height": gh, "meters_per_cell": 0.6},
+    }
+    store.save_pano(island_id, pano)
+    store.save_meta(island_id, meta)
+    store.save_grid(island_id, grid)
+    store.save_objects(island_id, MapObjectResult())
+
+    p0 = grid.cell_to_world(8, 10)
+    p1 = grid.cell_to_world(8, 9)
+    p2 = grid.cell_to_world(9, 9)
+    plan = CoastalPatrolPlan(
+        waypoints=(
+            CoastalWaypoint(p0[0], p0[1], True, 0.0, 270.0),
+            CoastalWaypoint(p1[0], p1[1], True, 90.0, 0.0),
+            CoastalWaypoint(p2[0], p2[1], True, 90.0, 0.0),
+        ),
+        total_length_m=1.2,
+        jump_count=3,
+        anchor_count=3,
+        clockwise=True,
+    )
+    monkeypatch.setattr(crt_mod, "build_coastal_patrol_plan", lambda *a, **kw: plan)
+    monkeypatch.setattr(
+        crt_mod,
+        "render_coastal_patrol_image",
+        lambda _pano_img, _plan, out_path, *_a, **_kw: Path(out_path),
+    )
+    monkeypatch.setattr(crt_mod, "pitch_to_top_down", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        crt_mod,
+        "_locate_player_anchor",
+        lambda *a, **kw: SimpleNamespace(x=p0[0], y=p0[1], yaw_deg=270.0, yaw_known=True, confidence=0.95),
+    )
+
+    fake_frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+
+    def _run_case(prompt_flag: bool) -> list[tuple[str, object]]:
+        monkeypatch.setattr(crt_mod, "has_jump_prompt", lambda *a, **kw: prompt_flag)
+        verdicts = iter([MotionVerdict.WALL_STOP, MotionVerdict.LOW_TEXTURE, MotionVerdict.WALL_SLIDE])
+        monkeypatch.setattr(
+            crt_mod.SparseLkMotionMonitor,
+            "observe",
+            lambda self, *_a, **_kw: LkMotionSample(
+                d_right_m=0.0,
+                d_fwd_m=0.0,
+                v_fwd_mps=0.0,
+                v_lat_mps=0.0,
+                eta_fwd=0.0,
+                eta_lat=0.0,
+                observability=0.9,
+                inliers=16,
+                verdict=next(verdicts, MotionVerdict.WALL_STOP),
+            ),
+        )
+        adapter = _RecordingAdapter()
+
+        class _FakeDriver:
+            sprint_controller = SimpleNamespace(is_active=lambda _f: False)
+
+            def __init__(self) -> None:
+                self.adapter = adapter
+
+            def move(self, _f: float, _s: float) -> None:
+                pass
+
+            def turn(self, _dx: int, _dy: int = 0) -> None:
+                pass
+
+            def set_sprint(self, _w: bool, **_: object) -> None:
+                pass
+
+            def release_all(self) -> None:
+                pass
+
+        class _StopRuntime:
+            def __init__(self) -> None:
+                self.ticks = 0
+                self.stopped = False
+
+            def log(self, _m: str, **_: object) -> None:
+                pass
+
+            def sleep(self, _s: float) -> None:
+                self.ticks += 1
+                if self.ticks >= 4:
+                    self.stopped = True
+
+            def capture(self) -> np.ndarray:
+                return fake_frame
+
+        run_coastal_route_test(
+            _StopRuntime(),
+            island_id=island_id,
+            laps=1,
+            export_only=False,
+            cache_root=cache_root / "islands",
+            motion_driver=_FakeDriver(),
+        )
+        return adapter.events
+
+    # 画面无跳跃键时，即便规划 wp.jump=True 且光流受阻/低纹理停滞，仍须 0 次按 Space。
+    events_no_prompt = _run_case(False)
+    assert all(k != "space" for _, k in events_no_prompt)
+    # 画面亮起跳跃键时正常触发跳跃。
+    events_with_prompt = _run_case(True)
+    assert any(ev == ("down", "space") for ev in events_with_prompt)

@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 from collections import defaultdict, deque
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 import heapq
 import math
@@ -940,6 +941,30 @@ def _ssfa_funnel_corridor(
     return path
 
 
+def _segment_hits_barriers(
+    a: Point2D,
+    b: Point2D,
+    barriers: tuple[DynamicBarrierSegment, ...],
+    *,
+    margin_m: float = 0.05,
+) -> bool:
+    return bool(barriers) and any(bar.intersects_segment(a, b, margin_m=margin_m) for bar in barriers)
+
+
+def _polyline_hits_barriers(
+    pts: Sequence[Point2D],
+    barriers: tuple[DynamicBarrierSegment, ...],
+    *,
+    margin_m: float = 0.05,
+) -> bool:
+    if not barriers:
+        return False
+    for i in range(len(pts) - 1):
+        if _segment_hits_barriers(pts[i], pts[i + 1], barriers, margin_m=margin_m):
+            return True
+    return False
+
+
 def plan_navmesh_path(
     graph: NavMeshGraph,
     start_xz: Point2D,
@@ -1021,6 +1046,9 @@ def plan_navmesh_path(
                 for bar in barriers
             ):
                 continue
+            if nxt == g_poly and _segment_hits_barriers(nxt_pt, g_pt, barriers, margin_m=0.05):
+                # 动态空气墙横切目标多边形内部：拒绝从被挡侧进入 g_poly，允许 A* 从另一侧未受阻门户绕入。
+                continue
             seg_d = _dist2(cur_pt, portal.takeoff_xz if portal.takeoff_xz is not None else portal.mid_xz)
             if portal.takeoff_xz is not None and portal.landing_xz is not None:
                 seg_d += _dist2(portal.takeoff_xz, portal.landing_xz)
@@ -1058,6 +1086,7 @@ def plan_navmesh_path(
     seg_start = s_pt
     seg_start_poly = s_poly
     seg_portals: list[tuple[Point2D, Point2D]] = []
+    seg_portal_mids: list[Point2D] = []
     seg_polys: list[int] = [s_poly]
     jump_count = 0
 
@@ -1065,13 +1094,22 @@ def plan_navmesh_path(
         run_start: Point2D,
         run_end: Point2D,
         run_portals: list[tuple[Point2D, Point2D]],
+        run_portal_mids: list[Point2D],
         run_polys: list[int],
     ) -> None:
         pts = _ssfa_funnel_corridor(run_start, run_end, run_portals, agent_radius_m=agent_radius_m)
+        if barriers and _polyline_hits_barriers(pts, barriers, margin_m=0.05):
+            # SSFA 拉直切角穿过动态空气墙时，回退至 A* 已逐段校验无穿墙的门户中点折线。
+            fallback_pts: list[Point2D] = [run_start]
+            for mid_pt in run_portal_mids:
+                if _dist2(fallback_pts[-1], mid_pt) > 0.03:
+                    fallback_pts.append(mid_pt)
+            if _dist2(fallback_pts[-1], run_end) > 0.03:
+                fallback_pts.append(run_end)
+            pts = fallback_pts
         last_idx = len(pts) - 1
-        # 拐点推离后再做安全共线抽稀：消除 0.2~0.4m 同向微碎段，避免反复松手重启吃死区。
-        if len(run_wps := []) == 0:
-            pass
+        # 拐点推离后再做安全共线抽稀：每一步均重新校验动态障碍约束，严禁推离或抽稀重新穿墙。
+        run_wps: list[NavMeshWaypoint] = []
         for idx_p, pt_xz in enumerate(pts):
             loc_p = graph.locate_point(pt_xz[0], pt_xz[1], max_snap_m=1.2)
             pid = loc_p[0] if loc_p is not None else run_polys[min(idx_p, len(run_polys) - 1)]
@@ -1080,11 +1118,21 @@ def plan_navmesh_path(
                 pt_clr, pushed = graph.point_clearance_and_push(
                     pt_xz, py, desired_clearance_m=corner_push_clearance_m
                 )
-                pt_xz = pushed
-                loc_pushed = graph.locate_point(pt_xz[0], pt_xz[1], y_hint=py, max_snap_m=0.5)
-                if loc_pushed is not None:
-                    pid = loc_pushed[0]
-                    py = graph.polygon_height(pid)
+                prev_ref = (run_wps[-1].x, run_wps[-1].z) if run_wps else pts[idx_p - 1]
+                next_ref = pts[idx_p + 1]
+                push_safe = not barriers or (
+                    not any(bar.contains_point(pushed[0], pushed[1], margin_m=0.05) for bar in barriers)
+                    and not _segment_hits_barriers(prev_ref, pushed, barriers, margin_m=0.05)
+                    and not _segment_hits_barriers(pushed, next_ref, barriers, margin_m=0.05)
+                )
+                if push_safe:
+                    pt_xz = pushed
+                    loc_pushed = graph.locate_point(pt_xz[0], pt_xz[1], y_hint=py, max_snap_m=0.5)
+                    if loc_pushed is not None:
+                        pid = loc_pushed[0]
+                        py = graph.polygon_height(pid)
+                else:
+                    pt_clr, _ = graph.point_clearance_and_push(pt_xz, py, desired_clearance_m=0.0)
             else:
                 pt_clr, _ = graph.point_clearance_and_push(pt_xz, py, desired_clearance_m=0.0)
             wp = NavMeshWaypoint(
@@ -1109,7 +1157,11 @@ def plan_navmesh_path(
                 c_wp = run_wps[i_s + 1]
                 perp_d, _, _ = _point_to_segment_dist_and_proj((b_wp.x, b_wp.z), (a_wp.x, a_wp.z), (c_wp.x, c_wp.z))
                 can_skip = False
-                if perp_d <= 0.16 and abs(a_wp.y - c_wp.y) <= WALK_STEP_TOL:
+                if (
+                    perp_d <= 0.16
+                    and abs(a_wp.y - c_wp.y) <= WALK_STEP_TOL
+                    and not _segment_hits_barriers((a_wp.x, a_wp.z), (c_wp.x, c_wp.z), barriers, margin_m=0.05)
+                ):
                     can_skip = True
                     seg_len = _dist2((a_wp.x, a_wp.z), (c_wp.x, c_wp.z))
                     n_chk = max(2, int(math.ceil(seg_len / 0.6)))
@@ -1140,12 +1192,13 @@ def plan_navmesh_path(
     for portal in portal_chain:
         if portal.kind == "walk":
             seg_portals.append((portal.left, portal.right))
+            seg_portal_mids.append(portal.mid_xz)
             seg_polys.append(portal.dst_poly)
         else:
             # 先拉直抵达起跳点的行走段
             takeoff = portal.takeoff_xz if portal.takeoff_xz is not None else portal.mid_xz
             landing = portal.landing_xz if portal.landing_xz is not None else portal.mid_xz
-            _emit_walk_run(seg_start, takeoff, seg_portals, seg_polys)
+            _emit_walk_run(seg_start, takeoff, seg_portals, seg_portal_mids, seg_polys)
             # 标记起跳与落地跨层跳跃点
             jump_count += 1
             j_kind: Literal["step_up", "step_down"] = "step_up" if portal.kind == "step_up" else "step_down"
@@ -1163,9 +1216,12 @@ def plan_navmesh_path(
             seg_start = landing
             seg_start_poly = portal.dst_poly
             seg_portals = []
+            seg_portal_mids = []
             seg_polys = [seg_start_poly]
 
-    _emit_walk_run(seg_start, g_pt, seg_portals, seg_polys)
+    _emit_walk_run(seg_start, g_pt, seg_portals, seg_portal_mids, seg_polys)
+    if barriers and _polyline_hits_barriers([(w.x, w.z) for w in waypoints], barriers, margin_m=0.05):
+        return NavMeshPath((), (), 0.0, float("inf"), 0, False, s_snap, g_snap)
     total_dist = sum(
         _dist2((waypoints[i].x, waypoints[i].z), (waypoints[i + 1].x, waypoints[i + 1].z))
         for i in range(len(waypoints) - 1)

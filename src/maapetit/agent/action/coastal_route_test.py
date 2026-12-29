@@ -714,21 +714,19 @@ def run_coastal_route_test(
             kf, ks, body_off = modulator.step(u_fwd, u_strafe)
             last_body_offset_deg = body_off
 
-            need_jump = (
-                (bool(prev_wp.jump) and math.hypot(pose.x - prev_wp.x, pose.y - prev_wp.y) <= res_px * 1.5)
-                or (bool(wp.jump) and dist_wp <= res_px * 1.45)
-            )
             cur_frame = runtime.capture()
             # 贴海侧移观海保持平稳常速行走（不强开冲刺，保证贴海轨迹与视角极其稳定）。
             driver.set_sprint(False, frame=cur_frame, now=now)
             driver.move(float(kf), float(ks))
-            if (kf != 0 or ks != 0) and (need_jump or (cur_frame is not None and has_jump_prompt(
+            prompt_visible = cur_frame is not None and has_jump_prompt(
                 cur_frame,
                 vertical_scale=getattr(runtime, "capture_vertical_scale", 1.0),
                 horizontal_scale=getattr(runtime, "capture_horizontal_scale", 1.0),
-            ))):
+            )
+            if (kf != 0 or ks != 0) and prompt_visible:
+                # 游戏内仅靠近真实可跳沿才会亮起 `[␣]` 跳跃键，规划跳点与普通巡海均以画面跳跃键为统一硬门控。
                 jump_b = (getattr(driver.adapter, "bindings", {}) or {}).get("jump")
-                jumper.try_jump(driver.adapter, jump_b, now=now)
+                jumper.try_jump(driver.adapter, jump_b, now=now, prompt_visible=prompt_visible)
 
             pose.predict_motion(
                 dt, move_forward=float(kf), move_right=float(ks),
@@ -756,9 +754,9 @@ def run_coastal_route_test(
                     )
                     if lk_sample.verdict in (MotionVerdict.WALL_STOP, MotionVerdict.WALL_SLIDE):
                         lk_blocked_streak += 1
-                        if jumper.can_jump(now):
+                        if prompt_visible and jumper.can_jump(now):
                             jump_b = (getattr(driver.adapter, "bindings", {}) or {}).get("jump")
-                            jumper.try_jump(driver.adapter, jump_b, now=now)
+                            jumper.try_jump(driver.adapter, jump_b, now=now, prompt_visible=prompt_visible)
                         if lk_blocked_streak >= 2:
                             stalled = True
                     elif lk_sample.verdict == MotionVerdict.FREE:
@@ -767,9 +765,9 @@ def run_coastal_route_test(
                     elif lk_sample.verdict == MotionVerdict.LOW_TEXTURE:
                         lk_blocked_streak = 0
                         stalled, mot = stall_det.update_frame(cur_frame, now, scene_motion)
-                        if mot is not None and mot < 1.55 and jumper.can_jump(now):
+                        if prompt_visible and mot is not None and mot < 1.55 and jumper.can_jump(now):
                             jump_b = (getattr(driver.adapter, "bindings", {}) or {}).get("jump")
-                            jumper.try_jump(driver.adapter, jump_b, now=now)
+                            jumper.try_jump(driver.adapter, jump_b, now=now, prompt_visible=prompt_visible)
             else:
                 lk_monitor.reset(now_s=now, turn_loss_s=0.14)
                 lk_blocked_streak = 0

@@ -1380,8 +1380,8 @@ def run_minimap_goto(
                 def _press_jump_dir() -> None:
                     driver.move(j_fwd, j_right)
 
-                def _tap_jump_key() -> None:
-                    jumper.try_jump(driver.adapter, jump_b, now=time.monotonic(), prompt_visible=True)
+                def _tap_jump_key() -> bool:
+                    return jumper.try_jump(driver.adapter, jump_b, now=time.monotonic(), prompt_visible=True)
 
                 def _check_jump_prompt() -> bool:
                     nonlocal jump_approach_blocked_streak, jump_approach_last_frame, jump_approach_lk_fwd_m
@@ -1447,6 +1447,7 @@ def run_minimap_goto(
                     pose.lock_camera(True)
                     last_body_yaw_deg = jump_brg
                     anchor_had_jump = True
+                    jump_prompt_latched = True
                     open_loop_dist_m = float(open_loop_dist_m) + dist_land_m
                     open_loop_unc_cells = float(open_loop_unc_cells) + 0.25
                     anchor_arc_m = float(anchor_arc_m) + dist_land_m
@@ -1869,16 +1870,16 @@ def run_minimap_goto(
             )
             if not prompt_visible:
                 jump_prompt_latched = False
-            elif moving_now and not jump_prompt_latched:
-                # 仅在视觉命中 `[␣]` 时触发起跳，避免未到台阶前按距离盲目连按 Space。
+            elif moving_now and not jump_prompt_latched and jumper.can_jump(now):
+                # 仅在视觉命中 `[␣]` 且已过跳跃冷却时触发起跳，避免未到台阶前盲按或在冷却期空等补跳。
                 jump_prompt_latched = True
                 jump_b = (getattr(driver.adapter, "bindings", {}) or {}).get("jump")
                 if need_jump_here:
                     def _press_step_dir() -> None:
                         driver.move(fwd_cmd, right_cmd)
 
-                    def _tap_step_jump() -> None:
-                        jumper.try_jump(driver.adapter, jump_b, now=time.monotonic(), prompt_visible=prompt_visible)
+                    def _tap_step_jump() -> bool:
+                        return jumper.try_jump(driver.adapter, jump_b, now=time.monotonic(), prompt_visible=prompt_visible)
 
                     # 规划跨台阶段走实机标定定时抬键状态机：Space 后短持方向 0.20s 即抬键收招 0.80s，消除落地过冲。
                     outcome = execute_timed_step_jump(

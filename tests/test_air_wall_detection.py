@@ -327,3 +327,95 @@ def test_minimap_goto_aborts_cleanly_on_confirmed_flat_air_wall_without_jumping(
     assert space_presses == []
     assert any("[空气墙确证]" in m for m in logs)
     assert any("[空气墙中止]" in m for m in logs)
+
+
+def test_navmesh_barrier_inside_goal_polygon_blocks_and_reroutes_around_unblocked_side() -> None:
+    """墙体位于目标多边形内部时：单入口必须判不可达；若存在未受阻的另一入口，应自动绕入且末段零穿墙。"""
+    # 1. 单入口双多边形通道：墙体完全横切在目标多边形 poly1 内部（最后门户中点 z=4.0 与目标 z=7.0 之间）
+    g_single = NavMeshGraph.from_polygons(
+        [_rect_poly(0.0, 0.0, 4.0, 4.0, y=0.0), _rect_poly(0.0, 4.0, 4.0, 8.0, y=0.0)],
+        allow_step_portals=False,
+    )
+    wall_in_goal = DynamicBarrierSegment(
+        center_xz=(2.0, 5.5),
+        normal_xz=(0.0, 1.0),
+        tangent_xz=(-1.0, 0.0),
+        half_width_m=2.5,
+        thickness_m=0.50,
+        kind=BarrierKind.CONFIRMED_AIR_WALL,
+        hits=2,
+    )
+    p_cut = plan_navmesh_path(g_single, (2.0, 1.5), (2.0, 7.0), blocked_barriers=(wall_in_goal,))
+    assert not p_cut.reachable
+
+    # 2. 环形四多边形：目标多边形 poly_goal=(4..8, 4..8) 同时有南入口 (4..8, 4) 与西入口 (4, 4..8)；
+    #    墙体位于目标多边形内部南侧（仅挡住南入口 -> (6.5, 6.8)，不挡西入口 -> (6.5, 6.8)）。
+    polys_ring = [
+        _rect_poly(4.0, 0.0, 8.0, 4.0, y=0.0),  # 南起点块
+        _rect_poly(0.0, 0.0, 4.0, 4.0, y=0.0),  # 西南绕行块
+        _rect_poly(0.0, 4.0, 4.0, 8.0, y=0.0),  # 西北绕行块
+        _rect_poly(4.0, 4.0, 8.0, 8.0, y=0.0),  # 目标块（东西南侧联通）
+    ]
+    g_ring = NavMeshGraph.from_polygons(polys_ring, allow_step_portals=False)
+    wall_south_side = DynamicBarrierSegment(
+        center_xz=(6.5, 5.2),
+        normal_xz=(0.0, 1.0),
+        tangent_xz=(-1.0, 0.0),
+        half_width_m=1.4,
+        thickness_m=0.45,
+        kind=BarrierKind.CONFIRMED_AIR_WALL,
+        hits=2,
+    )
+    p_reroute = plan_navmesh_path(g_ring, (6.0, 2.0), (6.5, 6.8), blocked_barriers=(wall_south_side,))
+    assert p_reroute.reachable
+    # 最终输出所有相邻路点连线均不得与目标多边形内部的墙体相交
+    for i in range(len(p_reroute.waypoints) - 1):
+        a = (p_reroute.waypoints[i].x, p_reroute.waypoints[i].z)
+        b = (p_reroute.waypoints[i + 1].x, p_reroute.waypoints[i + 1].z)
+        assert not wall_south_side.intersects_segment(a, b, margin_m=0.04)
+
+
+def test_navmesh_ssfa_funnel_push_and_simplify_never_cut_through_dynamic_barrier() -> None:
+    """L 形宽走廊内角放空气墙：门户中点折线安全绕行，但 SSFA 拉直会切角穿墙时，最终路径须保持零穿墙。"""
+    polys_l = [
+        _rect_poly(0.0, 0.0, 4.0, 4.0, y=0.0),   # 西段
+        _rect_poly(4.0, 0.0, 8.0, 4.0, y=0.0),   # 拐角块（门户中点 (4,2) -> (6,4) 远离 (4.2, 3.6)）
+        _rect_poly(4.0, 4.0, 8.0, 8.0, y=0.0),   # 北段
+    ]
+    g_l = NavMeshGraph.from_polygons(polys_l, allow_step_portals=False)
+    # 墙体紧贴内角 (4.15, 3.80)，位于 (2.0, 3.2) -> (4.6, 6.5) 的 SSFA 拉直切角连线上，但不挡门户中点折线 (2.0,3.2)->(4,2)->(6,4)->(4.6,6.5)
+    corner_wall = DynamicBarrierSegment(
+        center_xz=(4.15, 3.80),
+        normal_xz=(0.7071, -0.7071),
+        tangent_xz=(0.7071, 0.7071),
+        half_width_m=0.55,
+        thickness_m=0.45,
+        kind=BarrierKind.CONFIRMED_AIR_WALL,
+        hits=2,
+    )
+    # 先确认无障碍时的 SSFA 拉直路径确实会穿过 corner_wall，保证本测试覆盖真实的拉直切角穿墙路径。
+    p_unconstrained = plan_navmesh_path(g_l, (2.0, 3.2), (4.6, 6.5), agent_radius_m=0.20, corner_push_clearance_m=0.10)
+    assert p_unconstrained.reachable
+    assert any(
+        corner_wall.intersects_segment(
+            (p_unconstrained.waypoints[i].x, p_unconstrained.waypoints[i].z),
+            (p_unconstrained.waypoints[i + 1].x, p_unconstrained.waypoints[i + 1].z),
+            margin_m=0.04,
+        )
+        for i in range(len(p_unconstrained.waypoints) - 1)
+    )
+
+    # 传入 blocked_barriers 后：最终输出路径（含拉直/推离/抽稀）所有段均不得穿过 corner_wall。
+    p_safe = plan_navmesh_path(
+        g_l,
+        (2.0, 3.2),
+        (4.6, 6.5),
+        agent_radius_m=0.20,
+        corner_push_clearance_m=0.10,
+        blocked_barriers=(corner_wall,),
+    )
+    assert p_safe.reachable
+    for i in range(len(p_safe.waypoints) - 1):
+        a = (p_safe.waypoints[i].x, p_safe.waypoints[i].z)
+        b = (p_safe.waypoints[i + 1].x, p_safe.waypoints[i + 1].z)
+        assert not corner_wall.intersects_segment(a, b, margin_m=0.04)

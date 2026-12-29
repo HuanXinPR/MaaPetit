@@ -241,7 +241,7 @@ def execute_timed_step_jump(
     *,
     press_dir: Callable[[], None],
     release_dir: Callable[[], None],
-    tap_jump: Callable[[], None],
+    tap_jump: Callable[[], bool | None],
     has_prompt: Callable[[], bool],
     post_space_hold_s: float = 0.20,
     landing_settle_s: float = 0.80,
@@ -293,15 +293,17 @@ def execute_timed_step_jump(
                     break
                 if has_prompt():
                     fired_t = float(monotonic_fn())
-                    tap_jump()
-                    triggered_times.append(fired_t - t_start)
-                    if hold_after > 0.0:
-                        sleep_fn(hold_after)
-                    _safe_release()
-                    if settle_after > 0.0:
-                        sleep_fn(settle_after)
-                    fired = True
-                    break
+                    issued = tap_jump()
+                    # 仅当回调实际发出跳跃输入（返回 True 或兼容旧无返回回调 None）时才累计跳跃与等待落地收招。
+                    if issued is not False:
+                        triggered_times.append(fired_t - t_start)
+                        if hold_after > 0.0:
+                            sleep_fn(hold_after)
+                        _safe_release()
+                        if settle_after > 0.0:
+                            sleep_fn(settle_after)
+                        fired = True
+                        break
                 if should_abort_blocked is not None and should_abort_blocked():
                     aborted_blocked = True
                     break
