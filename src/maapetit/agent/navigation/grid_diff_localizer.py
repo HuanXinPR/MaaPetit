@@ -16,7 +16,6 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from enum import StrEnum
 import math
 from pathlib import Path
 import time
@@ -39,6 +38,14 @@ from .map_player_locator import (
     locate_player_on_map_closed_loop,
 )
 from .map_session import close_map_safe, is_map_visible, open_map as open_map_session
+from .map_zoom import (
+    MapZoomEndpoint,
+    MapZoomReader,
+    MapZoomReading,
+    Uv,
+    UvRect,
+    _try_pixel_rect,
+)
 from .models import GameWindowClosed, PlayerPosition3D
 from .action_guard import ReversibleActionGuard
 from .terrain_cost import (
@@ -47,9 +54,6 @@ from .terrain_cost import (
     TERRAIN_RIVER_NARROW,
     TERRAIN_WATER_DEEP,
 )
-
-Uv = tuple[float, float]
-UvRect = tuple[float, float, float, float]  # (left, top, right, bottom) in [0, 1]
 
 # 27° 斜视角高台视差系数（BPP 兼容基准常数；零拼图实机回归值见 PHASE_LOCK_PARALLAX_CELLS_PER_LAYER）。
 ELEVATION_PARALLAX_CELLS_PER_LAYER: float = 0.765
@@ -206,23 +210,6 @@ class RegistrationResult:
     stage: Literal["rgb", "rgb_grad_fused", "grid_diff", "phase_lock", "cold_phase_lock"] = "rgb"
 
 
-def _try_pixel_rect(width: int, height: int, roi: UvRect) -> tuple[int, int, int, int] | None:
-    if width <= 0 or height <= 0:
-        return None
-    left_n, top_n, right_n, bottom_n = roi
-    if not all(math.isfinite(v) for v in (left_n, top_n, right_n, bottom_n)):
-        return None
-    if left_n >= right_n or top_n >= bottom_n:
-        return None
-    x0 = int(math.floor(max(0.0, min(1.0, left_n)) * width))
-    y0 = int(math.floor(max(0.0, min(1.0, top_n)) * height))
-    x1 = int(math.ceil(max(0.0, min(1.0, right_n)) * width))
-    y1 = int(math.ceil(max(0.0, min(1.0, bottom_n)) * height))
-    if x1 <= x0 or y1 <= y0:
-        return None
-    return (x0, y0, x1 - x0, y1 - y0)
-
-
 # ---------------------------------------------------------------------------
 # 1. 27° 斜视角高台视差补偿
 # ---------------------------------------------------------------------------
@@ -295,154 +282,6 @@ def resolve_with_elevation_parallax(
     if shifted_layer is not None and shifted_layer >= raw_layer:
         return (shifted, shifted_layer)
     return (raw_point, raw_layer)
-
-
-# ---------------------------------------------------------------------------
-# 2. MapZoomReader：左侧缩放滑块读取与连续 2 帧 Min/Max 确认
-# ---------------------------------------------------------------------------
-
-
-class MapZoomEndpoint(StrEnum):
-    """M 地图左侧缩放滑块端点分类。"""
-
-    UNKNOWN = "unknown"
-    MIN = "min"
-    MID = "mid"
-    MAX = "max"
-
-
-@dataclass(frozen=True, slots=True)
-class MapZoomReading:
-    """单帧 M 地图缩放滑块读数。"""
-
-    fraction: float | None
-    endpoint: MapZoomEndpoint
-    bottom_bar_detected: bool
-
-
-class MapZoomReader:
-    """从 M 地图左侧滑块 ROI 读取黄色滑块平顶边并映射到 `[0, 1]`（0=Min, 1=Max）。"""
-
-    SLIDER_ROI: UvRect = (0.020, 0.335, 0.055, 0.585)
-    MAP_BOTTOM_BAR_ROI: UvRect = (0.060, 0.706, 0.346, 0.769)
-    MAP_CENTER_SCROLL_POINT: Uv = (0.500, 0.500)
-    LOAD_GRID_TOGGLE_POINT: Uv = (0.892, 0.056)
-
-    MIN_ZOOM_MAX_FRACTION: float = 0.05
-    MAX_ZOOM_MIN_FRACTION: float = 0.95
-    TRACK_TOP_NORM_Y: float = 0.3514
-    TRACK_BOTTOM_NORM_Y: float = 0.5202
-    BOTTOM_BAR_TEMPLATE_THRESHOLD: float = 0.75
-
-    def __init__(self, bottom_bar_template: Frame | None = None) -> None:
-        self._bottom_bar_template = bottom_bar_template
-
-    @classmethod
-    def estimate_zoom_fraction(cls, frame_bgr: Frame | None) -> float | None:
-        """读取左侧黄色滑块平顶边并线性映射至 `[0.0, 1.0]`；未检测到滑块返回 `None`。"""
-        if frame_bgr is None or getattr(frame_bgr, "ndim", 0) != 3 or frame_bgr.size == 0:
-            return None
-        fh, fw = int(frame_bgr.shape[0]), int(frame_bgr.shape[1])
-        rect = _try_pixel_rect(fw, fh, cls.SLIDER_ROI)
-        if rect is None:
-            return None
-        rx, ry, rw, rh = rect
-        sub = frame_bgr[ry : ry + rh, rx : rx + rw]
-        hsv = cv2.cvtColor(sub, cv2.COLOR_BGR2HSV)
-        mask = cv2.inRange(hsv, np.array([15, 90, 75], dtype=np.uint8), np.array([34, 255, 255], dtype=np.uint8))
-
-        min_flat_run = max(4, int(round(fw * 0.012)))
-        top_row = -1
-        sub_i16 = sub.astype(np.int16)
-        row_yellow_counts = np.count_nonzero(mask, axis=1)
-
-        for r in range(rh):
-            if int(row_yellow_counts[r]) < min_flat_run:
-                continue
-            row_px = sub_i16[r]
-            row_mask = mask[r]
-            run_start = 0
-            for c in range(1, rw + 1):
-                if c < rw:
-                    diff0 = abs(int(row_px[c, 0]) - int(row_px[run_start, 0]))
-                    diff1 = abs(int(row_px[c, 1]) - int(row_px[run_start, 1]))
-                    diff2 = abs(int(row_px[c, 2]) - int(row_px[run_start, 2]))
-                    if diff0 <= 2 and diff1 <= 2 and diff2 <= 2:
-                        continue
-                # 要求平滑黄段位于 ROI 内部（run_start > 0 且 c < rw），排除贴边非滑块伪影。
-                if run_start > 0 and c < rw and (c - run_start) >= min_flat_run and row_mask[run_start] != 0:
-                    if int(np.count_nonzero(row_mask[run_start:c])) >= min_flat_run:
-                        top_row = r
-                        break
-                run_start = c
-            if top_row >= 0:
-                break
-
-        if top_row < 0:
-            return None
-        ny = (ry + top_row) / float(fh)
-        frac = (cls.TRACK_BOTTOM_NORM_Y - ny) / (cls.TRACK_BOTTOM_NORM_Y - cls.TRACK_TOP_NORM_Y)
-        return max(0.0, min(1.0, float(frac)))
-
-    @classmethod
-    def classify(cls, fraction: float | None) -> MapZoomEndpoint:
-        if fraction is None or not math.isfinite(fraction):
-            return MapZoomEndpoint.UNKNOWN
-        if fraction <= cls.MIN_ZOOM_MAX_FRACTION:
-            return MapZoomEndpoint.MIN
-        if fraction >= cls.MAX_ZOOM_MIN_FRACTION:
-            return MapZoomEndpoint.MAX
-        return MapZoomEndpoint.MID
-
-    @classmethod
-    def is_two_frame_min_confirmed(cls, f1: float | None, f2: float | None) -> bool:
-        return (
-            f1 is not None
-            and f2 is not None
-            and math.isfinite(f1)
-            and math.isfinite(f2)
-            and f1 <= cls.MIN_ZOOM_MAX_FRACTION
-            and f2 <= cls.MIN_ZOOM_MAX_FRACTION
-        )
-
-    @classmethod
-    def is_two_frame_max_confirmed(cls, f1: float | None, f2: float | None) -> bool:
-        return (
-            f1 is not None
-            and f2 is not None
-            and math.isfinite(f1)
-            and math.isfinite(f2)
-            and f1 >= cls.MAX_ZOOM_MIN_FRACTION
-            and f2 >= cls.MAX_ZOOM_MIN_FRACTION
-        )
-
-    def _detect_bottom_bar(self, frame_bgr: Frame | None, has_slider: bool) -> bool:
-        if frame_bgr is None or getattr(frame_bgr, "ndim", 0) != 3 or frame_bgr.size == 0:
-            return False
-        fh, fw = int(frame_bgr.shape[0]), int(frame_bgr.shape[1])
-        rect = _try_pixel_rect(fw, fh, self.MAP_BOTTOM_BAR_ROI)
-        if rect is None:
-            return False
-        rx, ry, rw, rh = rect
-        sub = frame_bgr[ry : ry + rh, rx : rx + rw]
-        if self._bottom_bar_template is not None and self._bottom_bar_template.size > 0:
-            tpl = cv2.resize(self._bottom_bar_template, (rw, rh), interpolation=cv2.INTER_AREA)
-            score = float(cv2.matchTemplate(sub, tpl, cv2.TM_CCOEFF_NORMED)[0, 0])
-            return math.isfinite(score) and score >= self.BOTTOM_BAR_TEMPLATE_THRESHOLD
-        if not has_slider:
-            return False
-        hsv = cv2.cvtColor(sub, cv2.COLOR_BGR2HSV)
-        light = cv2.inRange(hsv, np.array([0, 0, 140], dtype=np.uint8), np.array([180, 95, 255], dtype=np.uint8))
-        return float(np.count_nonzero(light)) / float(max(1, rw * rh)) >= 0.035
-
-    def read(self, frame_bgr: Frame | None) -> MapZoomReading:
-        fraction = self.estimate_zoom_fraction(frame_bgr)
-        bottom_bar = self._detect_bottom_bar(frame_bgr, fraction is not None)
-        return MapZoomReading(
-            fraction=fraction,
-            endpoint=self.classify(fraction),
-            bottom_bar_detected=bottom_bar,
-        )
 
 
 # ---------------------------------------------------------------------------
@@ -2578,6 +2417,509 @@ class GridDiffCalibrator:
         except Exception:
             return None
 
+    @staticmethod
+    def _resolve_store_and_candidates(
+        *,
+        cache_root: Path | str | None,
+        island_id: str,
+        coord_mapper: IslandCoordinateMapper | None,
+        target_name: str | None,
+    ) -> tuple[IslandCacheStore | None, list[str], str | None]:
+        eff_cache_root: Path | None = Path(cache_root) if cache_root is not None else None
+        if eff_cache_root is None:
+            try:
+                from maapetit.agent.runtime_paths import data_directory
+                from maapetit.paths import app_root
+
+                candidate = data_directory(app_root()) / "cache" / "islands"
+                if candidate.is_dir():
+                    eff_cache_root = candidate
+            except Exception:
+                eff_cache_root = None
+        store = IslandCacheStore(eff_cache_root) if eff_cache_root is not None else None
+        want = str(island_id or (coord_mapper.island_id if coord_mapper is not None else "") or "").strip()
+        cids = [want] if want else (list(reversed(store.list_island_ids())) if store is not None else [])
+        self_name = (
+            str(target_name or "").strip()
+            or (str(load_player_name(store.root) or "").strip() if store is not None else "")
+            or None
+        )
+        return (store, cids, self_name)
+
+    @staticmethod
+    def _capture_player_frame(
+        runtime: Any,
+        *,
+        self_name: str | None,
+        max_steps: int,
+        ensure_map_open: bool,
+        zoom_max: bool,
+        plain_frame: Frame | None,
+        anchor_uv: Uv | None,
+        nameplate_box: UvRect | None,
+    ) -> dict[str, Any] | None:
+        opened_here = False
+        frame = plain_frame
+        eff_anchor = anchor_uv
+        eff_player_anchor = anchor_uv
+        eff_phase_anchor = anchor_uv
+        eff_phase_row_offset = 1.0
+        eff_plate_box = nameplate_box
+        min_zoom_frame: Frame | None = None
+        min_zoom_player_uv: Uv | None = None
+        yaw_deg: float | None = None
+        cardinal8: str | None = None
+        pan_steps = 0
+
+        if frame is None:
+            if ensure_map_open:
+                f0 = runtime.capture()
+                if not is_map_visible(runtime, f0):
+                    if not open_map_session(runtime, is_map_open_fn=is_map_visible):
+                        return None
+                    opened_here = True
+            summary = locate_player_on_map_closed_loop(
+                runtime,
+                target_name=self_name,
+                max_steps=max_steps,
+                ensure_map_open=False,
+                close_on_finish=False,
+                enable_ocr=bool(self_name),
+                settle_s=0.18,
+                zoom_max_after_found=zoom_max,
+            )
+            frame = summary.frame
+            pan_steps = int(summary.pan_steps)
+            det = summary.detection
+            min_zoom_frame = summary.min_zoom_frame
+            min_zoom_player_uv = summary.min_zoom_player_uv
+            if "recovered_zoomed_in_view" in str(summary.message or ""):
+                fresh = runtime.capture()
+                if fresh is not None and getattr(fresh, "size", 0) > 0:
+                    frame = fresh
+                    loc_f = locate_map_player(frame, horizontal_scale=horizontal_scale_of(runtime))
+                    det = loc_f.primary if loc_f.state == MapPlayerLocateState.IN_VIEW else None
+            if frame is None:
+                return None
+            fh, fw = int(frame.shape[0]), int(frame.shape[1])
+            if det is None:
+                loc = locate_map_player(frame, horizontal_scale=horizontal_scale_of(runtime))
+                det = loc.primary if loc.state == MapPlayerLocateState.IN_VIEW else None
+            if det is None:
+                return None
+            if (
+                det.source == "nameplate_only_arrow_occluded"
+                and det.orange_arrow is None
+                and not (self_name and det.name_text and self_name in det.name_text)
+            ):
+                return None
+            fx, fy = det.effective_foot_pos
+            eff_anchor = (float(fx) / float(fw), float(fy) / float(fh))
+            px_c, py_c = det.player_pos
+            eff_player_anchor = (float(px_c) / float(fw), float(py_c) / float(fh))
+            if det.nameplate_bbox is not None:
+                px, py, pw, ph = det.nameplate_bbox
+                plate_cx, plate_cy = _refine_nameplate_subpixel_center(frame, det.nameplate_bbox)
+                max_x_diff = 16.0 * (float(fh) / 720.0)
+                eff_px = float(px_c) if abs(plate_cx - float(px_c)) > max_x_diff else plate_cx
+                eff_foot_py = min(float(fh - 1), plate_cy + PHASE_LOCK_NAMEPLATE_FOOT_DY_NORM * float(fh))
+                eff_phase_anchor = (eff_px / float(fw), eff_foot_py / float(fh))
+                eff_phase_row_offset = 0.0
+                if eff_plate_box is None:
+                    eff_plate_box = (
+                        max(0.0, px / float(fw)),
+                        max(0.0, py / float(fh)),
+                        min(1.0, (px + pw) / float(fw)),
+                        min(1.0, (py + ph) / float(fh)),
+                    )
+            else:
+                eff_phase_anchor = eff_player_anchor
+                eff_phase_row_offset = 1.0
+            if det.orange_arrow is not None:
+                yaw_deg = float(det.orange_arrow.compass_heading_deg)
+                cardinal8 = angle_to_cardinal8(det.orange_arrow.facing_angle_deg)
+
+        if frame is None or getattr(frame, "size", 0) == 0:
+            return None
+        eff_anchor = eff_anchor if eff_anchor is not None else (0.50, 0.43)
+        eff_player_anchor = eff_player_anchor if eff_player_anchor is not None else eff_anchor
+        eff_phase_anchor = eff_phase_anchor if eff_phase_anchor is not None else eff_player_anchor
+        return {
+            "frame": frame,
+            "opened_here": opened_here,
+            "eff_anchor": eff_anchor,
+            "eff_phase_anchor": eff_phase_anchor,
+            "eff_phase_row_offset": eff_phase_row_offset,
+            "eff_plate_box": eff_plate_box,
+            "min_zoom_frame": min_zoom_frame,
+            "min_zoom_player_uv": min_zoom_player_uv,
+            "yaw_deg": yaw_deg,
+            "cardinal8": cardinal8,
+            "pan_steps": pan_steps,
+        }
+
+    def _try_hot_phase_lock(
+        self,
+        *,
+        frame: Frame,
+        eff_grid_frame: Frame,
+        cap: dict[str, Any],
+        phase_mapper: IslandCoordinateMapper,
+        direct_prior: GridPoint,
+        eff_hs: float,
+        zoom_reading: MapZoomReading,
+    ) -> PlayerPosition3D | None:
+        elev_prior_m = 0.0
+        if phase_mapper.elevation_provider is not None:
+            ez, _, _ = phase_mapper.elevation_provider.sample_elevation(direct_prior.col, direct_prior.row)
+            if ez is not None and math.isfinite(float(ez)):
+                elev_prior_m = max(-1.5, min(8.0, float(ez)))
+        pl_res = resolve_phase_lock_without_atlas(
+            frame,
+            eff_grid_frame,
+            cap["eff_phase_anchor"],
+            prior_cell=direct_prior,
+            world_grid=phase_mapper.world_grid,
+            elevation_m=elev_prior_m,
+            row_offset_cells=cap["eff_phase_row_offset"],
+            horizontal_scale=eff_hs,
+        )
+        if pl_res is None:
+            return None
+        if phase_mapper.elevation_provider is not None:
+            ez2, _, _ = phase_mapper.elevation_provider.sample_elevation(pl_res.point.col, pl_res.point.row)
+            if ez2 is not None and math.isfinite(float(ez2)):
+                ez2_clamped = max(-1.5, min(8.0, float(ez2)))
+                if abs(ez2_clamped - elev_prior_m) > 0.20:
+                    pl_res2 = resolve_phase_lock_without_atlas(
+                        frame,
+                        eff_grid_frame,
+                        cap["eff_phase_anchor"],
+                        prior_cell=direct_prior,
+                        world_grid=phase_mapper.world_grid,
+                        elevation_m=ez2_clamped,
+                        row_offset_cells=cap["eff_phase_row_offset"],
+                        horizontal_scale=eff_hs,
+                    )
+                    if pl_res2 is not None:
+                        pl_res = pl_res2
+
+        chunk_wrap_healed = False
+        if phase_mapper.elevation_provider is not None:
+            local_bounds = MapSearchBounds(
+                min_col=max(0.0, pl_res.point.col - 22.0),
+                max_col=min(float(phase_mapper.world_grid.width - 1), pl_res.point.col + 22.0),
+                min_row=max(0.0, pl_res.point.row - 22.0),
+                max_row=min(float(phase_mapper.world_grid.height - 1), pl_res.point.row + 22.0),
+            )
+            local_chk = resolve_cold_start_phase_lock_without_atlas(
+                frame,
+                eff_grid_frame,
+                cap["eff_phase_anchor"],
+                world_grid=phase_mapper.world_grid,
+                elevation_provider=phase_mapper.elevation_provider,
+                row_offset_cells=cap["eff_phase_row_offset"],
+                horizontal_scale=eff_hs,
+                search_bounds=local_bounds,
+            )
+            if (
+                local_chk is not None
+                and local_chk.score >= 0.56
+                and local_chk.second_peak_margin >= 0.12
+                and math.hypot(local_chk.point.col - pl_res.point.col, local_chk.point.row - pl_res.point.row) >= 8.0
+            ):
+                pl_res = local_chk
+                chunk_wrap_healed = True
+
+            tc_chk = getattr(phase_mapper.elevation_provider, "terrain_code", None)
+            if tc_chk is not None and tc_chk.ndim == 2:
+                th_c, tw_c = int(tc_chk.shape[0]), int(tc_chk.shape[1])
+                ci_c = int(math.floor(pl_res.point.col))
+                ri_c = int(math.floor(pl_res.point.row))
+                if 0 <= ri_c < th_c and 0 <= ci_c < tw_c:
+                    patch_tc = tc_chk[max(0, ri_c - 1) : min(th_c, ri_c + 2), max(0, ci_c - 1) : min(tw_c, ci_c + 2)]
+                    if patch_tc.size > 0 and bool(np.all(patch_tc == TERRAIN_WATER_DEEP)):
+                        return None
+
+        return phase_mapper.cell_to_position3d(
+            pl_res.point.col,
+            pl_res.point.row,
+            yaw_deg=cap["yaw_deg"],
+            yaw_known=(cap["yaw_deg"] is not None),
+            calibration_mode=self.mode,
+            source="grid_diff:phase_lock",
+            confidence=float(pl_res.score),
+            timestamp=time.time(),
+            meta={
+                "swipes_used": cap["pan_steps"],
+                "opened_map_here": cap["opened_here"],
+                "cardinal8": cap["cardinal8"],
+                "zoom_fraction": zoom_reading.fraction,
+                "zoom_endpoint": zoom_reading.endpoint.value,
+                "registration_stage": pl_res.stage,
+                "used_perspective_grid": True,
+                "error_cells": round(float(pl_res.error_cells), 3),
+                "zero_atlas_phase_lock": True,
+                "chunk_wrap_healed": chunk_wrap_healed,
+            },
+        )
+
+    def _try_cold_phase_lock(
+        self,
+        runtime: Any,
+        *,
+        frame: Frame,
+        eff_grid_frame: Frame,
+        cap: dict[str, Any],
+        phase_mapper: IslandCoordinateMapper,
+        eff_hs: float,
+        zoom_reading: MapZoomReading,
+        pan_odometry: MapPanOdometry | None,
+        allow_live_pan: bool,
+    ) -> PlayerPosition3D | None:
+        if phase_mapper.elevation_provider is None:
+            return None
+        cold_bounds = (
+            pan_odometry.build_search_bounds(cap["eff_anchor"], is_max_zoom=True)
+            if pan_odometry is not None
+            else None
+        )
+        cold_res = resolve_cold_start_phase_lock_without_atlas(
+            frame,
+            eff_grid_frame,
+            cap["eff_phase_anchor"],
+            world_grid=phase_mapper.world_grid,
+            elevation_provider=phase_mapper.elevation_provider,
+            row_offset_cells=cap["eff_phase_row_offset"],
+            horizontal_scale=eff_hs,
+            search_bounds=cold_bounds,
+            min_zoom_frame=cap["min_zoom_frame"],
+            min_zoom_player_uv=cap["min_zoom_player_uv"],
+        )
+        if cold_res is None and cold_bounds is not None:
+            cold_bounds = None
+            cold_res = resolve_cold_start_phase_lock_without_atlas(
+                frame,
+                eff_grid_frame,
+                cap["eff_phase_anchor"],
+                world_grid=phase_mapper.world_grid,
+                elevation_provider=phase_mapper.elevation_provider,
+                row_offset_cells=cap["eff_phase_row_offset"],
+                horizontal_scale=eff_hs,
+                search_bounds=None,
+                min_zoom_frame=cap["min_zoom_frame"],
+                min_zoom_player_uv=cap["min_zoom_player_uv"],
+            )
+        if (
+            cold_res is None
+            and allow_live_pan
+            and callable(getattr(runtime, "hold_key", None))
+            and callable(getattr(runtime, "capture", None))
+            and not getattr(runtime, "stopped", False)
+        ):
+            fit0 = extract_green_grid_perspective_fit(
+                frame, eff_grid_frame, horizontal_scale=eff_hs, anchor_uv=cap["eff_phase_anchor"]
+            )
+            if fit0 is not None:
+                fh_p, fw_p = int(frame.shape[0]), int(frame.shape[1])
+                y_mid = 0.5 * (fit0.y0_norm + fit0.y1_norm)
+                x0_mid = fit0.x0_intercept_norm + fit0.x0_slope_per_y_norm * y_mid
+                x1_mid = fit0.x1_intercept_norm + fit0.x1_slope_per_y_norm * y_mid
+                ppc_x = max(6.0, abs(x1_mid - x0_mid) * fw_p / 16.0)
+                ppc_y = max(6.0, abs(fit0.y1_norm - fit0.y0_norm) * fh_p / 16.0)
+                x0_c, x1_c = int(fw_p * 0.18), int(fw_p * 0.84)
+                y0_c, y1_c = int(fh_p * 0.14), int(fh_p * 0.66)
+                prev_g = cv2.cvtColor(frame[y0_c:y1_c, x0_c:x1_c], cv2.COLOR_BGR2GRAY).astype(np.float32)
+                win_han = cv2.createHanningWindow((x1_c - x0_c, y1_c - y0_c), cv2.CV_32F)
+                extra_views: list[tuple[Frame, float, float]] = []
+                cum_du, cum_dv = 0.0, 0.0
+                for pan_act, pan_dur in (
+                    ("backward", 0.34),
+                    ("backward", 0.34),
+                    ("left", 0.34),
+                    ("left", 0.34),
+                    ("forward", 0.42),
+                    ("forward", 0.42),
+                ):
+                    if getattr(runtime, "stopped", False):
+                        break
+                    runtime.hold_key(pan_act, pan_dur)
+                    sleep_fn = getattr(runtime, "sleep", None)
+                    if callable(sleep_fn):
+                        sleep_fn(0.18)
+                    fr_sh = runtime.capture()
+                    if fr_sh is None or fr_sh.shape[:2] != (fh_p, fw_p):
+                        break
+                    cur_g = cv2.cvtColor(fr_sh[y0_c:y1_c, x0_c:x1_c], cv2.COLOR_BGR2GRAY).astype(np.float32)
+                    (dx_p, dy_p), resp_p = cv2.phaseCorrelate(prev_g, cur_g, win_han)
+                    prev_g = cur_g
+                    if resp_p < 0.06 or math.hypot(dx_p, dy_p) < 6.0:
+                        continue
+                    cum_du -= float(dx_p) / ppc_x
+                    cum_dv -= float(dy_p) / ppc_y
+                    extra_views.append((fr_sh, cum_du, cum_dv))
+                    cold_res = resolve_cold_start_phase_lock_without_atlas(
+                        frame,
+                        eff_grid_frame,
+                        cap["eff_phase_anchor"],
+                        world_grid=phase_mapper.world_grid,
+                        elevation_provider=phase_mapper.elevation_provider,
+                        row_offset_cells=cap["eff_phase_row_offset"],
+                        horizontal_scale=eff_hs,
+                        search_bounds=cold_bounds,
+                        min_zoom_frame=cap["min_zoom_frame"],
+                        min_zoom_player_uv=cap["min_zoom_player_uv"],
+                        extra_views=extra_views,
+                    )
+                    if cold_res is not None:
+                        break
+        if cold_res is None:
+            return None
+        return phase_mapper.cell_to_position3d(
+            cold_res.point.col,
+            cold_res.point.row,
+            yaw_deg=cap["yaw_deg"],
+            yaw_known=(cap["yaw_deg"] is not None),
+            calibration_mode=self.mode,
+            source="grid_diff:cold_phase_lock",
+            confidence=float(cold_res.score),
+            timestamp=time.time(),
+            meta={
+                "swipes_used": cap["pan_steps"],
+                "opened_map_here": cap["opened_here"],
+                "cardinal8": cap["cardinal8"],
+                "zoom_fraction": zoom_reading.fraction,
+                "zoom_endpoint": zoom_reading.endpoint.value,
+                "registration_stage": cold_res.stage,
+                "used_perspective_grid": True,
+                "second_peak_margin": round(float(cold_res.second_peak_margin), 4),
+                "error_cells": round(float(cold_res.error_cells), 3),
+                "zero_atlas_phase_lock": True,
+                "cold_start": True,
+            },
+        )
+
+    def _try_register_stitched_atlas(
+        self,
+        *,
+        runtime: Any,
+        store: IslandCacheStore,
+        cids: list[str],
+        coord_mapper: IslandCoordinateMapper | None,
+        frame: Frame,
+        eff_grid_frame: Frame | None,
+        cap: dict[str, Any],
+        prior_gp: GridPoint | None,
+        predicted_pano_xy: tuple[float, float] | None,
+        max_prior_radius_cells: float | None,
+        pan_odometry: MapPanOdometry | None,
+        projection: MaxZoomProjection | None,
+        eff_hs: float,
+        zoom_reading: MapZoomReading,
+    ) -> PlayerPosition3D | None:
+        for cid in cids:
+            pano_bgr = store.load_pano(cid)
+            if pano_bgr is None or pano_bgr.size == 0:
+                continue
+            mapper = (
+                coord_mapper
+                if (coord_mapper is not None and (not coord_mapper.island_id or coord_mapper.island_id == cid))
+                else IslandCoordinateMapper.from_island_cache(store, cid, runtime=runtime)
+            )
+            cid_prior_gp = prior_gp
+            if cid_prior_gp is None and predicted_pano_xy is not None:
+                px_p, py_p = float(predicted_pano_xy[0]), float(predicted_pano_xy[1])
+                if math.isfinite(px_p) and math.isfinite(py_p):
+                    cu_p, cv_p = mapper.pano_to_cell(px_p, py_p)
+                    cid_prior_gp = GridPoint(cu_p, cv_p)
+            grid_obj = store.load_grid(cid)
+            wg = mapper.world_grid
+            atlas_meta = AtlasMeta(
+                pixels_per_cell=float(mapper.cell_px),
+                width_cells=float(wg.width),
+                height_cells=float(wg.height),
+            )
+            search_bounds = (
+                pan_odometry.build_search_bounds(cap["eff_anchor"], is_max_zoom=True)
+                if pan_odometry is not None
+                else None
+            )
+
+            def _layer_at(col: int, row: int) -> int | None:
+                if mapper.elevation_provider is None:
+                    return None
+                _, _, tier = mapper.elevation_provider.sample_elevation(col + 0.5, row + 0.5)
+                return elevation_tier_to_parallax_layer(tier)
+
+            atlas_prior = cid_prior_gp
+            if cid_prior_gp is not None:
+                p_layer = _layer_at(int(round(cid_prior_gp.col)), int(round(cid_prior_gp.row)))
+                if p_layer is not None and p_layer > 0:
+                    atlas_prior = apply_elevation_parallax(cid_prior_gp.col, cid_prior_gp.row, p_layer)
+
+            is_plausible: Callable[[int, int], bool] | None = None
+            if grid_obj is not None and grid_obj.terrain_code is not None:
+                tc = grid_obj.terrain_code
+                th, tw = tc.shape[:2]
+
+                def _check_land(col: int, row: int) -> bool:
+                    if 0 <= row < th and 0 <= col < tw:
+                        return int(tc[row, col]) != TERRAIN_WATER_DEEP
+                    return True
+
+                is_plausible = _check_land
+
+            try:
+                reg = self.registration.register_with_grid_diff(
+                    frame,
+                    pano_bgr,
+                    atlas_meta,
+                    cap["eff_anchor"],
+                    grid_frame_bgr=eff_grid_frame,
+                    projection=projection,
+                    nameplate_box=cap["eff_plate_box"],
+                    prior_cell=atlas_prior,
+                    max_prior_radius_cells=max_prior_radius_cells,
+                    search_bounds=search_bounds,
+                    world_size_cells=(float(wg.width), float(wg.height)),
+                    is_plausible_cell=is_plausible,
+                    horizontal_scale=eff_hs,
+                )
+            except LocalizationError:
+                continue
+
+            final_pt, resolved_layer = resolve_with_elevation_parallax(
+                reg.point,
+                layer_at=_layer_at,
+                used_perspective_grid=reg.used_perspective_grid,
+                prior=cid_prior_gp,
+                grid_height=wg.height,
+            )
+            return mapper.cell_to_position3d(
+                final_pt.col,
+                final_pt.row,
+                yaw_deg=cap["yaw_deg"],
+                yaw_known=(cap["yaw_deg"] is not None),
+                calibration_mode=self.mode,
+                source=f"grid_diff:{reg.stage}",
+                confidence=max(0.0, min(1.0, float(reg.score))),
+                timestamp=time.time(),
+                meta={
+                    "swipes_used": cap["pan_steps"],
+                    "opened_map_here": cap["opened_here"],
+                    "cardinal8": cap["cardinal8"],
+                    "zoom_fraction": zoom_reading.fraction,
+                    "zoom_endpoint": zoom_reading.endpoint.value,
+                    "registration_stage": reg.stage,
+                    "used_perspective_grid": reg.used_perspective_grid,
+                    "second_peak_margin": round(float(reg.second_peak_margin), 4),
+                    "error_cells": round(float(reg.error_cells), 3),
+                    "parallax_layer": resolved_layer,
+                    "quadrant": search_bounds.quadrant_label if search_bounds is not None else None,
+                },
+            )
+        return None
+
     def calibrate(
         self,
         runtime: Any,
@@ -2603,130 +2945,30 @@ class GridDiffCalibrator:
         **kwargs: Any,
     ) -> PlayerPosition3D | None:
         del kwargs
-        eff_cache_root: Path | None = Path(cache_root) if cache_root is not None else None
-        if eff_cache_root is None:
-            try:
-                from maapetit.agent.runtime_paths import data_directory
-                from maapetit.paths import app_root
-
-                candidate = data_directory(app_root()) / "cache" / "islands"
-                if candidate.is_dir():
-                    eff_cache_root = candidate
-            except Exception:
-                eff_cache_root = None
-        store = IslandCacheStore(eff_cache_root) if eff_cache_root is not None else None
-        if store is None and coord_mapper is None:
-            return None
-        want = str(island_id or (coord_mapper.island_id if coord_mapper is not None else "") or "").strip()
-        cids = [want] if want else (list(reversed(store.list_island_ids())) if store is not None else [])
-        if not cids and coord_mapper is None:
-            return None
-
-        self_name = (
-            str(target_name or "").strip()
-            or (str(load_player_name(store.root) or "").strip() if store is not None else "")
-            or None
+        store, cids, self_name = self._resolve_store_and_candidates(
+            cache_root=cache_root,
+            island_id=island_id,
+            coord_mapper=coord_mapper,
+            target_name=target_name,
         )
-        opened_here = False
+        if (store is None and coord_mapper is None) or (not cids and coord_mapper is None):
+            return None
+
         try:
-            frame = plain_frame
-            eff_anchor = anchor_uv
-            eff_player_anchor = anchor_uv
-            eff_phase_anchor = anchor_uv
-            eff_phase_row_offset = 1.0
-            eff_plate_box = nameplate_box
-            min_zoom_frame: Frame | None = None
-            min_zoom_player_uv: Uv | None = None
-            yaw_deg: float | None = None
-            cardinal8: str | None = None
-            pan_steps = 0
-
-            if frame is None:
-                if ensure_map_open:
-                    f0 = runtime.capture()
-                    if not is_map_visible(runtime, f0):
-                        if not open_map_session(runtime, is_map_open_fn=is_map_visible):
-                            return None
-                        opened_here = True
-                summary = locate_player_on_map_closed_loop(
-                    runtime,
-                    target_name=self_name,
-                    max_steps=max_steps,
-                    ensure_map_open=False,
-                    close_on_finish=False,
-                    enable_ocr=bool(self_name),
-                    settle_s=0.18,
-                    zoom_max_after_found=zoom_max,
-                )
-                frame = summary.frame
-                pan_steps = int(summary.pan_steps)
-                det = summary.detection
-                min_zoom_frame = summary.min_zoom_frame
-                min_zoom_player_uv = summary.min_zoom_player_uv
-                if "recovered_zoomed_in_view" in str(summary.message or ""):
-                    # recovered_zoomed_in_view 返回的是历史镜头帧，与当前屏幕开关网格做帧差会背景错位；
-                    # 必须重新抓取当前静止帧并复检角色，确保 (plain, grid) 严格同视点。
-                    fresh = runtime.capture()
-                    if fresh is not None and getattr(fresh, "size", 0) > 0:
-                        frame = fresh
-                        loc_f = locate_map_player(frame, horizontal_scale=horizontal_scale_of(runtime))
-                        det = loc_f.primary if loc_f.state == MapPlayerLocateState.IN_VIEW else None
-                if frame is None:
-                    return None
-                fh, fw = int(frame.shape[0]), int(frame.shape[1])
-                if det is None:
-                    loc = locate_map_player(frame, horizontal_scale=horizontal_scale_of(runtime))
-                    det = loc.primary if loc.state == MapPlayerLocateState.IN_VIEW else None
-                if det is None:
-                    # 在线定位未在视口内检测到角色时严禁拿屏幕中心伪坐标冒充高精度定位，直接显式返回 None。
-                    return None
-                if (
-                    det.source == "nameplate_only_arrow_occluded"
-                    and det.orange_arrow is None
-                    and not (self_name and det.name_text and self_name in det.name_text)
-                ):
-                    # 绝不把无橙色箭头的 NPC / 友邻铭牌当成玩家定位。
-                    return None
-                if det is not None:
-                    fx, fy = det.effective_foot_pos
-                    eff_anchor = (float(fx) / float(fw), float(fy) / float(fh))
-                    px_c, py_c = det.player_pos
-                    eff_player_anchor = (float(px_c) / float(fw), float(py_c) / float(fh))
-                    if det.nameplate_bbox is not None:
-                        px, py, pw, ph = det.nameplate_bbox
-                        plate_cx, plate_cy = _refine_nameplate_subpixel_center(frame, det.nameplate_bbox)
-                        # 实机跨 300px 纵屏标定证实：铭牌中心在屏幕空间严格位于角色脚底正上方恒定 2D Billboard
-                        # 偏移 `PHASE_LOCK_NAMEPLATE_FOOT_DY_NORM * fh`（720p 下 43.1px，360° 零公转误差），
-                        # 直接投射脚底像素并置 `row_offset_cells=0.0` 可消除上下屏透视压缩导致的 ±29cm 漂移。
-                        # 纯白雪地边缘若树影粘连拉宽铭牌框（|plate_cx - player_pos_x| > 16px@720p），横向回退 player_pos_x。
-                        max_x_diff = 16.0 * (float(fh) / 720.0)
-                        eff_px = float(px_c) if abs(plate_cx - float(px_c)) > max_x_diff else plate_cx
-                        eff_foot_py = min(float(fh - 1), plate_cy + PHASE_LOCK_NAMEPLATE_FOOT_DY_NORM * float(fh))
-                        eff_phase_anchor = (eff_px / float(fw), eff_foot_py / float(fh))
-                        eff_phase_row_offset = 0.0
-                        if eff_plate_box is None:
-                            eff_plate_box = (
-                                max(0.0, px / float(fw)),
-                                max(0.0, py / float(fh)),
-                                min(1.0, (px + pw) / float(fw)),
-                                min(1.0, (py + ph) / float(fh)),
-                            )
-                    else:
-                        eff_phase_anchor = eff_player_anchor
-                        eff_phase_row_offset = 1.0
-                    if det.orange_arrow is not None:
-                        yaw_deg = float(det.orange_arrow.compass_heading_deg)
-                        cardinal8 = angle_to_cardinal8(det.orange_arrow.facing_angle_deg)
-
-            if frame is None or getattr(frame, "size", 0) == 0:
+            cap = self._capture_player_frame(
+                runtime,
+                self_name=self_name,
+                max_steps=max_steps,
+                ensure_map_open=ensure_map_open,
+                zoom_max=zoom_max,
+                plain_frame=plain_frame,
+                anchor_uv=anchor_uv,
+                nameplate_box=nameplate_box,
+            )
+            if cap is None:
                 return None
-            if eff_anchor is None:
-                eff_anchor = (0.50, 0.43)
-            if eff_player_anchor is None:
-                eff_player_anchor = eff_anchor
-            if eff_phase_anchor is None:
-                eff_phase_anchor = eff_player_anchor
 
+            frame: Frame = cap["frame"]
             zoom_reading = self.zoom_reader.read(frame)
             eff_grid_frame = grid_frame
             if eff_grid_frame is None and toggle_load_grid and plain_frame is None:
@@ -2739,14 +2981,13 @@ class GridDiffCalibrator:
             )
             eff_hs = float(horizontal_scale_of(runtime))
 
-            # 零全景底图快速通路：只要具备 (plain, grid) 差分对 + 先验格 + 坐标映射器（显式传入或从缓存地图元数据构建），
-            # 无需任何 60 步拼接全景即可直接完成 16×16 绿线相位锁（~5 cm RMSE）。
             phase_mapper = coord_mapper
             if phase_mapper is None and store is not None and cids:
                 for cand_cid in cids:
                     if store.load_meta(cand_cid) is not None or store.load_grid(cand_cid) is not None:
                         phase_mapper = IslandCoordinateMapper.from_island_cache(store, cand_cid, runtime=runtime)
                         break
+
             if eff_grid_frame is not None and phase_mapper is not None:
                 direct_prior = prior_gp
                 if direct_prior is None and predicted_pano_xy is not None:
@@ -2755,345 +2996,53 @@ class GridDiffCalibrator:
                         cu_p, cv_p = phase_mapper.pano_to_cell(px_p, py_p)
                         direct_prior = GridPoint(cu_p, cv_p)
                 if direct_prior is not None:
-                    elev_prior_m = 0.0
-                    if phase_mapper.elevation_provider is not None:
-                        ez, _, _ = phase_mapper.elevation_provider.sample_elevation(direct_prior.col, direct_prior.row)
-                        if ez is not None and math.isfinite(float(ez)):
-                            elev_prior_m = max(-1.5, min(8.0, float(ez)))
-                    pl_res = resolve_phase_lock_without_atlas(
-                        frame,
-                        eff_grid_frame,
-                        eff_phase_anchor,
-                        prior_cell=direct_prior,
-                        world_grid=phase_mapper.world_grid,
-                        elevation_m=elev_prior_m,
-                        row_offset_cells=eff_phase_row_offset,
-                        horizontal_scale=eff_hs,
+                    hot_pos = self._try_hot_phase_lock(
+                        frame=frame,
+                        eff_grid_frame=eff_grid_frame,
+                        cap=cap,
+                        phase_mapper=phase_mapper,
+                        direct_prior=direct_prior,
+                        eff_hs=eff_hs,
+                        zoom_reading=zoom_reading,
                     )
-                    if pl_res is not None:
-                        if phase_mapper.elevation_provider is not None:
-                            ez2, _, _ = phase_mapper.elevation_provider.sample_elevation(pl_res.point.col, pl_res.point.row)
-                            if ez2 is not None and math.isfinite(float(ez2)):
-                                ez2_clamped = max(-1.5, min(8.0, float(ez2)))
-                                if abs(ez2_clamped - elev_prior_m) > 0.20:
-                                    pl_res2 = resolve_phase_lock_without_atlas(
-                                        frame,
-                                        eff_grid_frame,
-                                        eff_phase_anchor,
-                                        prior_cell=direct_prior,
-                                        world_grid=phase_mapper.world_grid,
-                                        elevation_m=ez2_clamped,
-                                        row_offset_cells=eff_phase_row_offset,
-                                        horizontal_scale=eff_hs,
-                                    )
-                                    if pl_res2 is not None:
-                                        pl_res = pl_res2
-                        # 热相位锁 3×3 邻块防解缠错块自愈护栏：
-                        # 若长距离盲走导致先验漂跨 16×16 区块边界（>8 格），用同帧 plain_bgr 仅校验周围 3×3 候选块（~2ms）；
-                        # 仅当邻块以高分(>=0.56)且显著次峰间隔(>=0.12)压倒性胜出时自动纠正错块，零额外开图、内陆平地零误切。
-                        chunk_wrap_healed = False
-                        if phase_mapper.elevation_provider is not None:
-                            local_bounds = MapSearchBounds(
-                                min_col=max(0.0, pl_res.point.col - 22.0),
-                                max_col=min(float(phase_mapper.world_grid.width - 1), pl_res.point.col + 22.0),
-                                min_row=max(0.0, pl_res.point.row - 22.0),
-                                max_row=min(float(phase_mapper.world_grid.height - 1), pl_res.point.row + 22.0),
-                            )
-                            local_chk = resolve_cold_start_phase_lock_without_atlas(
-                                frame,
-                                eff_grid_frame,
-                                eff_phase_anchor,
-                                world_grid=phase_mapper.world_grid,
-                                elevation_provider=phase_mapper.elevation_provider,
-                                row_offset_cells=eff_phase_row_offset,
-                                horizontal_scale=eff_hs,
-                                search_bounds=local_bounds,
-                            )
-                            if (
-                                local_chk is not None
-                                and local_chk.score >= 0.56
-                                and local_chk.second_peak_margin >= 0.12
-                                and math.hypot(
-                                    local_chk.point.col - pl_res.point.col,
-                                    local_chk.point.row - pl_res.point.row,
-                                )
-                                >= 8.0
-                            ):
-                                pl_res = local_chk
-                                chunk_wrap_healed = True
-                        # 热相位锁陆地可站立硬护栏：若解缠坐标及其 ±1 格邻域全落入深海，说明先验已漂跨 16×16 区块，
-                        # 禁止返回深海误坐标，直接转交零先验冷启动全局重新锁块！
-                        hot_in_deep_sea = False
-                        if phase_mapper.elevation_provider is not None:
-                            tc_chk = getattr(phase_mapper.elevation_provider, "terrain_code", None)
-                            if tc_chk is not None and tc_chk.ndim == 2:
-                                th_c, tw_c = int(tc_chk.shape[0]), int(tc_chk.shape[1])
-                                ci_c = int(math.floor(pl_res.point.col))
-                                ri_c = int(math.floor(pl_res.point.row))
-                                if 0 <= ri_c < th_c and 0 <= ci_c < tw_c:
-                                    patch_tc = tc_chk[max(0, ri_c - 1) : min(th_c, ri_c + 2), max(0, ci_c - 1) : min(tw_c, ci_c + 2)]
-                                    if patch_tc.size > 0 and bool(np.all(patch_tc == TERRAIN_WATER_DEEP)):
-                                        hot_in_deep_sea = True
-                        if not hot_in_deep_sea:
-                            return phase_mapper.cell_to_position3d(
-                                pl_res.point.col,
-                                pl_res.point.row,
-                                yaw_deg=yaw_deg,
-                                yaw_known=(yaw_deg is not None),
-                                calibration_mode=self.mode,
-                                source="grid_diff:phase_lock",
-                                confidence=float(pl_res.score),
-                                timestamp=time.time(),
-                                meta={
-                                    "swipes_used": pan_steps,
-                                    "opened_map_here": opened_here,
-                                    "cardinal8": cardinal8,
-                                    "zoom_fraction": zoom_reading.fraction,
-                                    "zoom_endpoint": zoom_reading.endpoint.value,
-                                    "registration_stage": pl_res.stage,
-                                    "used_perspective_grid": True,
-                                    "error_cells": round(float(pl_res.error_cells), 3),
-                                    "zero_atlas_phase_lock": True,
-                                    "chunk_wrap_healed": chunk_wrap_healed,
-                                },
-                            )
-                        pl_res = None
-                if (direct_prior is None or pl_res is None) and phase_mapper.elevation_provider is not None:
-                    # 零先验冷启动零全景通路：当磁盘无 60 步拼接 pano.png 时，直接利用本地缓存 NVDB/BTID 多层几何
-                    # 与 16×16 绿线透视拉正枚举稀疏 chunk；单帧纯内陆若次峰不足，原地平移大地图 1~2 步联合消歧！
-                    has_disk_pano = bool(
-                        store is not None
-                        and any((store.load_pano(cand_c) is not None) for cand_c in cids)
+                    if hot_pos is not None:
+                        return hot_pos
+                has_disk_pano = bool(
+                    store is not None and any((store.load_pano(cand_c) is not None) for cand_c in cids)
+                )
+                if not has_disk_pano:
+                    cold_pos = self._try_cold_phase_lock(
+                        runtime,
+                        frame=frame,
+                        eff_grid_frame=eff_grid_frame,
+                        cap=cap,
+                        phase_mapper=phase_mapper,
+                        eff_hs=eff_hs,
+                        zoom_reading=zoom_reading,
+                        pan_odometry=pan_odometry,
+                        allow_live_pan=(plain_frame is None),
                     )
-                    if not has_disk_pano:
-                        cold_bounds = (
-                            pan_odometry.build_search_bounds(eff_anchor, is_max_zoom=True)
-                            if pan_odometry is not None
-                            else None
-                        )
-                        cold_res = resolve_cold_start_phase_lock_without_atlas(
-                            frame,
-                            eff_grid_frame,
-                            eff_phase_anchor,
-                            world_grid=phase_mapper.world_grid,
-                            elevation_provider=phase_mapper.elevation_provider,
-                            row_offset_cells=eff_phase_row_offset,
-                            horizontal_scale=eff_hs,
-                            search_bounds=cold_bounds,
-                            min_zoom_frame=min_zoom_frame,
-                            min_zoom_player_uv=min_zoom_player_uv,
-                        )
-                        # 若平移里程计粗象限误剪掉了真实区块（如开图首步盲扫南/东），立即解除象限裁剪做全岛 8ms 枚举！
-                        if cold_res is None and cold_bounds is not None:
-                            cold_bounds = None
-                            cold_res = resolve_cold_start_phase_lock_without_atlas(
-                                frame,
-                                eff_grid_frame,
-                                eff_phase_anchor,
-                                world_grid=phase_mapper.world_grid,
-                                elevation_provider=phase_mapper.elevation_provider,
-                                row_offset_cells=eff_phase_row_offset,
-                                horizontal_scale=eff_hs,
-                                search_bounds=None,
-                                min_zoom_frame=min_zoom_frame,
-                                min_zoom_player_uv=min_zoom_player_uv,
-                            )
-                        if (
-                            cold_res is None
-                            and plain_frame is None
-                            and callable(getattr(runtime, "hold_key", None))
-                            and callable(getattr(runtime, "capture", None))
-                            and not getattr(runtime, "stopped", False)
-                        ):
-                            # 单帧纯内陆平地存在重名块时，保持角色原地不动，仅平移 M 大地图（zoom=max 无曲变）
-                            # 1~2 步引入邻近海岸/河道/悬崖地标联合投票消歧！
-                            fit0 = extract_green_grid_perspective_fit(
-                                frame, eff_grid_frame, horizontal_scale=eff_hs, anchor_uv=eff_phase_anchor
-                            )
-                            if fit0 is not None:
-                                fh_p, fw_p = int(frame.shape[0]), int(frame.shape[1])
-                                y_mid = 0.5 * (fit0.y0_norm + fit0.y1_norm)
-                                x0_mid = fit0.x0_intercept_norm + fit0.x0_slope_per_y_norm * y_mid
-                                x1_mid = fit0.x1_intercept_norm + fit0.x1_slope_per_y_norm * y_mid
-                                ppc_x = max(6.0, abs(x1_mid - x0_mid) * fw_p / 16.0)
-                                ppc_y = max(6.0, abs(fit0.y1_norm - fit0.y0_norm) * fh_p / 16.0)
-                                x0_c, x1_c = int(fw_p * 0.18), int(fw_p * 0.84)
-                                y0_c, y1_c = int(fh_p * 0.14), int(fh_p * 0.66)
-                                prev_g = cv2.cvtColor(frame[y0_c:y1_c, x0_c:x1_c], cv2.COLOR_BGR2GRAY).astype(np.float32)
-                                win_han = cv2.createHanningWindow((x1_c - x0_c, y1_c - y0_c), cv2.CV_32F)
-                                extra_views: list[tuple[Frame, float, float]] = []
-                                cum_du, cum_dv = 0.0, 0.0
-                                # 沿南→西→北外扩搜索海岸/河道/悬崖地标（旧版四向绕小方框会回到原地，在岛屿中心永远碰不到海边）。
-                                for pan_act, pan_dur in (
-                                    ("backward", 0.34),
-                                    ("backward", 0.34),
-                                    ("left", 0.34),
-                                    ("left", 0.34),
-                                    ("forward", 0.42),
-                                    ("forward", 0.42),
-                                ):
-                                    if getattr(runtime, "stopped", False):
-                                        break
-                                    runtime.hold_key(pan_act, pan_dur)
-                                    sleep_fn = getattr(runtime, "sleep", None)
-                                    if callable(sleep_fn):
-                                        sleep_fn(0.18)
-                                    fr_sh = runtime.capture()
-                                    if fr_sh is None or fr_sh.shape[:2] != (fh_p, fw_p):
-                                        break
-                                    cur_g = cv2.cvtColor(fr_sh[y0_c:y1_c, x0_c:x1_c], cv2.COLOR_BGR2GRAY).astype(np.float32)
-                                    (dx_p, dy_p), resp_p = cv2.phaseCorrelate(prev_g, cur_g, win_han)
-                                    prev_g = cur_g
-                                    if resp_p < 0.06 or math.hypot(dx_p, dy_p) < 6.0:
-                                        continue
-                                    # 背景图像移动 (dx_p, dy_p) 意味着视口中心在世界地图上反向移动 (-dx_p/ppc_x, -dy_p/ppc_y)
-                                    cum_du -= float(dx_p) / ppc_x
-                                    cum_dv -= float(dy_p) / ppc_y
-                                    extra_views.append((fr_sh, cum_du, cum_dv))
-                                    cold_res = resolve_cold_start_phase_lock_without_atlas(
-                                        frame,
-                                        eff_grid_frame,
-                                        eff_phase_anchor,
-                                        world_grid=phase_mapper.world_grid,
-                                        elevation_provider=phase_mapper.elevation_provider,
-                                        row_offset_cells=eff_phase_row_offset,
-                                        horizontal_scale=eff_hs,
-                                        search_bounds=cold_bounds,
-                                        min_zoom_frame=min_zoom_frame,
-                                        min_zoom_player_uv=min_zoom_player_uv,
-                                        extra_views=extra_views,
-                                    )
-                                    if cold_res is not None:
-                                        break
-                        if cold_res is not None:
-                            return phase_mapper.cell_to_position3d(
-                                cold_res.point.col,
-                                cold_res.point.row,
-                                yaw_deg=yaw_deg,
-                                yaw_known=(yaw_deg is not None),
-                                calibration_mode=self.mode,
-                                source="grid_diff:cold_phase_lock",
-                                confidence=float(cold_res.score),
-                                timestamp=time.time(),
-                                meta={
-                                    "swipes_used": pan_steps,
-                                    "opened_map_here": opened_here,
-                                    "cardinal8": cardinal8,
-                                    "zoom_fraction": zoom_reading.fraction,
-                                    "zoom_endpoint": zoom_reading.endpoint.value,
-                                    "registration_stage": cold_res.stage,
-                                    "used_perspective_grid": True,
-                                    "second_peak_margin": round(float(cold_res.second_peak_margin), 4),
-                                    "error_cells": round(float(cold_res.error_cells), 3),
-                                    "zero_atlas_phase_lock": True,
-                                    "cold_start": True,
-                                },
-                            )
+                    if cold_pos is not None:
+                        return cold_pos
 
             if store is None:
                 return None
-            for cid in cids:
-                pano_bgr = store.load_pano(cid)
-                if pano_bgr is None or pano_bgr.size == 0:
-                    continue
-                mapper = (
-                    coord_mapper
-                    if (coord_mapper is not None and (not coord_mapper.island_id or coord_mapper.island_id == cid))
-                    else IslandCoordinateMapper.from_island_cache(store, cid, runtime=runtime)
-                )
-                cid_prior_gp = prior_gp
-                if cid_prior_gp is None and predicted_pano_xy is not None:
-                    px_p, py_p = float(predicted_pano_xy[0]), float(predicted_pano_xy[1])
-                    if math.isfinite(px_p) and math.isfinite(py_p):
-                        cu_p, cv_p = mapper.pano_to_cell(px_p, py_p)
-                        cid_prior_gp = GridPoint(cu_p, cv_p)
-                grid_obj = store.load_grid(cid)
-                wg = mapper.world_grid
-                atlas_meta = AtlasMeta(
-                    pixels_per_cell=float(mapper.cell_px),
-                    width_cells=float(wg.width),
-                    height_cells=float(wg.height),
-                )
-                search_bounds = (
-                    pan_odometry.build_search_bounds(eff_anchor, is_max_zoom=True)
-                    if pan_odometry is not None
-                    else None
-                )
-
-                def _layer_at(col: int, row: int) -> int | None:
-                    if mapper.elevation_provider is None:
-                        return None
-                    _, _, tier = mapper.elevation_provider.sample_elevation(col + 0.5, row + 0.5)
-                    return elevation_tier_to_parallax_layer(tier)
-
-                atlas_prior = cid_prior_gp
-                if cid_prior_gp is not None:
-                    p_layer = _layer_at(int(round(cid_prior_gp.col)), int(round(cid_prior_gp.row)))
-                    if p_layer is not None and p_layer > 0:
-                        atlas_prior = apply_elevation_parallax(cid_prior_gp.col, cid_prior_gp.row, p_layer)
-
-                is_plausible: Callable[[int, int], bool] | None = None
-                if grid_obj is not None and grid_obj.terrain_code is not None:
-                    tc = grid_obj.terrain_code
-                    th, tw = tc.shape[:2]
-
-                    def _check_land(col: int, row: int) -> bool:
-                        if 0 <= row < th and 0 <= col < tw:
-                            return int(tc[row, col]) != TERRAIN_WATER_DEEP
-                        return True
-
-                    is_plausible = _check_land
-
-                try:
-                    reg = self.registration.register_with_grid_diff(
-                        frame,
-                        pano_bgr,
-                        atlas_meta,
-                        eff_anchor,
-                        grid_frame_bgr=eff_grid_frame,
-                        projection=projection,
-                        nameplate_box=eff_plate_box,
-                        prior_cell=atlas_prior,
-                        max_prior_radius_cells=max_prior_radius_cells,
-                        search_bounds=search_bounds,
-                        world_size_cells=(float(wg.width), float(wg.height)),
-                        is_plausible_cell=is_plausible,
-                        horizontal_scale=eff_hs,
-                    )
-                except LocalizationError:
-                    continue
-
-                final_pt, resolved_layer = resolve_with_elevation_parallax(
-                    reg.point,
-                    layer_at=_layer_at,
-                    used_perspective_grid=reg.used_perspective_grid,
-                    prior=cid_prior_gp,
-                    grid_height=wg.height,
-                )
-                return mapper.cell_to_position3d(
-                    final_pt.col,
-                    final_pt.row,
-                    yaw_deg=yaw_deg,
-                    yaw_known=(yaw_deg is not None),
-                    calibration_mode=self.mode,
-                    source=f"grid_diff:{reg.stage}",
-                    confidence=max(0.0, min(1.0, float(reg.score))),
-                    timestamp=time.time(),
-                    meta={
-                        "swipes_used": pan_steps,
-                        "opened_map_here": opened_here,
-                        "cardinal8": cardinal8,
-                        "zoom_fraction": zoom_reading.fraction,
-                        "zoom_endpoint": zoom_reading.endpoint.value,
-                        "registration_stage": reg.stage,
-                        "used_perspective_grid": reg.used_perspective_grid,
-                        "second_peak_margin": round(float(reg.second_peak_margin), 4),
-                        "error_cells": round(float(reg.error_cells), 3),
-                        "parallax_layer": resolved_layer,
-                        "quadrant": search_bounds.quadrant_label if search_bounds is not None else None,
-                    },
-                )
-            return None
+            return self._try_register_stitched_atlas(
+                runtime=runtime,
+                store=store,
+                cids=cids,
+                coord_mapper=coord_mapper,
+                frame=frame,
+                eff_grid_frame=eff_grid_frame,
+                cap=cap,
+                prior_gp=prior_gp,
+                predicted_pano_xy=predicted_pano_xy,
+                max_prior_radius_cells=max_prior_radius_cells,
+                pan_odometry=pan_odometry,
+                projection=projection,
+                eff_hs=eff_hs,
+                zoom_reading=zoom_reading,
+            )
         finally:
             if close_on_finish and plain_frame is None and not getattr(runtime, "stopped", False):
                 try:

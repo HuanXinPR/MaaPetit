@@ -1723,7 +1723,7 @@ def _zoom_map_to_max(runtime: Any, *, clicks: int = 8) -> Frame | None:
     if not callable(click_fn) and not callable(getattr(runtime, "click_hud", None)):
         return None
     try:
-        from .grid_diff_localizer import MapZoomReader
+        from .map_zoom import MapZoomReader
 
         zoom_reader: MapZoomReader | None = MapZoomReader()
     except Exception:
@@ -1811,7 +1811,7 @@ def locate_player_on_map_closed_loop(
     prev_step_in_view_dir: str | None = None
     offscreen_mem_left = 0
     try:
-        from .grid_diff_localizer import MapZoomReader
+        from .map_zoom import MapZoomReader
 
         live_zoom_reader: MapZoomReader | None = MapZoomReader()
     except Exception:
