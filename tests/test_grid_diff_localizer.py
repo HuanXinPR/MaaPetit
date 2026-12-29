@@ -1030,3 +1030,233 @@ def test_grid_diff_calibrator_forwards_horizontal_scale_to_locate_map_player(mon
         )
 
     assert seen_scales == [0.75]
+
+
+def test_ultrawide_aspect_projection_and_reprobe_grid_diff_forwarding(monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证 21:9 horizontal_scale 还原真实视口宽高比，以及 reprobe_player_on_map 透传 cache_root/island_id。"""
+    meta = AtlasMeta(pixels_per_cell=16.0, width_cells=208.0, height_cells=144.0)
+    proj_16_9 = AtlasRegistration.build_aspect_normalized_default_projection(1280, 720, meta, horizontal_scale=1.0)
+    proj_21_9 = AtlasRegistration.build_aspect_normalized_default_projection(1280, 720, meta, horizontal_scale=0.75)
+    assert math.isclose(
+        proj_21_9.atlas_pixels_per_screen_width / proj_16_9.atlas_pixels_per_screen_width,
+        1.0 / 0.75,
+        rel_tol=1e-6,
+    )
+    assert math.isclose(
+        proj_21_9.atlas_pixels_per_screen_height,
+        proj_16_9.atlas_pixels_per_screen_height,
+        rel_tol=1e-6,
+    )
+
+    from maapetit.agent.navigation.models import PlayerPosition3D
+    from maapetit.agent.navigation.pose_fusion import reprobe_player_on_map
+    from maapetit.agent.navigation.positioning import get_position_calibrator
+
+    captured: dict[str, Any] = {}
+    cal = get_position_calibrator("grid_diff")
+    assert cal is not None
+
+    def _fake_calibrate(runtime: Any, **kwargs: Any) -> PlayerPosition3D:
+        captured.update(kwargs)
+        return PlayerPosition3D(
+            x=10.0, y=20.0, z=0.6, z_source="navmesh", elevation_tier=1,
+            yaw_deg=45.0, yaw_known=True, pano_xy=(256.0, 192.0),
+            grid_cell=(16, 12), calibration_mode="grid_diff", source="grid_diff:grid_diff", confidence=0.95,
+        )
+
+    monkeypatch.setattr(cal, "calibrate", _fake_calibrate)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "islands"
+        isl_dir = root / "isl_demo"
+        isl_dir.mkdir(parents=True)
+        (isl_dir / "meta.json").write_text("{}", encoding="utf-8")
+
+        class _FakePanoCache:
+            cache_dir = isl_dir
+            meta = {"island_id": "isl_demo"}
+
+        class _FakeRuntime:
+            stopped = False
+
+        anc = reprobe_player_on_map(
+            _FakeRuntime(),
+            _FakePanoCache(),  # type: ignore[arg-type]
+            np.eye(3, dtype=np.float64),
+            predicted_xy=(250.0, 190.0),
+            calibration_mode="grid_diff",
+        )
+        assert anc is not None
+        assert anc.calibration_mode == "grid_diff"
+        assert Path(captured["cache_root"]) == root
+        assert captured["island_id"] == "isl_demo"
+        assert captured["predicted_pano_xy"] == (250.0, 190.0)
+
+
+@pytest.mark.parametrize("horizontal_scale", [1.0, 0.75])
+def test_zero_atlas_phase_lock_without_pano_and_ultrawide(
+    horizontal_scale: float,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """磁盘无 pano.png 仅有缓存地图（meta.json + grid.npz）时，16×16 绿线相位锁在 16:9 与 21:9 均 <7cm 精度。"""
+    import maapetit.agent.navigation.grid_diff_localizer as gdl
+
+    monkeypatch.setattr(gdl, "horizontal_scale_of", lambda _rt: horizontal_scale)
+    wg = WorldGrid(gx_min=320, gz_min=128, width=208, height=192, meters_per_cell=0.6)
+    fh, fw = 720, 1280
+    rng = np.random.default_rng(2026)
+    plain = cv2.GaussianBlur(rng.integers(75, 165, size=(fh, fw, 3), dtype=np.uint8), (9, 9), 1.6)
+    grid_img = plain.copy()
+
+    # 设定真值位置与 L1 高程 (0.6m)，验证 1.0 行偏置 + 0.883 格/层高程视差精确消去。
+    true_u, true_v = 118.42, 87.65
+    elev_m = 0.6
+    elev_layers = elev_m / wg.meters_per_cell
+    anchor_uv = (0.50, 0.43)
+    ax_px, ay_px = anchor_uv[0] * fw, anchor_uv[1] * fh
+    col_phase = true_u % 16.0
+    row_phase = (true_v - 1.0 - 0.883 * elev_layers) % 16.0
+
+    # 按 16:9 基准 * horizontal_scale 构造满足 PerspectiveGridFit 透视模型的 16×16 绿色网格线。
+    step_x = 256.0 * horizontal_scale
+    step_y = 229.0
+    slope_x0 = -0.025 * horizontal_scale
+    slope_x1 = 0.025 * horizontal_scale
+    # 由 row_phase/16 = ((ay - y0)/step_y) * (width(y1) / width(ay)) 反解 y0, y1
+    # 其中 width(y1) = step_x + (slope_x1 - slope_x0) * (y1 - ay)
+    d_slope = slope_x1 - slope_x0
+    f_row = row_phase / 16.0
+    # 令 t = (ay - y0)/step_y，则 y1 - ay = step_y * (1 - t)，解二次方程：
+    # t * (1 + (d_slope * step_y / step_x) * (1 - t)) = f_row
+    alpha = d_slope * step_y / step_x
+    t_row = f_row
+    for _ in range(8):
+        t_row = f_row / (1.0 + alpha * (1.0 - t_row))
+    y0 = ay_px - t_row * step_y
+    y1 = y0 + step_y
+    x0_at_a = ax_px - (col_phase / 16.0) * step_x
+    x1_at_a = x0_at_a + step_x
+    x0_int = x0_at_a - slope_x0 * ay_px
+    x1_int = x1_at_a - slope_x1 * ay_px
+
+    for y_line in (y0 - step_y, y0, y1, y1 + step_y):
+        yi = int(round(y_line))
+        if 60 <= yi <= 525:
+            cv2.line(grid_img, (120, yi), (fw - 40, yi), (40, 235, 65), 2)
+    for x_int, sl in (
+        (x0_int - step_x, slope_x0 - 0.02 * horizontal_scale),
+        (x0_int, slope_x0),
+        (x1_int, slope_x1),
+        (x1_int + step_x, slope_x1 + 0.02 * horizontal_scale),
+    ):
+        pt_top = (int(round(x_int + sl * 60)), 60)
+        pt_bot = (int(round(x_int + sl * 525)), 525)
+        cv2.line(grid_img, pt_top, pt_bot, (40, 235, 65), 2)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cache_root = Path(tmp) / "islands"
+        store = IslandCacheStore(cache_root)
+        cid = "isle_zero_pano"
+        # 故意不保存 pano.png，只保存缓存地图 meta.json 与带高程的 grid.npz！
+        store.save_meta(
+            cid,
+            {
+                "island_id": cid,
+                "planet_name": "缓存零全景星",
+                "flat_rectified": True,
+                "grid_resolution_px": 32,
+                "world_grid": {
+                    "gx_min": wg.gx_min,
+                    "gz_min": wg.gz_min,
+                    "width": wg.width,
+                    "height": wg.height,
+                    "meters_per_cell": wg.meters_per_cell,
+                },
+            },
+        )
+        tc = np.full((wg.height, wg.width), TERRAIN_FLAT, dtype=np.uint8)
+        heights = np.full((wg.height, wg.width), elev_m, dtype=np.float32)
+        from maapetit.agent.navigation.jump_edges import HeightTerrain
+
+        wgrid = WeightedTraversableGrid(
+            cost=np.ones((wg.height, wg.width), dtype=np.float32),
+            jump_mask=np.zeros((wg.height, wg.width), dtype=np.uint8),
+            terrain_code=tc,
+            terrain=HeightTerrain(height=heights, cell_meters=wg.meters_per_cell),
+            resolution_px=32,
+        )
+        store.save_grid(cid, wgrid)
+        assert store.load_pano(cid) is None
+
+        rt = type("_Rt", (), {"stopped": False, "capture_horizontal_scale": horizontal_scale})()
+        cal = GridDiffCalibrator()
+        # 施加 ~3.8 m (+5.2, -3.7 格) 的对抗先验误差
+        pos = cal.calibrate(
+            rt,
+            cache_root=cache_root,
+            island_id=cid,
+            ensure_map_open=False,
+            close_on_finish=False,
+            prior_cell=(true_u + 5.2, true_v - 3.7),
+            plain_frame=plain,
+            grid_frame=grid_img,
+            anchor_uv=anchor_uv,
+        )
+        assert pos is not None
+        assert pos.source == "grid_diff:phase_lock"
+        assert pos.meta.get("zero_atlas_phase_lock") is True
+        assert pos.cell_xy is not None
+        err_cells = math.hypot(pos.cell_xy[0] - true_u, pos.cell_xy[1] - true_v)
+        assert err_cells < 0.12, f"phase_lock error too high: {err_cells:.4f} cells"
+
+
+def test_grid_diff_calibrator_returns_none_when_live_player_not_found(monkeypatch: pytest.MonkeyPatch) -> None:
+    """在线实时定位找不到角色时严禁拿屏幕中心伪坐标走相位锁返回虚假高置信结果。"""
+    import maapetit.agent.navigation.grid_diff_localizer as gdl
+    from maapetit.agent.navigation.map_player_locator import (
+        MapPlayerLocateFrameResult,
+        MapPlayerLocateState,
+        MapPlayerLocateSummary,
+    )
+
+    frame = np.full((720, 1280, 3), 90, dtype=np.uint8)
+    wg = WorldGrid(gx_min=320, gz_min=128, width=208, height=192, meters_per_cell=0.6)
+    mapper = IslandCoordinateMapper(world_grid=wg, cell_px=32.0, island_id="isl_nf")
+
+    monkeypatch.setattr(
+        gdl,
+        "locate_player_on_map_closed_loop",
+        lambda *_a, **_kw: MapPlayerLocateSummary(
+            succeeded=False,
+            final_state=MapPlayerLocateState.NOT_FOUND,
+            detection=None,
+            pan_steps=4,
+            reached_boundary=False,
+            elapsed_seconds=1.0,
+            frame=frame,
+            message="not_found",
+        ),
+    )
+    monkeypatch.setattr(
+        gdl,
+        "locate_map_player",
+        lambda *_a, **_kw: MapPlayerLocateFrameResult(
+            state=MapPlayerLocateState.NOT_FOUND,
+            primary=None,
+            all_detections=(),
+            candidate_plate_count=0,
+            frame_width=1280,
+            frame_height=720,
+        ),
+    )
+    rt = type("_Rt", (), {"stopped": False, "capture": lambda self: frame, "log": lambda *a, **kw: None})()
+    res = GridDiffCalibrator().calibrate(
+        rt,
+        cache_root=None,
+        coord_mapper=mapper,
+        prior_cell=(50.0, 50.0),
+        ensure_map_open=False,
+        close_on_finish=False,
+        toggle_load_grid=False,
+    )
+    assert res is None

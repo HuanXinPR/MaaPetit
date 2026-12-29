@@ -194,51 +194,14 @@ def is_star_sea_island(
 
 
 def _heading_from_arrow_contour(cnt: Frame, local_cx: float, local_cy: float) -> float | None:
-    """从亮橙等腰三角/凹尾箭头轮廓提取尖顶相对质心的罗盘朝向角（北=0°、东=90°、南=180°、西=270°）。"""
-    peri = float(cv2.arcLength(cnt, True))
-    if peri < 6.0:
-        return None
-    poly_pts: Frame | None = None
-    for eps in (0.09, 0.06, 0.12):
-        approx = cv2.approxPolyDP(cnt, eps * peri, True).reshape(-1, 2).astype(np.float32)
-        if 3 <= len(approx) <= 5:
-            poly_pts = approx
-            break
-    if poly_pts is None:
-        poly_pts = cnt.reshape(-1, 2).astype(np.float32)
-    if len(poly_pts) < 3:
-        return None
+    """委托 `player_locator._extract_yaw_from_contour` 用 Householder 镜像对称 IoU 提取罗盘航向。
 
-    # 合并距离 < 3.5px 的相邻顶点，防止光栅化在尖端拆出双像素而拉低 d_max / d_2 区分度。
-    dists = np.hypot(poly_pts[:, 0] - local_cx, poly_pts[:, 1] - local_cy)
-    order = np.argsort(-dists)
-    peaks: list[tuple[float, float, float]] = []
-    for idx in order:
-        vx, vy, rd = float(poly_pts[idx, 0]), float(poly_pts[idx, 1]), float(dists[idx])
-        if all(math.hypot(vx - px, vy - py) >= 3.5 for _, px, py in peaks):
-            peaks.append((rd, vx, vy))
-    if len(peaks) < 2:
-        return None
-    d_max, tip_x, tip_y = peaks[0]
-    d_second = peaks[1][0]
-    # 拒绝近对称等边/圆形噪点；标准等腰尖箭头与凹尾箭头均满足 d_max / d_second >= 1.05。
-    if d_max < 4.0 or (d_second > 0.0 and (d_max / d_second) < 1.05):
-        return None
+    统一全局唯一朝向解算器，消除旧最远顶点法在钝角/光栅化抖动下的系统偏置与 180° 翻转风险。
+    """
+    from .player_locator import _extract_yaw_from_contour
 
-    # 在原始轮廓像素的尖顶邻域内取最远点细化朝向，降低多边形近似抖动。
-    raw_pts = cnt.reshape(-1, 2).astype(np.float32)
-    near_m = np.hypot(raw_pts[:, 0] - tip_x, raw_pts[:, 1] - tip_y) <= 3.5
-    if np.any(near_m):
-        sub_pts = raw_pts[near_m]
-        sub_d = np.hypot(sub_pts[:, 0] - local_cx, sub_pts[:, 1] - local_cy)
-        best_r = float(np.max(sub_d))
-        top_pts = sub_pts[sub_d >= best_r - 0.5]
-        tip_x = float(np.mean(top_pts[:, 0]))
-        tip_y = float(np.mean(top_pts[:, 1]))
-    dx, dy = tip_x - local_cx, tip_y - local_cy
-    if math.hypot(dx, dy) < 2.0:
-        return None
-    return round((math.degrees(math.atan2(dx, -dy))) % 360.0, 1)
+    yaw = _extract_yaw_from_contour(cnt, float(local_cx), float(local_cy))
+    return None if yaw is None else round(float(yaw), 1)
 
 
 def _find_map_player_arrow_candidates(

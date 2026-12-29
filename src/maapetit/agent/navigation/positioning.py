@@ -30,7 +30,15 @@ from .map_player_locator import (
     to_normalized_1280x720,
 )
 from .map_session import close_map_safe
-from .models import GameWindowClosed, PlayerPosition3D, PlayerPositionCalibrator
+from .models import (
+    CheckpointDensitySpec,
+    GameWindowClosed,
+    MapCheckpointDensity,
+    PlayerPosition3D,
+    PlayerPositionCalibrator,
+    checkpoint_density_spec,
+    parse_map_checkpoint_density,
+)
 
 
 class PositionCalibrationMode(StrEnum):
@@ -43,6 +51,8 @@ class PositionCalibrationMode(StrEnum):
 
 POSITION_CALIBRATION_NODE: str = "MaaPetit_PlayerPositionCalibration"
 POSITION_CALIBRATION_OPTION: str = "PlayerPositionCalibration"
+MAP_CHECKPOINT_DENSITY_NODE: str = "MaaPetit_MapCheckpointDensity"
+MAP_CHECKPOINT_DENSITY_OPTION: str = "MapCheckpointDensity"
 
 _MODE_ALIASES: dict[str, str] = {
     "imagerecognition": PositionCalibrationMode.IMAGE_RECOGNITION.value,
@@ -127,6 +137,77 @@ def resolve_position_calibration_mode(
         pass
 
     return PositionCalibrationMode.IMAGE_RECOGNITION.value
+
+
+def _normalize_density(raw: object) -> MapCheckpointDensity | None:
+    if isinstance(raw, MapCheckpointDensity):
+        return raw
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip().lower().replace("-", "_").replace(" ", "_")
+    if not cleaned or cleaned == "inherit":
+        return None
+    sentinel = parse_map_checkpoint_density(cleaned, fallback=MapCheckpointDensity.MEDIUM)
+    if cleaned in ("low", "sparse", "minimal", "few", "less", "medium", "med", "balanced", "normal", "default", "high", "dense", "frequent", "many", "more"):
+        return sentinel
+    return None
+
+
+def _extract_density_from_mxu_config(cfg: dict[str, Any] | None) -> MapCheckpointDensity | None:
+    if not isinstance(cfg, dict):
+        return None
+    gov = cfg.get("globalOptionValues")
+    if not isinstance(gov, dict):
+        settings = cfg.get("settings")
+        gov = settings.get("globalOptionValues") if isinstance(settings, dict) else None
+    if not isinstance(gov, dict):
+        return None
+    entry = gov.get(MAP_CHECKPOINT_DENSITY_OPTION)
+    if isinstance(entry, str):
+        return _normalize_density(entry)
+    if isinstance(entry, dict):
+        for key in ("caseName", "value", "density"):
+            val = _normalize_density(entry.get(key))
+            if val is not None:
+                return val
+    return None
+
+
+def resolve_map_checkpoint_density(
+    context: Any = None,
+    *,
+    root: Path | str | None = None,
+    explicit_density: MapCheckpointDensity | str | None = None,
+) -> MapCheckpointDensity:
+    """解析当前生效的寻路检查点密度（控制中途开 M 图校准频率）。
+
+    优先级：显式 `explicit_density`（非 `inherit`）→ MaaFW `context` 载体节点 `MaaPetit_MapCheckpointDensity`
+    → `config/mxu-MaaPetit.json` 中 `globalOptionValues.MapCheckpointDensity` → 默认 `medium`。
+    """
+    norm_explicit = _normalize_density(explicit_density)
+    if norm_explicit is not None:
+        return norm_explicit
+
+    if context is not None and callable(getattr(context, "get_node_data", None)):
+        try:
+            params = node_action_params(context, MAP_CHECKPOINT_DENSITY_NODE)
+            from_ctx = _normalize_density(params.get("density"))
+            if from_ctx is not None:
+                return from_ctx
+        except (TaskStopped, GameWindowClosed):
+            raise
+        except Exception:
+            pass
+
+    try:
+        base_root = Path(root) if root is not None else app_root()
+        from_cfg = _extract_density_from_mxu_config(mxu_config(base_root))
+        if from_cfg is not None:
+            return from_cfg
+    except Exception:
+        pass
+
+    return MapCheckpointDensity.MEDIUM
 
 
 def _resolve_island_ids(store: IslandCacheStore, island_id: str) -> list[str]:
@@ -413,16 +494,23 @@ def query_player_position(
 
 
 __all__ = [
+    "CheckpointDensitySpec",
     "GridDiffCalibrator",
     "ImageRecognitionCalibrator",
+    "MAP_CHECKPOINT_DENSITY_NODE",
+    "MAP_CHECKPOINT_DENSITY_OPTION",
+    "MapCheckpointDensity",
     "POSITION_CALIBRATION_NODE",
     "POSITION_CALIBRATION_OPTION",
     "PositionCalibrationMode",
     "PositioningService",
+    "checkpoint_density_spec",
     "get_position_calibrator",
     "list_position_calibrators",
+    "parse_map_checkpoint_density",
     "query_player_position",
     "register_position_calibrator",
+    "resolve_map_checkpoint_density",
     "resolve_position_calibration_mode",
     "unregister_position_calibrator",
 ]

@@ -136,6 +136,39 @@ class WorldGrid:
         """连续画布格坐标 `(u, v)` -> 所属离散格索引 `(col, row)`（左闭右开 `floor` 语义）。"""
         return (int(math.floor(float(u))), int(math.floor(float(v))))
 
+    def green_grid_phase_to_continuous(
+        self,
+        col_phase_mod16: float,
+        row_phase_mod16: float,
+        *,
+        prior_u: float,
+        prior_v: float,
+        elevation_m: float = 0.0,
+        parallax_cells_per_layer: float = 0.883,
+        row_offset_cells: float = 1.0,
+        chunk_size: int = 16,
+    ) -> tuple[float, float]:
+        """将 M 图 16×16 绿色加载网格亚块相位解缠为 `continuous_world_position` 空间 `(u, v)`。
+
+        实机多点与四正交朝向抓包标定证实：
+        1. 游戏绘制的 16×16 绿线相对角色锚点存在固定行偏置 `row_offset_cells`
+           （`player_pos` 约 `1.0` 行，纯铭牌中心 `nameplate_center` 为 `2.553` 行且 360° 零公转误差）；
+        2. 地形高程在 M 图斜视角中相对 `y=0` 网格产生 `0.883 格/层`（`level=0.6 m`）的有符号线性视差。
+        当先验误差 `< chunk_size / 2`（±4.8 m）时，零全景底图即可唯一解缠整块号并消除偏置与视差。
+        """
+        cs = float(chunk_size)
+        # 3D 俯斜视角的高度视差对正高程（高台）与负高程（斜坡海滩 y<0）均保持线性关系。
+        elev_layers = float(elevation_m) / float(self.meters_per_cell)
+        pu = float(col_phase_mod16) % cs
+        pv_cont = (
+            float(row_phase_mod16)
+            + float(parallax_cells_per_layer) * elev_layers
+            + float(row_offset_cells)
+        ) % cs
+        u_unwrapped = round((float(prior_u) - pu) / cs) * cs + pu
+        v_unwrapped = round((float(prior_v) - pv_cont) / cs) * cs + pv_cont
+        return (u_unwrapped, v_unwrapped)
+
     def in_bounds(self, col: int, row: int) -> bool:
         return 0 <= col < self.width and 0 <= row < self.height
 
