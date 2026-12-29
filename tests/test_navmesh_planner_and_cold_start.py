@@ -1064,3 +1064,141 @@ def test_minimap_goto_never_skips_lookahead_cliff_lip_jump(tmp_path: Path, monke
     )
     assert res.succeeded
     assert space_events.count("down:space") == 1, f"Expected exactly 1 timed jump at cliff lip, got {space_events}"
+
+
+def test_navmesh_riverbank_inland_water_blocks_step_down_and_prunes_north_shore() -> None:
+    """复现北河空气墙剖面：NVDB 保留河面多边形时，接入 RiverBank 掩码后禁止合成跨河下跳并裁剪孤立北岸。"""
+    from maapetit.agent.navigation.game_cache_map import compute_btid_inland_water_mask
+
+    wg = WorldGrid(gx_min=320, gz_min=128, width=32, height=32, meters_per_cell=0.6)
+
+    def _cell_rect_poly(c0: int, r0: int, c1: int, r1: int, y: float) -> NavPolygon:
+        # WorldGrid continuous_world_position 中行号 r 向下（南）增大，z 向北增大。
+        x0, z_north = wg.continuous_cell_to_world(float(c0), float(r0))
+        x1, z_south = wg.continuous_cell_to_world(float(c1), float(r1))
+        return _rect_poly(x0, z_south, x1, z_north, y=y)
+
+    # 构造 4 段南北剖面：北岸孤岛 (r=4..7, y=0.0) | 围合河道 (r=9..11, y=0.02) | 崖唇空缝 (r=12) | 南岸高台 (r=13..18, y=0.60)
+    polys: list[NavPolygon] = []
+    # 北岸孤岛（多边形数 >= 8 满足 _MIN_STEP_COMPONENT_POLYS）
+    for c in range(8, 16):
+        polys.append(_cell_rect_poly(c, 4, c + 1, 8, y=0.0))
+    # 河道内仍保留有效 NVDB 多边形（复现 Unity 烘焙不抠空内陆河）
+    for c in range(8, 16):
+        polys.append(_cell_rect_poly(c, 9, c + 1, 12, y=0.02))
+    # 南岸高台（与河道南沿相距 0.45 m 空缝，高差 -0.58 m）
+    for c in range(8, 16):
+        x0, z_n = wg.continuous_cell_to_world(float(c), 12.75)
+        x1, z_s = wg.continuous_cell_to_world(float(c + 1), 19.0)
+        polys.append(_rect_poly(x0, z_s, x1, z_n, y=0.60))
+
+    south_pt = wg.continuous_cell_to_world(12.0, 16.0)
+    river_pt = wg.continuous_cell_to_world(12.0, 10.5)
+    north_pt = wg.continuous_cell_to_world(12.0, 6.0)
+
+    # 未接入 RiverBank 掩码前：NavMesh 会误合成从南岸高台往下跳进河里的 step_down 门户
+    g_raw = NavMeshGraph.from_polygons(polys, allow_step_portals=True)
+    p_raw = plan_navmesh_path(g_raw, south_pt, river_pt, start_y_hint=0.60, goal_y_hint=0.02)
+    assert p_raw.reachable and p_raw.jump_count >= 1
+
+    # 构造 BTID RiverBank 四面围合河道 (r=9..11, c=7..16)
+    river_bank = np.zeros((wg.height, wg.width), dtype=np.bool_)
+    river_bank[8, 6:18] = True
+    river_bank[12, 6:18] = True
+    river_bank[8:13, 6] = True
+    river_bank[8:13, 17] = True
+    open_area = np.zeros((wg.height, wg.width), dtype=np.bool_)
+    open_area[14:19, 8:16] = True
+    heights = np.full((wg.height, wg.width), 0.60, dtype=np.float32)
+    coverage = np.ones((wg.height, wg.width), dtype=np.float32)
+    heights[9:12, 7:17] = 0.02
+    heights[12, 8:16] = 0.06
+    coverage[12, 8:16] = 0.56
+
+    water_masks = compute_btid_inland_water_mask(
+        {"RiverBank": river_bank, "OpenArea": open_area},
+        (wg.height, wg.width),
+        heights=heights,
+        coverage=coverage,
+    )
+    assert bool(water_masks.inland_water[10, 12])
+    assert bool(water_masks.riverbank_lip_blocked[12, 12])
+
+    # 接入 blocked_mask 后：河道多边形被剔除、零跨河 step_down、去往河内与孤立北岸均不可达
+    g_masked = NavMeshGraph.from_polygons(
+        polys,
+        allow_step_portals=True,
+        blocked_mask=water_masks.blocked,
+        world_grid=wg,
+    )
+    assert g_masked.polygon_count == 16  # 8 南岸 + 8 北岸，8 个河道多边形已剔除
+    assert g_masked.step_portal_count == 0
+    p_north = plan_navmesh_path(g_masked, south_pt, north_pt, start_y_hint=0.60, goal_y_hint=0.0)
+    assert not p_north.reachable
+    assert p_north.goal_snapped_m <= 0.1
+
+    # 连通域裁剪后仅保留南岸 8 个可达多边形，北岸孤岛被彻底裁掉
+    g_pruned = g_masked.prune_to_reachable(south_pt, y_hint=0.60)
+    assert g_pruned.polygon_count == 8
+    assert g_pruned.locate_point(north_pt[0], north_pt[1], max_snap_m=1.0) is None
+
+
+def test_build_grid_from_game_cache_marks_enclosed_river_and_cliff_lip(monkeypatch) -> None:
+    """验证 _build_grid_from_game_cache 把有限高度围合内陆河标为不可走河道、崖唇空缝标为悬崖而非假河。"""
+    import maapetit.agent.action.minimap_goto as mg_mod
+    from maapetit.agent.navigation.flat_map import ChunkGrid, FlatMapBundle
+    from maapetit.agent.navigation.game_cache import BtidLayerMask, NavGrid
+    from maapetit.agent.navigation.terrain_cost import TERRAIN_CLIFF_1, TERRAIN_RIVER_NARROW
+
+    gh, gw = 16, 16
+    wg = WorldGrid(gx_min=320, gz_min=128, width=gw, height=gh, meters_per_cell=0.6)
+    heights = np.full((gh, gw), 0.60, dtype=np.float32)
+    cov = np.ones((gh, gw), dtype=np.float32)
+    # 外圈留 1 格深海，避免 floodFill 边界贴陆地
+    heights[0, :] = heights[-1, :] = heights[:, 0] = heights[:, -1] = np.nan
+    cov[0, :] = cov[-1, :] = cov[:, 0] = cov[:, -1] = 0.0
+    # 河道内 (r=4..5, c=5..10) 保留有限 NVDB 高度；南崖唇 (r=6, c=6..9) 设 NaN 空缝
+    heights[4:6, 5:11] = 0.02
+    heights[6, 6:10] = np.nan
+    cov[6, 6:10] = 0.0
+
+    rb = np.zeros((gh, gw), dtype=np.bool_)
+    rb[3, 4:12] = True
+    rb[6, 4:12] = True
+    rb[3:7, 4] = True
+    rb[3:7, 11] = True
+    oa = np.zeros((gh, gw), dtype=np.bool_)
+    oa[8:11, 4:12] = True
+
+    nav = NavGrid(height=heights, flags=np.ones((gh, gw), dtype=np.uint16), coverage=cov)
+    world = SimpleNamespace(
+        grid=wg,
+        nav=nav,
+        layers={
+            "RiverBank": BtidLayerMask("RiverBank", (), rb),
+            "OpenArea": BtidLayerMask("OpenArea", (), oa),
+        },
+        polygon_count=10,
+        nav_coverage=0.8,
+    )
+    bundle = FlatMapBundle(
+        np.zeros((gh * 16, gw * 16, 3), dtype=np.uint8),
+        ChunkGrid((0.0, float(gw * 16)), (0.0, float(gh * 16)), float(gw * 16), float(gh * 16), 16),
+        cell_meters=0.6,
+        registration={"world_grid": {"gx_min": 320, "gz_min": 128, "width": gw, "height": gh, "meters_per_cell": 0.6}},
+    )
+    chosen = SimpleNamespace(prefix="2_99999999", nav_path=None)
+    monkeypatch.setattr(mg_mod, "build_cache_bundle", lambda **_kw: (bundle, world, chosen))
+
+    built = mg_mod._build_grid_from_game_cache(cell_px=16)
+    assert built is not None
+    _, wgrid, _, _ = built
+    # 有限高度内陆河必须是不可走 + TERRAIN_RIVER_NARROW
+    assert not wgrid.is_walkable(7, 4)
+    assert int(wgrid.terrain_code[4, 7]) == TERRAIN_RIVER_NARROW
+    # 河岸 NaN 崖唇空缝归为 TERRAIN_CLIFF_1，不再误标假河道
+    assert not wgrid.is_walkable(7, 6)
+    assert int(wgrid.terrain_code[6, 7]) == TERRAIN_CLIFF_1
+    # 河外非 OpenArea 干地高台 (r=13, c=7) 仍保持可走 TERRAIN_FLAT
+    assert wgrid.is_walkable(7, 13)
+    assert int(wgrid.terrain_code[13, 7]) == TERRAIN_FLAT

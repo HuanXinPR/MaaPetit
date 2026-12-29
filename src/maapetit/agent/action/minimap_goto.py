@@ -27,7 +27,7 @@ from maapetit.agent.jump_vision import has_jump_prompt
 from maapetit.agent.navigation._panorama_spherical import clamp_reprobe_grid
 from maapetit.agent.navigation.coordinates import IslandCoordinateMapper, IslandElevationProvider
 from maapetit.agent.navigation.game_cache import WorldGrid, discover_game_cache
-from maapetit.agent.navigation.game_cache_map import build_cache_bundle
+from maapetit.agent.navigation.game_cache_map import build_cache_bundle, compute_btid_inland_water_mask
 from maapetit.agent.navigation.island_cache import IslandCacheStore, load_player_name
 from maapetit.agent.navigation.jump_edges import HeightTerrain, build_grid_terrain
 from maapetit.agent.navigation.map_panorama import ISLAND_2D_CONFIG, IslandPanoramaCache
@@ -520,7 +520,23 @@ def _try_load_navmesh_graph(meta: dict[str, Any]) -> NavMeshGraph | None:
     if best is None or best.nav_path is None:
         return None
     try:
-        return NavMeshGraph.from_nvdb_path(best.nav_path)
+        blocked_mask = None
+        wg = WorldGrid.from_meta(meta.get("world_grid"))
+        if best.btid_paths:
+            world = best.to_world_grid(grid=wg, samples=4)
+            wg = world.grid
+            water_masks = compute_btid_inland_water_mask(
+                world.layers,
+                (int(wg.height), int(wg.width)),
+                heights=world.nav.height,
+                coverage=world.nav.coverage,
+            )
+            blocked_mask = water_masks.blocked
+        return NavMeshGraph.from_nvdb_path(
+            best.nav_path,
+            blocked_mask=blocked_mask,
+            world_grid=wg,
+        )
     except Exception:
         return None
 
@@ -528,45 +544,43 @@ def _try_load_navmesh_graph(meta: dict[str, Any]) -> NavMeshGraph | None:
 def _build_grid_from_game_cache(cell_px: int = 32) -> tuple[Frame, WeightedTraversableGrid, dict[str, Any], NavMeshGraph | None] | None:
     """完全跳过 60 步全岛拼图：直接从游戏本地只读 NVDB+BTID 缓存构建导航栅格、预览底图与 3D 多边形图。"""
     try:
-        bundle, world, chosen = build_cache_bundle(cell_px=cell_px)
+        bundle, world, chosen = build_cache_bundle(cell_px=cell_px, nav_samples=4)
     except Exception:
         return None
     wg = world.grid
     gh, gw = int(wg.height), int(wg.width)
     cov = world.nav.coverage
     heights = world.nav.height
-    walkable = np.isfinite(heights) & (cov > 0.0)
+    water_masks = compute_btid_inland_water_mask(
+        world.layers,
+        (gh, gw),
+        heights=heights,
+        coverage=cov,
+    )
+    walkable = np.isfinite(heights) & (cov > 0.0) & (~water_masks.blocked)
     cost = np.where(walkable, 1.0, np.inf).astype(np.float32)
-    # 完整利用缓存 BTID + NVDB 多层语义：精确区分外海、内陆河塘、悬崖与内陆建筑障碍，
-    # 供零全景冷启动多通道匹配与 2.5D 回退避障软缓冲使用。
+    # 完整利用缓存 BTID + NVDB 多层语义：精确区分外海、RiverBank 围合内陆水、低覆盖河岸崖唇、悬崖与建筑障碍，
+    # 供零全景冷启动多通道匹配、3D NavMesh 过滤与 2.5D 回退避障软缓冲使用。
     pad_sea = np.ones((gh + 2, gw + 2), dtype=np.uint8)
     pad_sea[1:-1, 1:-1] = (~walkable).astype(np.uint8)
     cv2.floodFill(pad_sea, np.zeros((gh + 4, gw + 4), dtype=np.uint8), (0, 0), (2,))
     outer_sea = pad_sea[1:-1, 1:-1] == 2
-    inland_holes = (~walkable) & (~outer_sea)
+    inland_water = water_masks.inland_water
+    inland_holes = (~walkable) & (~outer_sea) & (~inland_water)
     rb_layer = world.layers.get("RiverBank")
-    fish_layer = world.layers.get("Fishing")
-    water_seed = np.zeros((gh, gw), dtype=bool)
+    cliff_layer = world.layers.get("Cliff")
+    cliff_or_lip = water_masks.riverbank_lip_blocked.copy()
+    if cliff_layer is not None and cliff_layer.mask.shape == (gh, gw):
+        cliff_or_lip |= cliff_layer.mask & (~walkable) & (~inland_water)
     if rb_layer is not None and rb_layer.mask.shape == (gh, gw):
-        water_seed |= rb_layer.mask
-    if fish_layer is not None and fish_layer.mask.shape == (gh, gw):
-        water_seed |= fish_layer.mask
-    inland_water = np.zeros((gh, gw), dtype=bool)
-    if np.any(inland_holes) and np.any(water_seed):
-        seed_dil = cv2.dilate(water_seed.astype(np.uint8), np.ones((3, 3), dtype=np.uint8)) > 0
-        n_cc, lbl_cc = cv2.connectedComponents(inland_holes.astype(np.uint8), connectivity=8)
-        for cc_id in range(1, n_cc):
-            cm = lbl_cc == cc_id
-            if np.any(cm & seed_dil):
-                inland_water |= cm
-    inland_building = inland_holes & (~inland_water)
+        # RiverBank 自身的 NVDB 空缝（非内陆水）属于崖唇物理缝，归入悬崖而非假河道。
+        cliff_or_lip |= rb_layer.mask & (~walkable) & (~inland_water) & (~outer_sea)
+    inland_building = inland_holes & (~cliff_or_lip)
 
     tc = np.where(walkable, TERRAIN_FLAT, TERRAIN_WATER_DEEP).astype(np.uint8)
     tc[inland_water] = TERRAIN_RIVER_NARROW
     tc[inland_building] = TERRAIN_BUILDING
-    cliff_layer = world.layers.get("Cliff")
-    if cliff_layer is not None and cliff_layer.mask.shape == (gh, gw):
-        tc[cliff_layer.mask & (~walkable)] = TERRAIN_CLIFF_1
+    tc[cliff_or_lip] = TERRAIN_CLIFF_1
     terrain = build_grid_terrain(
         heights,
         walkable=walkable,
@@ -604,7 +618,11 @@ def _build_grid_from_game_cache(cell_px: int = 32) -> tuple[Frame, WeightedTrave
     nav_graph: NavMeshGraph | None = None
     if chosen.nav_path is not None and chosen.nav_path.is_file():
         try:
-            nav_graph = NavMeshGraph.from_nvdb_path(chosen.nav_path)
+            nav_graph = NavMeshGraph.from_nvdb_path(
+                chosen.nav_path,
+                blocked_mask=water_masks.blocked,
+                world_grid=wg,
+            )
         except Exception:
             nav_graph = None
     return bundle.image, wgrid, meta, nav_graph
@@ -866,6 +884,11 @@ def run_minimap_goto(
                 )
                 if nm_path.reachable and nm_path.waypoints:
                     path = nm_path.to_weighted_path(coord_mapper)
+                    planner_tag = "3D多边形SSFA"
+                elif nm_path.start_snapped_m <= 2.5 and nm_path.goal_snapped_m <= 0.6:
+                    # 起终点均落在真实 3D NavMesh 多边形上但处于不同连通域（如被河道/悬崖隔断的未开放北岸）：
+                    # 直接判定不可达，严禁回退 2.5D 栅格吸附把目标拉回南岸。
+                    path = WeightedPath(waypoints=(), total_cost=float("inf"), reachable=False)
                     planner_tag = "3D多边形SSFA"
             if path is None:
                 path = weighted_astar_plan(

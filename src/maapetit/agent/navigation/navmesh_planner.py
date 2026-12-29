@@ -13,7 +13,7 @@
 """
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import dataclass, field
 import heapq
 import math
@@ -21,7 +21,8 @@ from pathlib import Path
 import struct
 from typing import Any, Collection, Literal
 
-from .game_cache import NavPolygon, parse_nvdb
+from maapetit.agent.img_types import MaskBool
+from .game_cache import NavPolygon, WorldGrid, parse_nvdb
 from .jump_edges import (
     FALL_PEN_PER_M,
     JUMP_DOWN_MAX,
@@ -119,6 +120,54 @@ def _collinear_segment_overlap(
     p0 = (a0[0] + ux * lo, a0[1] + uz * lo)
     p1 = (a0[0] + ux * hi, a0[1] + uz * hi)
     return (p0, p1, ov, 0.5 * (lo + hi) / alen)
+
+
+def _point_in_blocked_mask(
+    x: float,
+    z: float,
+    blocked_mask: MaskBool,
+    world_grid: WorldGrid,
+) -> bool:
+    """使用与 `WorldToCellEdge` 一致的 `continuous_world_position` 口径查询世界点是否落入禁行掩码。"""
+    u, v = world_grid.continuous_world_position(x, z)
+    col, row = world_grid.continuous_cell_index(u, v)
+    gh, gw = blocked_mask.shape
+    return 0 <= row < gh and 0 <= col < gw and bool(blocked_mask[row, col])
+
+
+def _polygon_hits_blocked_mask(
+    centroid_xz: Point2D,
+    verts_xz: tuple[Point2D, ...],
+    blocked_mask: MaskBool,
+    world_grid: WorldGrid,
+) -> bool:
+    """质心落入禁行掩码，或过半采样点落入禁行掩码时判为禁行多边形。"""
+    if _point_in_blocked_mask(centroid_xz[0], centroid_xz[1], blocked_mask, world_grid):
+        return True
+    total = 1 + len(verts_xz)
+    hits = 0
+    for vx, vz in verts_xz:
+        if _point_in_blocked_mask(vx, vz, blocked_mask, world_grid):
+            hits += 1
+    return hits * 2 >= total
+
+
+def _segment_hits_blocked_mask(
+    a: Point2D,
+    b: Point2D,
+    blocked_mask: MaskBool,
+    world_grid: WorldGrid,
+) -> bool:
+    """沿连续线段均匀采样（步长 <= 0.20 m），拦截跨越窄河或低覆盖河岸崖唇的非法门户。"""
+    dist = _dist2(a, b)
+    steps = max(6, int(math.ceil(dist / 0.20)))
+    for i in range(1, steps + 1):
+        t = i / float(steps)
+        px = a[0] + (b[0] - a[0]) * t
+        pz = a[1] + (b[1] - a[1]) * t
+        if _point_in_blocked_mask(px, pz, blocked_mask, world_grid):
+            return True
+    return False
 
 
 @dataclass(frozen=True, slots=True)
@@ -319,6 +368,8 @@ class NavMeshGraph:
         *,
         prefer_buffered_surface: bool = False,
         allow_step_portals: bool = True,
+        blocked_mask: MaskBool | None = None,
+        world_grid: WorldGrid | None = None,
     ) -> "NavMeshGraph":
         """从原始 NVDB 二进制直接构建 3D 连续多边形图（默认 `Surface_0` 全连通物理面，可选 `Surface_1` 缩边面）。"""
         view = memoryview(data)
@@ -332,6 +383,8 @@ class NavMeshGraph:
             polys,
             allow_step_portals=allow_step_portals,
             surface_index=chosen_surface,
+            blocked_mask=blocked_mask,
+            world_grid=world_grid,
         )
 
     @classmethod
@@ -341,11 +394,15 @@ class NavMeshGraph:
         *,
         prefer_buffered_surface: bool = False,
         allow_step_portals: bool = True,
+        blocked_mask: MaskBool | None = None,
+        world_grid: WorldGrid | None = None,
     ) -> "NavMeshGraph":
         return cls.from_nvdb_bytes(
             Path(path).read_bytes(),
             prefer_buffered_surface=prefer_buffered_surface,
             allow_step_portals=allow_step_portals,
+            blocked_mask=blocked_mask,
+            world_grid=world_grid,
         )
 
     @classmethod
@@ -355,13 +412,20 @@ class NavMeshGraph:
         *,
         allow_step_portals: bool = True,
         surface_index: int = 0,
+        blocked_mask: MaskBool | None = None,
+        world_grid: WorldGrid | None = None,
     ) -> "NavMeshGraph":
-        """从 `NavPolygon` 列表构建完整 3D 对偶图、净空场与定向台阶跳跃门。"""
+        """从 `NavPolygon` 列表构建完整 3D 对偶图、净空场与定向台阶跳跃门。
+
+        传入 `blocked_mask` 与 `world_grid` 时，剔除落入内陆水体/低覆盖河岸崖唇的多边形，
+        并禁止跨禁行掩码合成 `WalkPortal` 与 `StepPortal`。
+        """
+        use_mask = blocked_mask is not None and world_grid is not None
         geoms: list[_PolyGeom] = []
         edge_buckets: dict[tuple[int, int], list[tuple[int, int, Point2D, Point2D, float]]] = defaultdict(list)
         bm = 2.0
 
-        for pid, poly in enumerate(polygons):
+        for poly in polygons:
             verts = poly.vertices
             # 统一转为逆时针 2D 绕向，保证 SSFA 门户左右端点定向严格一致（left 在前进方向左侧）
             area2 = 0.0
@@ -377,6 +441,10 @@ class NavMeshGraph:
             zs = [p[1] for p in v_xz]
             cx = sum(xs) / len(xs)
             cz = sum(zs) / len(zs)
+            if use_mask and blocked_mask is not None and world_grid is not None:
+                if _polygon_hits_blocked_mask((cx, cz), v_xz, blocked_mask, world_grid):
+                    continue
+            pid = len(geoms)
             my = sum(v_y) / len(v_y)
             pg = _PolyGeom(
                 poly_id=pid,
@@ -426,10 +494,13 @@ class NavMeshGraph:
                     if ov is None:
                         continue
                     ov_p0, ov_p1, ov_len, _ = ov
+                    mid_xz = (0.5 * (ov_p0[0] + ov_p1[0]), 0.5 * (ov_p0[1] + ov_p1[1]))
+                    if use_mask and blocked_mask is not None and world_grid is not None:
+                        if _point_in_blocked_mask(mid_xz[0], mid_xz[1], blocked_mask, world_grid):
+                            continue
                     seen_walk_pairs.add(pair)
                     walk_matched_edges.add((p1, e1))
                     walk_matched_edges.add((p2, e2))
-                    mid_xz = (0.5 * (ov_p0[0] + ov_p1[0]), 0.5 * (ov_p0[1] + ov_p1[1]))
                     mid_y = 0.5 * (y1 + y2)
 
                     # 按逆时针多边形外法向定向门户 (left, right)：从 p1 看向 p2 时，
@@ -569,6 +640,12 @@ class NavMeshGraph:
                                 proj_dst[0] + (c_dst[0] - proj_dst[0]) * (in_d / dd_len),
                                 proj_dst[1] + (c_dst[1] - proj_dst[1]) * (in_d / dd_len),
                             )
+                            if use_mask and blocked_mask is not None and world_grid is not None:
+                                # 严禁跨越内陆河道或河岸低覆盖崖唇合成 step_up/step_down 跳边。
+                                if _segment_hits_blocked_mask(takeoff, landing, blocked_mask, world_grid) or _segment_hits_blocked_mask(
+                                    smid, proj_dst, blocked_mask, world_grid
+                                ):
+                                    continue
                             seen_step.add((p_src, p_dst))
                             portals_acc[p_src].append(
                                 NavMeshPortal(
@@ -590,6 +667,132 @@ class NavMeshGraph:
         frozen_portals = {k: tuple(v) for k, v in portals_acc.items()}
         return cls(geoms, frozen_portals, boundary_edges, bucket_m=2.4, surface_index=surface_index)
 
+    def reachable_polygons(
+        self,
+        start_poly: int,
+        *,
+        allow_jumps: bool = True,
+        blocked_edges: Collection[tuple[int, int]] | None = None,
+    ) -> frozenset[int]:
+        """从指定多边形出发执行 BFS，返回所有可达多边形 ID 集合（含定向台阶跳边）。"""
+        if start_poly < 0 or start_poly >= len(self._polys):
+            return frozenset()
+        blocked = set(blocked_edges) if blocked_edges else set()
+        visited: set[int] = {start_poly}
+        queue: deque[int] = deque([start_poly])
+        while queue:
+            cur = queue.popleft()
+            for portal in self._portals_by_src.get(cur, ()):
+                if portal.kind != "walk" and not allow_jumps:
+                    continue
+                nxt = portal.dst_poly
+                if (cur, nxt) in blocked or nxt in visited:
+                    continue
+                visited.add(nxt)
+                queue.append(nxt)
+        return frozenset(visited)
+
+    def reachable_from_point(
+        self,
+        x: float,
+        z: float,
+        *,
+        y_hint: float | None = None,
+        allow_jumps: bool = True,
+        max_snap_m: float = 4.5,
+        blocked_edges: Collection[tuple[int, int]] | None = None,
+    ) -> frozenset[int]:
+        """定位连续世界起点并返回其可达多边形 ID 集合。"""
+        loc = self.locate_point(x, z, y_hint=y_hint, max_snap_m=max_snap_m)
+        if loc is None:
+            return frozenset()
+        return self.reachable_polygons(loc[0], allow_jumps=allow_jumps, blocked_edges=blocked_edges)
+
+    def prune_to_reachable(
+        self,
+        start_xz: Point2D,
+        *,
+        y_hint: float | None = None,
+        allow_jumps: bool = True,
+        max_snap_m: float = 4.5,
+        blocked_edges: Collection[tuple[int, int]] | None = None,
+    ) -> "NavMeshGraph":
+        """裁剪掉与起点不连通的孤立岛屿/河对岸区域，返回仅保留可达连通域的新 `NavMeshGraph`。"""
+        keep = sorted(
+            self.reachable_from_point(
+                start_xz[0],
+                start_xz[1],
+                y_hint=y_hint,
+                allow_jumps=allow_jumps,
+                max_snap_m=max_snap_m,
+                blocked_edges=blocked_edges,
+            )
+        )
+        if not keep:
+            return NavMeshGraph([], {}, [], bucket_m=self._bucket_m, surface_index=self.surface_index)
+        if len(keep) == len(self._polys) and not blocked_edges and allow_jumps:
+            return self
+        old_to_new = {old_id: new_id for new_id, old_id in enumerate(keep)}
+        blocked = set(blocked_edges) if blocked_edges else set()
+        new_geoms: list[_PolyGeom] = []
+        for new_id, old_id in enumerate(keep):
+            old = self._polys[old_id]
+            new_geoms.append(
+                _PolyGeom(
+                    poly_id=new_id,
+                    verts_xz=old.verts_xz,
+                    verts_y=old.verts_y,
+                    centroid_xz=old.centroid_xz,
+                    mean_y=old.mean_y,
+                    bbox=old.bbox,
+                    flags=old.flags,
+                    clearance_m=old.clearance_m,
+                    walk_comp_id=old.walk_comp_id,
+                )
+            )
+        new_portals: dict[int, tuple[NavMeshPortal, ...]] = {}
+        for old_id in keep:
+            new_src = old_to_new[old_id]
+            remapped: list[NavMeshPortal] = []
+            for pt in self._portals_by_src.get(old_id, ()):
+                if pt.kind != "walk" and not allow_jumps:
+                    continue
+                if (old_id, pt.dst_poly) in blocked:
+                    continue
+                new_dst = old_to_new.get(pt.dst_poly)
+                if new_dst is None:
+                    continue
+                remapped.append(
+                    NavMeshPortal(
+                        src_poly=new_src,
+                        dst_poly=new_dst,
+                        left=pt.left,
+                        right=pt.right,
+                        mid_xz=pt.mid_xz,
+                        mid_y=pt.mid_y,
+                        width_m=pt.width_m,
+                        kind=pt.kind,
+                        takeoff_xz=pt.takeoff_xz,
+                        landing_xz=pt.landing_xz,
+                        delta_y_m=pt.delta_y_m,
+                        extra_cost_m=pt.extra_cost_m,
+                    )
+                )
+            if remapped:
+                new_portals[new_src] = tuple(remapped)
+        new_boundary_edges = [
+            (old_to_new[pid], a, b, ey)
+            for pid, a, b, ey in self._boundary_edges
+            if pid in old_to_new
+        ]
+        return NavMeshGraph(
+            new_geoms,
+            new_portals,
+            new_boundary_edges,
+            bucket_m=self._bucket_m,
+            surface_index=self.surface_index,
+        )
+
     def locate_point(
         self,
         x: float,
@@ -597,15 +800,19 @@ class NavMeshGraph:
         *,
         y_hint: float | None = None,
         max_snap_m: float = 4.5,
+        allowed_polys: Collection[int] | None = None,
     ) -> tuple[int, Point2D, float] | None:
         """将连续世界点 `(x, z)` 定位至包含多边形 `(poly_id, snapped_xz, snap_dist_m)`。"""
         if not self._polys:
             return None
+        allowed_set = set(allowed_polys) if allowed_polys is not None else None
         bm = self._bucket_m
         bx, bz = int(math.floor(x / bm)), int(math.floor(z / bm))
         hits: list[tuple[float, int]] = []
         checked: set[int] = set()
         for pid in self._poly_buckets.get((bx, bz), ()):
+            if allowed_set is not None and pid not in allowed_set:
+                continue
             checked.add(pid)
             pg = self._polys[pid]
             min_x, min_z, max_x, max_z = pg.bbox
@@ -625,6 +832,8 @@ class NavMeshGraph:
             for dz in range(-r_buckets, r_buckets + 1):
                 for pid in self._poly_buckets.get((bx + dx, bz + dz), ()):
                     if pid in checked:
+                        continue
+                    if allowed_set is not None and pid not in allowed_set:
                         continue
                     checked.add(pid)
                     pg = self._polys[pid]
@@ -749,7 +958,16 @@ def plan_navmesh_path(
     s_loc = graph.locate_point(start_xz[0], start_xz[1], y_hint=start_y_hint, max_snap_m=max_snap_m)
     g_loc = graph.locate_point(goal_xz[0], goal_xz[1], y_hint=goal_y_hint, max_snap_m=max_snap_m)
     if s_loc is None or g_loc is None:
-        return NavMeshPath((), (), 0.0, float("inf"), 0, False)
+        return NavMeshPath(
+            (),
+            (),
+            0.0,
+            float("inf"),
+            0,
+            False,
+            start_snapped_m=(float("inf") if s_loc is None else s_loc[2]),
+            goal_snapped_m=(float("inf") if g_loc is None else g_loc[2]),
+        )
 
     s_poly, s_pt, s_snap = s_loc
     g_poly, g_pt, g_snap = g_loc

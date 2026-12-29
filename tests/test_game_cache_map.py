@@ -16,7 +16,8 @@ from maapetit.agent.navigation.game_cache import (
     BtidLayerMask, NavGrid, WorldGrid,
 )
 from maapetit.agent.navigation.game_cache_map import (
-    attach_game_cache, build_cache_bundle, flat_cell_to_world, world_grid_meta,
+    attach_game_cache, build_cache_bundle, compute_btid_inland_water_mask,
+    flat_cell_to_world, world_grid_meta,
 )
 
 
@@ -103,6 +104,69 @@ class TestGameCacheMap(unittest.TestCase):
         self.assertEqual(bundle.registration["map_source"], "game_cache")
         self.assertAlmostEqual(bundle.meters_per_pixel, 0.6 / 16.0, places=6)
         self.assertEqual(tuple(bundle.image[128, 200]), (86, 138, 86))
+
+    def test_compute_btid_inland_water_mask_blocks_river_and_lip_but_preserves_dry_highland(self):
+        gh, gw = 20, 20
+        river_bank = np.zeros((gh, gw), dtype=np.bool_)
+        open_area = np.zeros((gh, gw), dtype=np.bool_)
+        fishing = np.zeros((gh, gw), dtype=np.bool_)
+
+        # 构造由 RiverBank 四面围合的北河（行 4..6, 列 4..14）
+        river_bank[3, 3:16] = True
+        river_bank[7, 3:16] = True
+        river_bank[3:8, 3] = True
+        river_bank[3:8, 15] = True
+        # 河内放置刷鱼点
+        fishing[5, 8] = True
+        # 河外南侧主岛：包含 OpenArea 平地（行 10..13）和非 OpenArea 的干地广场/高台（行 15..18）
+        open_area[10:14, 4:15] = True
+
+        # Unity NVDB 不抠空内陆河：河面依旧有有限高度和 coverage=1.0；
+        # 同时在南河岸崖唇 (r=7, c=8) 放置低覆盖低高程过渡格（y=0.06, cov=0.56），
+        # 在 (r=7, c=9) 放置高台南岸台唇（y=0.62, cov=0.61）。
+        heights = np.full((gh, gw), 0.60, dtype=np.float32)
+        coverage = np.ones((gh, gw), dtype=np.float32)
+        heights[4:7, 4:15] = 0.02
+        heights[7, 8] = 0.06
+        coverage[7, 8] = 0.56
+        heights[7, 9] = 0.62
+        coverage[7, 9] = 0.61
+        # 紧邻河道的瀑布跌水潭（NVDB y=-0.45）
+        heights[8, 6] = -0.45
+
+        masks = compute_btid_inland_water_mask(
+            {
+                "RiverBank": BtidLayerMask("RiverBank", (), river_bank),
+                "OpenArea": BtidLayerMask("OpenArea", (), open_area),
+                "Fishing": BtidLayerMask("Fishing", (), fishing),
+            },
+            (gh, gw),
+            heights=heights,
+            coverage=coverage,
+        )
+        # 围合内陆河（含有限高度多边形区）与刷鱼点必须被标记为内陆水
+        self.assertTrue(bool(masks.inland_water[5, 8]))
+        self.assertTrue(bool(masks.inland_water[4, 5]))
+        self.assertTrue(bool(masks.blocked[5, 8]))
+        # 紧邻河道的低覆盖崖唇 (7, 8) 须被拦截，但高台南岸 (7, 9) 不得被误封
+        self.assertTrue(bool(masks.riverbank_lip_blocked[7, 8]))
+        self.assertTrue(bool(masks.blocked[7, 8]))
+        self.assertFalse(bool(masks.riverbank_lip_blocked[7, 9]))
+        self.assertFalse(bool(masks.blocked[7, 9]))
+        # 河外非 OpenArea 的干地广场/二层高台（行 15..18）绝不能被误封
+        self.assertFalse(bool(masks.inland_water[16, 10]))
+        self.assertFalse(bool(masks.blocked[16, 10]))
+        # 紧邻内陆水的跌水深潭被吸收进内陆水
+        # (7, 6) 是 RiverBank 阻隔，若深潭在 (6, 6) 已在河内；再验证紧邻 Fishing 点的外部跌水潭
+        fishing2 = np.zeros((gh, gw), dtype=np.bool_)
+        fishing2[9, 6] = True
+        masks2 = compute_btid_inland_water_mask(
+            {"RiverBank": river_bank, "OpenArea": open_area, "Fishing": fishing2},
+            (gh, gw),
+            heights=heights,
+            coverage=coverage,
+        )
+        self.assertTrue(bool(masks2.inland_water[8, 6]))
 
 
 if __name__ == "__main__":

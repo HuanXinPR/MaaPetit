@@ -6,24 +6,137 @@
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import cv2
 import numpy as np
+from numpy.typing import NDArray
 
-from maapetit.agent.img_types import Frame
+from maapetit.agent.img_types import F32Array, Frame, MaskBool
 from .flat_map import (
     ChunkGrid, FlatMapBundle, _MAX_CHUNK_PERIOD_PX, _fit_axis_lattice,
     materialize_lattice_lines, rectify_to_square_chunks,
 )
 from .game_cache import (
-    GameCacheSet, GameCacheWorld, WorldGrid, default_game_cache_root,
+    BtidLayerMask, GameCacheSet, GameCacheWorld, WorldGrid, default_game_cache_root,
     discover_game_cache,
 )
 
 _WORLD_CHUNK_SIZE = 16
 _DEFAULT_SCENE = 2
+_SUBMERGED_WATERFALL_BED_M = -0.35
+_RIVERBANK_LIP_MAX_HEIGHT_M = 0.30
+_RIVERBANK_LIP_MIN_COVERAGE = 0.75
+
+
+@dataclass(frozen=True, slots=True)
+class CacheWaterMasks:
+    """基于本地只读 BTID + NVDB 缓存推导的内陆水体与河岸低覆盖崖唇禁行掩码。"""
+
+    inland_water: MaskBool
+    riverbank_lip_blocked: MaskBool
+    blocked: MaskBool
+
+
+def _extract_layer_bool_mask(
+    layers: Mapping[str, BtidLayerMask | NDArray[np.bool_]],
+    name: str,
+    shape: tuple[int, int],
+) -> MaskBool:
+    raw = layers.get(name)
+    if raw is None:
+        return np.zeros(shape, dtype=np.bool_)
+    mask = raw.mask if isinstance(raw, BtidLayerMask) else np.asarray(raw, dtype=np.bool_)
+    if mask.shape != shape:
+        return np.zeros(shape, dtype=np.bool_)
+    return np.asarray(mask, dtype=np.bool_)
+
+
+def compute_btid_inland_water_mask(
+    layers: Mapping[str, BtidLayerMask | NDArray[np.bool_]],
+    grid_shape: tuple[int, int],
+    *,
+    heights: F32Array | None = None,
+    coverage: F32Array | None = None,
+    lip_height_max_m: float = _RIVERBANK_LIP_MAX_HEIGHT_M,
+    lip_min_coverage: float = _RIVERBANK_LIP_MIN_COVERAGE,
+    submerged_bed_max_m: float = _SUBMERGED_WATERFALL_BED_M,
+) -> CacheWaterMasks:
+    """从 BTID `RiverBank`/`OpenArea`/`Fishing` 泛洪提取真实内陆水体与低覆盖河岸崖唇。
+
+    Unity 烘焙的 NVDB 不会把内陆河道与池塘抠空（`flags` 仍保持 `1`/`8` 且存在有限高度），
+    因此不能仅在 `~walkable` 空洞中查找水体；改为从画布四边对 `RiverBank` 做 4-邻域泛洪，
+    将被 `RiverBank` 围合且非 `OpenArea`/非海岸线的区域与 `Fishing` 刷鱼点统一判为内陆水，
+    绝不把普通非 `OpenArea` 广场或二层高台误标为不可走。
+    """
+    gh, gw = int(grid_shape[0]), int(grid_shape[1])
+    shape = (gh, gw)
+    if gh <= 0 or gw <= 0:
+        empty = np.zeros((0, 0), dtype=np.bool_)
+        return CacheWaterMasks(inland_water=empty, riverbank_lip_blocked=empty, blocked=empty)
+
+    river_bank = _extract_layer_bool_mask(layers, "RiverBank", shape)
+    open_area = _extract_layer_bool_mask(layers, "OpenArea", shape)
+    fishing = _extract_layer_bool_mask(layers, "Fishing", shape)
+    beach = _extract_layer_bool_mask(layers, "Beach", shape)
+    catching = _extract_layer_bool_mask(layers, "SeaCatchingArea", shape)
+    not_coast = ~(beach | catching)
+
+    if np.any(river_bank):
+        padded = np.ones((gh + 2, gw + 2), dtype=np.uint8)
+        padded[1:-1, 1:-1] = np.where(river_bank, 0, 1).astype(np.uint8)
+        # 4-邻域从外围填成 2，RiverBank 自身保持 0，被 RiverBank 封闭围合的内部空洞保持 1。
+        cv2.floodFill(
+            padded,
+            np.zeros((gh + 4, gw + 4), dtype=np.uint8),
+            (0, 0),
+            (2,),
+            loDiff=(0,),
+            upDiff=(0,),
+            flags=4,
+        )
+        enclosed_by_rb = padded[1:-1, 1:-1] == 1
+    else:
+        enclosed_by_rb = np.zeros(shape, dtype=np.bool_)
+
+    inland_water: MaskBool = (enclosed_by_rb & (~open_area) & not_coast) | fishing
+
+    h_arr = np.asarray(heights, dtype=np.float32) if heights is not None else None
+    cov_arr = np.asarray(coverage, dtype=np.float32) if coverage is not None else None
+
+    if h_arr is not None and h_arr.shape == shape and np.any(inland_water):
+        # 将紧邻内陆水体的瀑布跌水深潭（NVDB y <= -0.35 m）一并纳入内陆水掩码。
+        submerged = np.isfinite(h_arr) & (h_arr <= float(submerged_bed_max_m)) & not_coast & (~inland_water)
+        if np.any(submerged):
+            cross = cv2.getStructuringElement(cv2.MORPH_CROSS, (3, 3))
+            water_adj = cv2.dilate(inland_water.astype(np.uint8), cross) > 0
+            n_cc, lbl_cc = cv2.connectedComponents(submerged.astype(np.uint8), connectivity=4)
+            for cc_id in range(1, n_cc):
+                cm = lbl_cc == cc_id
+                if np.any(cm & water_adj):
+                    inland_water = inland_water | cm
+
+    if h_arr is not None and cov_arr is not None and h_arr.shape == shape and cov_arr.shape == shape:
+        riverbank_lip_blocked: MaskBool = (
+            river_bank
+            & (~open_area)
+            & (~inland_water)
+            & np.isfinite(h_arr)
+            & (h_arr < float(lip_height_max_m))
+            & (cov_arr < float(lip_min_coverage))
+        )
+    else:
+        riverbank_lip_blocked = np.zeros(shape, dtype=np.bool_)
+
+    blocked: MaskBool = inland_water | riverbank_lip_blocked
+    return CacheWaterMasks(
+        inland_water=inland_water,
+        riverbank_lip_blocked=riverbank_lip_blocked,
+        blocked=blocked,
+    )
 
 
 def _nav_mtime_ns(cache_set: GameCacheSet) -> int:
@@ -299,6 +412,7 @@ def build_cache_bundle(
     map_id: int | None = None,
     cell_px: int = 16,
     grid: WorldGrid | None = None,
+    nav_samples: int = 1,
 ) -> tuple[FlatMapBundle, GameCacheWorld, GameCacheSet]:
     """仅用游戏缓存渲染一张世界栅格底图（B 的独立地图源）。
 
@@ -308,7 +422,7 @@ def build_cache_bundle(
     chosen = select_cache_set(root, uid=uid, scene=scene, map_id=map_id)
     if chosen is None:
         raise FileNotFoundError(f"未找到可用的 BTID/NVDB 缓存：{root or default_game_cache_root()}")
-    world = chosen.to_world_grid(grid=grid, samples=1)
+    world = chosen.to_world_grid(grid=grid, samples=max(1, int(nav_samples)))
     px = max(1, int(cell_px))
     height, width = world.grid.height * px, world.grid.width * px
     image = np.full((height, width, 3), (62, 58, 50), dtype=np.uint8)
@@ -373,6 +487,7 @@ def _draw_grid(image: Frame, xs: tuple[float, ...], ys: tuple[float, ...]) -> No
 
 
 __all__ = [
-    "align_chunk_grid_to_world", "attach_game_cache", "build_cache_bundle",
-    "flat_cell_to_world", "select_cache_set", "world_grid_meta",
+    "CacheWaterMasks", "align_chunk_grid_to_world", "attach_game_cache",
+    "build_cache_bundle", "compute_btid_inland_water_mask", "flat_cell_to_world",
+    "select_cache_set", "world_grid_meta",
 ]
