@@ -19,7 +19,6 @@ from maapetit.agent.navigation.grid_diff_localizer import (
     GridDiffCalibrator,
     GridPoint,
     LocalizationError,
-    MapPanOdometry,
     MapSearchBounds,
     MapZoomEndpoint,
     MapZoomReader,
@@ -197,41 +196,7 @@ def test_map_zoom_reader_endpoints_and_two_frame_confirmation() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 2. MapPanOdometry 象限剪枝与重叠缓冲带
-# ---------------------------------------------------------------------------
-
-
-def test_map_pan_odometry_quadrant_pruning_and_center_buffer() -> None:
-    odo = MapPanOdometry(208.0, 144.0)
-    # 未平移居中时应保持无剪枝
-    b0 = odo.build_search_bounds((0.50, 0.43), is_max_zoom=True)
-    assert b0.quadrant_label == "Center"
-    assert not b0.is_constrained(208.0, 144.0)
-
-    # 向西北平移（Min 缩放对角线 0.78 衰减）：应物理剪除东南反象限，但保留中轴重叠缓冲带
-    odo.record_pan("AW", 140, is_max_zoom=False)
-    b_nw = odo.build_search_bounds((0.50, 0.43), is_max_zoom=True)
-    assert b_nw.quadrant_label == "NW"
-    assert b_nw.min_col == 0.0 and b_nw.min_row == 0.0
-    # buffer_x = clamp(208*0.12, 10..24) = 24.0; buffer_y = clamp(144*0.12, 10..24) = 17.28
-    assert b_nw.max_col == pytest.approx(104.0 + 24.0, abs=1e-6)
-    assert b_nw.max_row == pytest.approx(72.0 + 17.28, abs=1e-6)
-    assert b_nw.contains(115.0, 80.0)  # 中轴缓冲带内不误剪
-    assert not b_nw.contains(165.0, 115.0)  # 东南反象限被物理剪除
-
-    # Max 缩放向东南平移
-    odo_se = MapPanOdometry(208.0, 144.0)
-    odo_se.record_pan("D", 160, is_max_zoom=True)
-    odo_se.record_pan("S", 160, is_max_zoom=True)
-    b_se = odo_se.build_search_bounds((0.50, 0.43), is_max_zoom=True)
-    assert b_se.quadrant_label == "SE"
-    assert b_se.min_col == pytest.approx(104.0 - 24.0, abs=1e-6)
-    assert b_se.min_row == pytest.approx(72.0 - 17.28, abs=1e-6)
-    assert not b_se.contains(40.0, 20.0)
-
-
-# ---------------------------------------------------------------------------
-# 3. AtlasRegistration 三级单尺度配准 + 昼夜抗性 + 16×16 网格差 + 海洋惩罚与先验偏好
+# 2. AtlasRegistration 三级单尺度配准 + 昼夜抗性 + 16×16 网格差 + 海洋惩罚与先验偏好
 # ---------------------------------------------------------------------------
 
 

@@ -11,7 +11,6 @@ from maapetit.agent.navigation.motion_kinematics import (
     ContinuousVectorModulator,
     DeadReckoningKinematics,
     MotionProfile,
-    TravelMode,
     wrap_180,
     wrap_360,
 )
@@ -60,26 +59,8 @@ def test_angle_wrapping_and_profile_validation() -> None:
         MotionProfile(step_post_space_hold_seconds=2.0).validate()
 
 
-def test_dead_reckoning_kinematics_double_compensation_and_inversion() -> None:
-    # 1. 去双重补偿：连续态不叠加死区与转向损失；预脉冲态不叠加转向损失但保留起步死区
-    hold_cold = DeadReckoningKinematics.compute_hold_ms(3.0, TravelMode.WALK, turn_from_prev_deg=90.0)
-    hold_pulsed = DeadReckoningKinematics.compute_hold_ms(
-        3.0, TravelMode.WALK, turn_from_prev_deg=90.0, pre_turn_pulsed=True,
-    )
-    hold_cont = DeadReckoningKinematics.compute_hold_ms(
-        3.0, TravelMode.WALK, turn_from_prev_deg=90.0, continuous=True,
-    )
-    assert hold_cold > hold_pulsed > hold_cont >= 60
-
-    # 2. 斜坡累计位移积分在两端单调、有界且无突跳
-    m0 = DeadReckoningKinematics.estimate_held_meters(0.0, hold_cold, 3.0)
-    m_mid = DeadReckoningKinematics.estimate_held_meters(hold_cold * 0.5, hold_cold, 3.0)
-    m_end = DeadReckoningKinematics.estimate_held_meters(hold_cold, hold_cold, 3.0)
-    assert m0 == 0.0
-    assert 0.0 < m_mid < 3.0
-    assert m_end == pytest.approx(3.0)
-
-    # 3. CN-0.2 连续切弦时长计算与反算互逆
+def test_dead_reckoning_kinematics_cn_chord_and_reprobe_budget() -> None:
+    # 1. CN-0.2 连续切弦时长计算与反算互逆
     hold_s = DeadReckoningKinematics.compute_cn_chord_hold_s(
         4.2, speed_mps=2.99, modulator_speed_factor=0.96, turn_angle_deg=90.0, continuous=False,
     )
@@ -87,8 +68,12 @@ def test_dead_reckoning_kinematics_double_compensation_and_inversion() -> None:
         hold_s, speed_mps=2.99, modulator_speed_factor=0.96, turn_angle_deg=90.0, continuous=False,
     )
     assert est_m == pytest.approx(4.2, abs=1e-6)
+    hold_cont = DeadReckoningKinematics.compute_cn_chord_hold_s(
+        4.2, speed_mps=2.99, modulator_speed_factor=0.96, turn_angle_deg=90.0, continuous=True,
+    )
+    assert hold_s > hold_cont > 0.0
 
-    # 4. 不确定度与自适应重探预算随走廊净空与修偏状态单调变化
+    # 2. 不确定度与自适应重探预算随走廊净空与修偏状态单调变化
     u_trim = DeadReckoningKinematics.compute_uncertainty_delta_cells(6.0, 0.0, is_bearing_trimmed=True)
     u_untrim = DeadReckoningKinematics.compute_uncertainty_delta_cells(6.0, 90.0, is_bearing_trimmed=False)
     assert u_untrim > u_trim > 0.0

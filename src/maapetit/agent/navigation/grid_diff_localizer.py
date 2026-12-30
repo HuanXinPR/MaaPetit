@@ -2,13 +2,11 @@
 
 整合定位核心：
 1. `MapZoomReader`：左侧黄色滑块平顶边映射到 `[0, 1]`，连续 2 帧确认 Min (`<=0.05`) / Max (`>=0.95`)；
-2. `MapPanOdometry`：追踪 Min/Max 缩放居中 WASD 平移累计，构造带中轴重叠缓冲带的 `MapSearchBounds`
-   物理剪除对称反象限；
-3. `AtlasRegistration`：单尺度三级配准（均值遮蔽名牌 RGB -> `0.55*RGB + 0.45*SobelGradMag` 抗昼夜 ->
+2. `AtlasRegistration`：单尺度三级配准（均值遮蔽名牌 RGB -> `0.55*RGB + 0.45*SobelGradMag` 抗昼夜 ->
    16×16 加载网格开关帧差分锁死亚块偏移并在稀疏 16 格周期候选 chunk 上枚举打分、惩罚不可站立海洋格 `-0.18`、
    先验窗口施加 `-0.08 * distRatio^2` 距离偏好）；
-4. 27° 斜视角高台视差补偿（`ELEVATION_PARALLAX_CELLS_PER_LAYER = 0.765` 格/层）；
-5. `GridDiffCalibrator`：实现 `PlayerPositionCalibrator` 协议并接入 `positioning.py` 校准器注册表。
+3. 27° 斜视角高台视差补偿（`ELEVATION_PARALLAX_CELLS_PER_LAYER = 0.765` 格/层）；
+4. `GridDiffCalibrator`：实现 `PlayerPositionCalibrator` 协议并接入 `positioning.py` 校准器注册表。
 """
 from __future__ import annotations
 
@@ -284,172 +282,7 @@ def resolve_with_elevation_parallax(
 
 
 # ---------------------------------------------------------------------------
-# 3. MapPanOdometry：Min/Max 平移累计与对称象限物理剪枝
-# ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True, slots=True)
-class MapPanStep:
-    """单次 M 地图 WASD 平移记录。"""
-
-    keys: str
-    hold_ms: int
-    is_max_zoom: bool
-
-
-class MapPanOdometry:
-    """追踪 M 地图默认居中后 Min/Max 缩放阶段的 WASD 平移累计并生成象限搜索边界。"""
-
-    MIN_ZOOM_CELLS_PER_MS_X: float = 0.48
-    MIN_ZOOM_CELLS_PER_MS_Y: float = 0.40
-    MAX_ZOOM_CELLS_PER_MS_X: float = 0.28
-    MAX_ZOOM_CELLS_PER_MS_Y: float = 0.26
-    MIN_ZOOM_VIEWPORT_CELLS_X: float = 148.0
-    MIN_ZOOM_VIEWPORT_CELLS_Y: float = 92.0
-    MAX_ZOOM_VIEWPORT_CELLS_X: float = 79.0
-    MAX_ZOOM_VIEWPORT_CELLS_Y: float = 49.5
-
-    def __init__(self, width_cells: float = 208.0, height_cells: float = 144.0) -> None:
-        if width_cells <= 0.0 or height_cells <= 0.0:
-            raise ValueError("MapPanOdometry 网格宽高必须为正。")
-        self.width_cells = float(width_cells)
-        self.height_cells = float(height_cells)
-        self._cam_col: float = self.width_cells * 0.5
-        self._cam_row: float = self.height_cells * 0.5
-        self._steps: list[MapPanStep] = []
-        self.net_hold_x_ms: int = 0
-        self.net_hold_y_ms: int = 0
-
-    @property
-    def steps(self) -> tuple[MapPanStep, ...]:
-        return tuple(self._steps)
-
-    @property
-    def estimated_camera_center(self) -> GridPoint:
-        return GridPoint(col=self._cam_col, row=self._cam_row)
-
-    @staticmethod
-    def _parse_key_axes(keys: str | Sequence[str]) -> tuple[int, int, str]:
-        tokens: list[str]
-        if isinstance(keys, str):
-            low = keys.strip().lower()
-            if low in ("north", "south", "west", "east"):
-                tokens = [low]
-            else:
-                tokens = [ch for ch in low if ch in "wasd"]
-        else:
-            tokens = [str(k).strip().lower() for k in keys if str(k).strip()]
-        sx = 0
-        sy = 0
-        norm_letters: list[str] = []
-        for tok in tokens:
-            if tok in ("d", "east"):
-                sx += 1
-                norm_letters.append("D")
-            elif tok in ("a", "west"):
-                sx -= 1
-                norm_letters.append("A")
-            elif tok in ("s", "south"):
-                sy += 1
-                norm_letters.append("S")
-            elif tok in ("w", "north"):
-                sy -= 1
-                norm_letters.append("W")
-        sx = max(-1, min(1, sx))
-        sy = max(-1, min(1, sy))
-        return (sx, sy, "".join(dict.fromkeys(norm_letters)))
-
-    def record_pan(self, keys: str | Sequence[str], hold_ms: float, *, is_max_zoom: bool) -> None:
-        ms = int(round(float(hold_ms)))
-        if ms <= 0:
-            return
-        sx, sy, label = self._parse_key_axes(keys)
-        if sx == 0 and sy == 0:
-            return
-
-        self._steps.append(MapPanStep(keys=label, hold_ms=ms, is_max_zoom=bool(is_max_zoom)))
-        self.net_hold_x_ms += sx * ms
-        self.net_hold_y_ms += sy * ms
-
-        diag_scale = 0.78 if (sx != 0 and sy != 0) else 1.0
-        rate_x = self.MAX_ZOOM_CELLS_PER_MS_X if is_max_zoom else self.MIN_ZOOM_CELLS_PER_MS_X
-        rate_y = self.MAX_ZOOM_CELLS_PER_MS_Y if is_max_zoom else self.MIN_ZOOM_CELLS_PER_MS_Y
-
-        margin_x = min(self.width_cells * 0.12, 18.0)
-        margin_y = min(self.height_cells * 0.12, 18.0)
-        self._cam_col = max(
-            margin_x,
-            min(max(margin_x, self.width_cells - margin_x), self._cam_col + sx * ms * rate_x * diag_scale),
-        )
-        self._cam_row = max(
-            margin_y,
-            min(max(margin_y, self.height_cells - margin_y), self._cam_row + sy * ms * rate_y * diag_scale),
-        )
-
-    def estimate_player_cell(
-        self,
-        anchor_uv: Uv,
-        *,
-        is_max_zoom: bool,
-        target_center: Uv = (0.50, 0.43),
-    ) -> GridPoint:
-        view_w = self.MAX_ZOOM_VIEWPORT_CELLS_X if is_max_zoom else self.MIN_ZOOM_VIEWPORT_CELLS_X
-        view_h = self.MAX_ZOOM_VIEWPORT_CELLS_Y if is_max_zoom else self.MIN_ZOOM_VIEWPORT_CELLS_Y
-        col = max(0.0, min(max(0.0, self.width_cells - 1.0), self._cam_col + (anchor_uv[0] - target_center[0]) * view_w))
-        row = max(0.0, min(max(0.0, self.height_cells - 1.0), self._cam_row + (anchor_uv[1] - target_center[1]) * view_h))
-        return GridPoint(col=col, row=row)
-
-    def build_search_bounds(
-        self,
-        anchor_uv: Uv,
-        *,
-        is_max_zoom: bool,
-        target_center: Uv = (0.50, 0.43),
-    ) -> MapSearchBounds:
-        center_col = self.width_cells * 0.5
-        center_row = self.height_cells * 0.5
-        est = self.estimate_player_cell(anchor_uv, is_max_zoom=is_max_zoom, target_center=target_center)
-        dx = est.col - center_col
-        dy = est.row - center_row
-
-        # 中轴触发阈值与重叠缓冲带：确保靠近中轴的角色不被误剪，同时物理剪除对称反象限。
-        commit_x = max(8.0, min(15.0, self.width_cells * 0.07))
-        commit_y = max(8.0, min(15.0, self.height_cells * 0.07))
-        buffer_x = max(10.0, min(24.0, self.width_cells * 0.12))
-        buffer_y = max(10.0, min(24.0, self.height_cells * 0.12))
-
-        min_col, max_col = 0.0, self.width_cells
-        min_row, max_row = 0.0, self.height_cells
-        h_tag = ""
-        v_tag = ""
-
-        if dx <= -commit_x:
-            max_col = min(self.width_cells, center_col + buffer_x)
-            h_tag = "W"
-        elif dx >= commit_x:
-            min_col = max(0.0, center_col - buffer_x)
-            h_tag = "E"
-
-        if dy <= -commit_y:
-            max_row = min(self.height_cells, center_row + buffer_y)
-            v_tag = "N"
-        elif dy >= commit_y:
-            min_row = max(0.0, center_row - buffer_y)
-            v_tag = "S"
-
-        label = (v_tag + h_tag) or "Center"
-        return MapSearchBounds(
-            min_col=min_col,
-            max_col=max_col,
-            min_row=min_row,
-            max_row=max_row,
-            coarse_center=est,
-            quadrant_label=label,
-        )
-
-
-# ---------------------------------------------------------------------------
-# 4. AtlasRegistration：单尺度三级配准 + 16×16 加载网格开关差分
+# 3. AtlasRegistration：单尺度三级配准 + 16×16 加载网格开关差分
 # ---------------------------------------------------------------------------
 
 
@@ -2576,16 +2409,10 @@ class GridDiffCalibrator:
         eff_hs: float,
         eff_vs: float = 1.0,
         zoom_reading: MapZoomReading,
-        pan_odometry: MapPanOdometry | None,
         allow_live_pan: bool,
     ) -> PlayerPosition3D | None:
         if phase_mapper.elevation_provider is None:
             return None
-        cold_bounds = (
-            pan_odometry.build_search_bounds(cap["eff_anchor"], is_max_zoom=True)
-            if pan_odometry is not None
-            else None
-        )
         cold_res = resolve_cold_start_phase_lock_without_atlas(
             frame,
             eff_grid_frame,
@@ -2595,25 +2422,10 @@ class GridDiffCalibrator:
             row_offset_cells=cap["eff_phase_row_offset"],
             horizontal_scale=eff_hs,
             vertical_scale=eff_vs,
-            search_bounds=cold_bounds,
+            search_bounds=None,
             min_zoom_frame=cap["min_zoom_frame"],
             min_zoom_player_uv=cap["min_zoom_player_uv"],
         )
-        if cold_res is None and cold_bounds is not None:
-            cold_bounds = None
-            cold_res = resolve_cold_start_phase_lock_without_atlas(
-                frame,
-                eff_grid_frame,
-                cap["eff_phase_anchor"],
-                world_grid=phase_mapper.world_grid,
-                elevation_provider=phase_mapper.elevation_provider,
-                row_offset_cells=cap["eff_phase_row_offset"],
-                horizontal_scale=eff_hs,
-                vertical_scale=eff_vs,
-                search_bounds=None,
-                min_zoom_frame=cap["min_zoom_frame"],
-                min_zoom_player_uv=cap["min_zoom_player_uv"],
-            )
         if (
             cold_res is None
             and allow_live_pan
@@ -2675,7 +2487,7 @@ class GridDiffCalibrator:
                         row_offset_cells=cap["eff_phase_row_offset"],
                         horizontal_scale=eff_hs,
                         vertical_scale=eff_vs,
-                        search_bounds=cold_bounds,
+                        search_bounds=None,
                         min_zoom_frame=cap["min_zoom_frame"],
                         min_zoom_player_uv=cap["min_zoom_player_uv"],
                         extra_views=extra_views,
@@ -2721,7 +2533,6 @@ class GridDiffCalibrator:
         prior_gp: GridPoint | None,
         predicted_pano_xy: tuple[float, float] | None,
         max_prior_radius_cells: float | None,
-        pan_odometry: MapPanOdometry | None,
         projection: MaxZoomProjection | None,
         eff_hs: float,
         eff_vs: float = 1.0,
@@ -2748,11 +2559,6 @@ class GridDiffCalibrator:
                 pixels_per_cell=float(mapper.cell_px),
                 width_cells=float(wg.width),
                 height_cells=float(wg.height),
-            )
-            search_bounds = (
-                pan_odometry.build_search_bounds(cap["eff_anchor"], is_max_zoom=True)
-                if pan_odometry is not None
-                else None
             )
 
             def _layer_at(col: int, row: int) -> int | None:
@@ -2790,7 +2596,7 @@ class GridDiffCalibrator:
                     nameplate_box=cap["eff_plate_box"],
                     prior_cell=atlas_prior,
                     max_prior_radius_cells=max_prior_radius_cells,
-                    search_bounds=search_bounds,
+                    search_bounds=None,
                     world_size_cells=(float(wg.width), float(wg.height)),
                     is_plausible_cell=is_plausible,
                     horizontal_scale=eff_hs,
@@ -2826,7 +2632,7 @@ class GridDiffCalibrator:
                     "second_peak_margin": round(float(reg.second_peak_margin), 4),
                     "error_cells": round(float(reg.error_cells), 3),
                     "parallax_layer": resolved_layer,
-                    "quadrant": search_bounds.quadrant_label if search_bounds is not None else None,
+                    "quadrant": None,
                 },
             )
         return None
@@ -2850,7 +2656,6 @@ class GridDiffCalibrator:
         grid_frame: Frame | None = None,
         anchor_uv: Uv | None = None,
         nameplate_box: UvRect | None = None,
-        pan_odometry: MapPanOdometry | None = None,
         projection: MaxZoomProjection | None = None,
         predicted_pano_xy: tuple[float, float] | None = None,
         **kwargs: Any,
@@ -2933,7 +2738,6 @@ class GridDiffCalibrator:
                         eff_hs=eff_hs,
                         eff_vs=eff_vs,
                         zoom_reading=zoom_reading,
-                        pan_odometry=pan_odometry,
                         allow_live_pan=(plain_frame is None),
                     )
                     if cold_pos is not None:
@@ -2952,7 +2756,6 @@ class GridDiffCalibrator:
                 prior_gp=prior_gp,
                 predicted_pano_xy=predicted_pano_xy,
                 max_prior_radius_cells=max_prior_radius_cells,
-                pan_odometry=pan_odometry,
                 projection=projection,
                 eff_hs=eff_hs,
                 eff_vs=eff_vs,
@@ -2977,8 +2780,6 @@ __all__ = [
     "GridDiffLines",
     "GridPoint",
     "LocalizationError",
-    "MapPanOdometry",
-    "MapPanStep",
     "MapSearchBounds",
     "MapZoomEndpoint",
     "MapZoomReader",

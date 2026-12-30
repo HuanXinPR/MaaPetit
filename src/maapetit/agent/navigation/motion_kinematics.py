@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from enum import Enum
 import math
 
 
@@ -28,20 +27,8 @@ def wrap_180(degrees: float) -> float:
     return yaw - 360.0 if yaw > 180.0 else yaw
 
 
-def _round_away_from_zero(val: float) -> int:
-    return int(math.floor(val + 0.5)) if val >= 0.0 else -int(math.floor(-val + 0.5))
-
-
 def _clamp(val: float, lo: float, hi: float) -> float:
     return lo if val < lo else (hi if val > hi else val)
-
-
-class TravelMode(Enum):
-    """步态模式。"""
-
-    WALK = "Walk"
-    SLOW = "Slow"
-    SPRINT = "Sprint"
 
 
 @dataclass(frozen=True)
@@ -120,120 +107,11 @@ class MotionProfile:
 
 
 class DeadReckoningKinematics:
-    """标定 2.5D 航位推算运动学（去双重补偿按键时长与死区斜坡位移积分）。"""
+    """CN-0.2 2.5D 航位推算运动学（连续弦长按键时长/距离互逆计算与自适应重探预算）。"""
 
     WALK_SPEED_MPS: float = MotionProfile.WALK_MPS_DEFAULT
-    WALK_SHORT_DEAD_TIME_MS: float = MotionProfile.WALK_SHORT_DEAD_TIME_MS
-    WALK_STEADY_DEAD_TIME_MS: float = MotionProfile.WALK_STEADY_DEAD_TIME_MS
-
-    SPRINT_SPEED_MPS: float = MotionProfile.SPRINT_MPS_DEFAULT
-    SPRINT_STEADY_DEAD_TIME_MS: float = MotionProfile.SPRINT_STEADY_DEAD_TIME_MS
-
-    SLOW_WALK_SPEED_MPS: float = MotionProfile.SLOW_MPS_DEFAULT
-    SLOW_WALK_DEAD_TIME_MS: float = MotionProfile.SLOW_WALK_DEAD_TIME_MS
-
     TRIMMED_DRIFT_CELLS_PER_CELL: float = 0.035
     UNTRIMMED_DRIFT_CELLS_PER_CELL: float = 0.062
-
-    @classmethod
-    def get_steady_speed_mps(cls, mode: TravelMode, profile: MotionProfile | None = None) -> float:
-        """返回指定步态的稳态速度（m/s）。"""
-        if profile is not None:
-            if mode == TravelMode.SLOW:
-                return profile.slow_mps
-            if mode == TravelMode.SPRINT:
-                return profile.sprint_mps
-            return profile.walk_mps
-        if mode == TravelMode.SLOW:
-            return cls.SLOW_WALK_SPEED_MPS
-        if mode == TravelMode.SPRINT:
-            return cls.SPRINT_SPEED_MPS
-        return cls.WALK_SPEED_MPS
-
-    @classmethod
-    def interpolate_walk_dead_time_ms(cls, distance_m: float) -> float:
-        """步行死区 `[0.6m, 3.0m]` 线性插值 `95.0ms -> 167.1ms`。"""
-        if distance_m <= 0.6:
-            return cls.WALK_SHORT_DEAD_TIME_MS
-        if distance_m >= 3.0:
-            return cls.WALK_STEADY_DEAD_TIME_MS
-        t = (distance_m - 0.6) / 2.4
-        return cls.WALK_SHORT_DEAD_TIME_MS + t * (cls.WALK_STEADY_DEAD_TIME_MS - cls.WALK_SHORT_DEAD_TIME_MS)
-
-    @classmethod
-    def startup_loss_ms(cls, distance_m: float, mode: TravelMode) -> float:
-        """单次起步的等效净死区时长（ms）。"""
-        if mode == TravelMode.SLOW:
-            return cls.SLOW_WALK_DEAD_TIME_MS
-        if mode == TravelMode.SPRINT:
-            return cls.SPRINT_STEADY_DEAD_TIME_MS * _clamp(distance_m / 1.8, 0.4, 1.0)
-        return cls.interpolate_walk_dead_time_ms(distance_m)
-
-    @staticmethod
-    def compute_turn_penalty_meters(turn_angle_deg: float) -> float:
-        """行进中直接转向造成的等效前向位移损失（m）。"""
-        if not math.isfinite(turn_angle_deg):
-            return 0.0
-        abs_deg = abs(wrap_180(turn_angle_deg))
-        if abs_deg < 25.0:
-            return 0.0
-        if abs_deg < 65.0:
-            return 0.14
-        if abs_deg <= 125.0:
-            return 0.42
-        return 0.25
-
-    @classmethod
-    def compute_hold_ms(
-        cls,
-        distance_m: float,
-        mode: TravelMode = TravelMode.WALK,
-        modulator_speed_factor: float = 1.0,
-        turn_from_prev_deg: float = 0.0,
-        *,
-        continuous: bool = False,
-        pre_turn_pulsed: bool = False,
-        profile: MotionProfile | None = None,
-    ) -> int:
-        """计算直线段标定按键持续时长（ms），避免死区与脉冲转向的双重补偿。"""
-        if not math.isfinite(distance_m) or distance_m <= 0.0:
-            return 0
-        factor = _clamp(modulator_speed_factor, 0.70, 1.0) if math.isfinite(modulator_speed_factor) else 1.0
-        speed_mps = cls.get_steady_speed_mps(mode, profile=profile) * factor
-        dead_time_ms = 0.0 if continuous else cls.startup_loss_ms(distance_m, mode)
-        turn_loss_m = 0.0 if (continuous or pre_turn_pulsed) else cls.compute_turn_penalty_meters(turn_from_prev_deg)
-        effective_m = distance_m + turn_loss_m
-        raw_ms = (effective_m / speed_mps) * 1000.0 + dead_time_ms
-        return max(60, _round_away_from_zero(raw_ms))
-
-    @classmethod
-    def estimate_held_meters(
-        cls,
-        elapsed_ms: float,
-        duration_ms: int,
-        meters: float,
-        mode: TravelMode = TravelMode.WALK,
-    ) -> float:
-        """单次按住的线性加速斜坡累计位移积分。"""
-        if (
-            not math.isfinite(elapsed_ms)
-            or elapsed_ms <= 0.0
-            or duration_ms <= 0
-            or not math.isfinite(meters)
-            or meters <= 0.0
-        ):
-            return 0.0
-        if elapsed_ms >= duration_ms:
-            return meters
-        loss = cls.startup_loss_ms(meters, mode)
-        delay = min(cls.WALK_SHORT_DEAD_TIME_MS, loss / 2.0) if mode == TravelMode.WALK else 0.0
-        ramp = min(duration_ms - delay, 2.0 * (loss - delay))
-        denom = duration_ms - delay - ramp / 2.0
-        if denom <= 1e-9:
-            return meters * (elapsed_ms / duration_ms)
-        t = max(0.0, elapsed_ms - delay)
-        area = (t * t / (2.0 * ramp)) if (ramp > 1e-9 and t < ramp) else (t - ramp / 2.0)
-        return meters * area / denom
 
     @classmethod
     def compute_uncertainty_delta_cells(
@@ -414,7 +292,6 @@ __all__ = [
     "DeadReckoningKinematics",
     "MotionProfile",
     "StepJumpTiming",
-    "TravelMode",
     "wrap_180",
     "wrap_360",
 ]
