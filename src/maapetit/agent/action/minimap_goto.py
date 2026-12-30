@@ -80,7 +80,12 @@ from maapetit.agent.navigation.motion_kinematics import (
     DeadReckoningKinematics,
     MotionProfile,
 )
-from maapetit.agent.navigation.weighted_grid import WeightedPath, WeightedTraversableGrid, weighted_astar_plan
+from maapetit.agent.navigation.weighted_grid import (
+    WeightedPath,
+    WeightedTraversableGrid,
+    WeightedWaypoint,
+    weighted_astar_plan,
+)
 from maapetit.agent.registration import agent_action
 from maapetit.agent.task_control import TaskStopped, task_time
 
@@ -1252,6 +1257,46 @@ def _reset_anchor_accumulators(st: _GotoLegState, x: float, y: float) -> None:
     st.open_loop_unc_cells = 0.0
 
 
+def _normalize_grid_path_jump_semantics(
+    path: WeightedPath,
+    grid: WeightedTraversableGrid,
+) -> WeightedPath:
+    """将 2.5D 栅格 A* 的起跳点 `jump=True` 语义统一转换为与 3D NavMesh/执行器一致的「落地点标 jump=True」。"""
+    wps = path.waypoints
+    if not path.reachable or len(wps) < 2:
+        return path
+    jumps = grid.terrain.jumps.edges if (grid.terrain is not None and grid.terrain.jumps is not None) else None
+    gw = int(grid.shape[1])
+    gh = int(grid.shape[0])
+    cells = [grid.world_to_cell(w.x, w.y) for w in wps]
+    landing_flags = [False] * len(wps)
+    if jumps is not None:
+        for i in range(len(wps) - 1):
+            ax, ay = cells[i]
+            bx, by = cells[i + 1]
+            if (ay * gw + ax, by * gw + bx) in jumps:
+                landing_flags[i + 1] = True
+            elif 0 <= ay < gh and 0 <= ax < gw and int(grid.jump_mask[ay, ax]) > 0:
+                landing_flags[i + 1] = True
+    else:
+        has_mask_hit = any(
+            0 <= cy < gh and 0 <= cx < gw and int(grid.jump_mask[cy, cx]) > 0
+            for cx, cy in cells
+        )
+        if not has_mask_hit:
+            # 无 terrain.jumps 且无 jump_mask 命中时（例如单测构造的已归一落点路径），原样保留。
+            return path
+        for i in range(len(wps) - 1):
+            ax, ay = cells[i]
+            if 0 <= ay < gh and 0 <= ax < gw and int(grid.jump_mask[ay, ax]) > 0:
+                landing_flags[i + 1] = True
+    normalized = tuple(
+        WeightedWaypoint(x=w.x, y=w.y, jump=landing_flags[idx], cost=w.cost)
+        for idx, w in enumerate(wps)
+    )
+    return WeightedPath(waypoints=normalized, total_cost=path.total_cost, reachable=path.reachable)
+
+
 def _plan_goto_route(
     ctx: _GotoSession,
     st: _GotoLegState,
@@ -1294,6 +1339,7 @@ def _plan_goto_route(
             simplify=True,
             snap_radius=14,
         )
+        path = _normalize_grid_path_jump_semantics(path, effective_grid)
     snapped = (path.waypoints[-1].x, path.waypoints[-1].y) if path.waypoints else (gx_clamped, gy_clamped)
     if not path.reachable or not path.waypoints:
         ctx.runtime.log(

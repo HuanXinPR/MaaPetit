@@ -151,6 +151,48 @@ class JumpEdgeTests(unittest.TestCase):
         self.assertFalse(t.step_ok(1.2, 0.0))        # 下落 2 层不可走
         self.assertTrue(t.step_ok(np.nan, 0.6))      # 未知高度不阻塞
 
+    def test_blocked_edges_exclude_terrain_jump_edges_and_detour(self) -> None:
+        """临时封边必须同时过滤地形跳边：封禁中路台阶跳边后自动绕行邻行，全封禁则不可达。"""
+        grid, height = _two_level_grid(0.6, gh=9, gw=16)
+        _attach(grid, height)
+        assert grid.terrain is not None and grid.terrain.jumps is not None
+        step_x = 16 // 2  # 台阶位于 col 7 -> col 8
+        p_direct = weighted_astar_plan(grid, (2.5, 4.5), (13.5, 4.5), simplify=False)
+        self.assertTrue(p_direct.reachable)
+        direct_cells = [grid.world_to_cell(w.x, w.y) for w in p_direct.waypoints]
+        self.assertIn((step_x - 1, 4), direct_cells)
+        self.assertIn((step_x, 4), direct_cells)
+
+        # 封禁第 4 行的跨台阶跳边（含相邻对角跳边），规划必须绕道其他行
+        blocked_row4 = {
+            ((step_x - 1, 4), (step_x, r))
+            for r in (3, 4, 5)
+            if 0 <= r < 9
+        }
+        p_detour = weighted_astar_plan(
+            grid, (2.5, 4.5), (13.5, 4.5), blocked_edges=blocked_row4, simplify=False
+        )
+        self.assertTrue(p_detour.reachable)
+        detour_pairs = list(
+            zip(
+                [grid.world_to_cell(w.x, w.y) for w in p_detour.waypoints],
+                [grid.world_to_cell(w.x, w.y) for w in p_detour.waypoints[1:]],
+            )
+        )
+        for edge in blocked_row4:
+            self.assertNotIn(edge, detour_pairs)
+
+        # 封禁整条台阶上所有跳边，必须返回不可达
+        gw = grid.shape[1]
+        all_jump_edges = {
+            ((u % gw, u // gw), (v % gw, v // gw))
+            for (u, v) in grid.terrain.jumps.edges
+        }
+        p_none = weighted_astar_plan(
+            grid, (2.5, 4.5), (13.5, 4.5), blocked_edges=all_jump_edges, simplify=False
+        )
+        self.assertFalse(p_none.reachable)
+
 
 if __name__ == "__main__":
     unittest.main()

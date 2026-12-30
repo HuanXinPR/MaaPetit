@@ -598,10 +598,12 @@ def weighted_astar_plan(
                     h = math.hypot(bx + dc, by + dr)
                 push(heap, (nxt_g + h, nxt_g, v))
         if grid.terrain is not None and grid.terrain.jumps is not None:
-            # 台阶/跨缝跳边：弹出节点后追加（游戏无耐力无冷却，可连续使用）
+            # 台阶/跨缝跳边：弹出节点后追加（游戏无耐力无冷却，可连续使用），同样遵守临时封边约束。
             for v_idx, v_cost, _kind in grid.terrain.jumps.successors((py - 1) * gw + px - 1):
                 v = (v_idx // gw + 1) * pw + v_idx % gw + 1
                 if closed[v]:
+                    continue
+                if near_blocked is not None and v in near_blocked:
                     continue
                 nxt_g = cur_g + v_cost
                 if nxt_g < g[v]:
