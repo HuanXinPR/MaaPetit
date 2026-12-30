@@ -193,6 +193,27 @@ class JumpEdgeTests(unittest.TestCase):
         )
         self.assertFalse(p_none.reachable)
 
+    def test_simplify_respects_blocked_diagonal_edges(self) -> None:
+        """封禁对角边时，simplify=True 的视线抽稀不得把绕行路径重新拉直穿回被封禁斜边。"""
+        from maapetit.agent.navigation.weighted_grid import _has_flat_los
+
+        grid, _ = _two_level_grid(0.0, gh=8, gw=8)
+        blocked_diag = {((2, 2), (3, 3))}
+        self.assertFalse(_has_flat_los(grid, (1, 1), (4, 4), blocked_diag))
+        self.assertFalse(_has_flat_los(grid, (2, 2), (3, 3), blocked_diag))
+        path = weighted_astar_plan(
+            grid,
+            grid.cell_to_world(1, 1),
+            grid.cell_to_world(5, 5),
+            blocked_edges=blocked_diag,
+            simplify=True,
+        )
+        self.assertTrue(path.reachable)
+        # 抽稀后的每段直连视线都不应穿过被封禁斜边 ((2,2),(3,3))
+        wp_cells = [grid.world_to_cell(w.x, w.y) for w in path.waypoints]
+        for a_c, b_c in zip(wp_cells, wp_cells[1:]):
+            self.assertTrue(_has_flat_los(grid, a_c, b_c, blocked_diag))
+
 
 if __name__ == "__main__":
     unittest.main()

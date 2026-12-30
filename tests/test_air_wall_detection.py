@@ -264,6 +264,7 @@ def test_minimap_goto_aborts_cleanly_on_confirmed_flat_air_wall_without_jumping(
             wall_hits=0,
             prompt_seen=False,
             last_frame=fake_frame,
+            motion_verified=True,
         )
 
     monkeypatch.setattr(mg_mod, "_execute_modulated_chord", _fake_chord)
@@ -419,3 +420,56 @@ def test_navmesh_ssfa_funnel_push_and_simplify_never_cut_through_dynamic_barrier
         a = (p_safe.waypoints[i].x, p_safe.waypoints[i].z)
         b = (p_safe.waypoints[i + 1].x, p_safe.waypoints[i + 1].z)
         assert not corner_wall.intersects_segment(a, b, margin_m=0.04)
+
+
+def test_air_wall_rehit_no_center_drift_point_obstacle_stable_and_bypass_not_confirmed() -> None:
+    """回归（C10/C11/C12）：重复撞击空气墙不漂移中心；点障同点复撞不重复探墙；已前推绕过障碍不误升空气墙。"""
+    tracker = DynamicAirWallTracker()
+    # 1. 先确证一条法向朝北 (0, 1) 的线性空气墙，再在同线多次重撞，中心 z 不得向前持续漂移
+    tracker.assess_stall(
+        pos_xz=(10.0, 20.0), desired_dir_xz=(0.0, 1.0), hold_duration_s=1.0,
+        actual_forward_disp_m=0.0, jump_prompt_visible=False,
+    )
+    ev1 = tracker.assess_stall(
+        pos_xz=(11.0, 20.0), desired_dir_xz=(0.0, 1.0), hold_duration_s=1.0,
+        actual_forward_disp_m=0.0, jump_prompt_visible=False,
+    )
+    assert ev1.kind == BarrierKind.CONFIRMED_AIR_WALL and ev1.barrier is not None
+    z0 = ev1.barrier.center_xz[1]
+    for _ in range(4):
+        ev_re = tracker.assess_stall(
+            pos_xz=(10.5, 20.0), desired_dir_xz=(0.0, 1.0), hold_duration_s=1.0,
+            actual_forward_disp_m=0.0, jump_prompt_visible=False,
+        )
+        assert ev_re.barrier is not None
+        assert abs(ev_re.barrier.center_xz[1] - z0) <= 0.05
+
+    # 2. 点状障碍同点复撞必须维持 POINT_OBSTACLE 且不重新建议侧向探墙
+    t_pt = DynamicAirWallTracker()
+    t_pt.assess_stall(
+        pos_xz=(5.0, 5.0), desired_dir_xz=(0.0, 1.0), hold_duration_s=1.0,
+        actual_forward_disp_m=0.0, jump_prompt_visible=False,
+    )
+    ev_bypass = t_pt.record_lateral_probe(
+        start_xz=(5.0, 5.0), after_lateral_xz=(5.8, 5.0), after_push_xz=(5.8, 5.6),
+        blocked_dir_xz=(0.0, 1.0), push_stalled=False, jump_prompt_visible=False,
+    )
+    assert ev_bypass.kind == BarrierKind.POINT_OBSTACLE
+    ev_pt_rehit = t_pt.assess_stall(
+        pos_xz=(5.02, 5.0), desired_dir_xz=(0.0, 1.0), hold_duration_s=1.0,
+        actual_forward_disp_m=0.0, jump_prompt_visible=False,
+    )
+    assert ev_pt_rehit.kind == BarrierKind.POINT_OBSTACLE
+    assert ev_pt_rehit.suggested_probe_bearings_deg == ()
+
+    # 3. 探墙横移后前推超过 max_stall_disp_m（例如 0.55m）即便末段轻蹭 push_stalled=True，也不得误判成空气墙
+    t_by = DynamicAirWallTracker()
+    t_by.assess_stall(
+        pos_xz=(2.0, 2.0), desired_dir_xz=(0.0, 1.0), hold_duration_s=1.0,
+        actual_forward_disp_m=0.0, jump_prompt_visible=False,
+    )
+    ev_moved = t_by.record_lateral_probe(
+        start_xz=(2.0, 2.0), after_lateral_xz=(2.8, 2.0), after_push_xz=(2.8, 2.55),
+        blocked_dir_xz=(0.0, 1.0), push_stalled=True, jump_prompt_visible=False,
+    )
+    assert ev_moved.kind != BarrierKind.CONFIRMED_AIR_WALL

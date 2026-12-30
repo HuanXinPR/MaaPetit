@@ -1638,6 +1638,13 @@ def test_jump_lookahead_near_corner_full_jump_distance_and_bc_blocked_edge(
         return WeightedPath(waypoints=(), total_cost=float("inf"), reachable=False)
 
     monkeypatch.setattr(mg_mod, "weighted_astar_plan", _astar_2)
+    cont_called_2 = [0]
+    orig_cont = mg_mod._execute_continuous_step_phase
+    monkeypatch.setattr(
+        mg_mod,
+        "_execute_continuous_step_phase",
+        lambda ctx, st, **kw: (cont_called_2.__setitem__(0, cont_called_2[0] + 1), orig_cont(ctx, st, **kw))[1],
+    )
     monkeypatch.setattr(
         mg_mod,
         "_execute_planned_step_jump_phase",
@@ -1659,6 +1666,9 @@ def test_jump_lookahead_near_corner_full_jump_distance_and_bc_blocked_edge(
     )
     assert not res2.succeeded
     assert jump_called_2[0] == 0
+    assert cont_called_2[0] == 0
+    assert plan_seq_2[0] >= 2
+    monkeypatch.setattr(mg_mod, "_execute_continuous_step_phase", orig_cont)
 
     # 3. 共线前瞻 B→C 跳跃失败（无跳跃键超时）：封禁的必须是 (cell(B), cell(C)) 而绝非 (cell(A), cell(C))
     monkeypatch.setattr(mg_mod, "_plan_goto_route", orig_plan_route)
@@ -1894,3 +1904,218 @@ def test_air_wall_lateral_probe_syncs_pose_relocates_and_consumes_retarget(
     )
     assert st3.active_seq == 777
     assert (st3.tx, st3.ty) == (120.0, 140.0)
+
+
+def test_multi_hop_blocked_edge_maps_to_1hop_and_step_jump_handles_stop_and_anchor_none(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """回归（C2/C6/C15）：多格抽稀封边落成 1-hop 边；跨阶受停立即退不封边；重锚 None 仍重规划；超短弦光流受阻置 stalled。"""
+    import maapetit.agent.action.minimap_goto as mg_mod
+    from maapetit.agent.navigation.coordinates import IslandCoordinateMapper
+    from maapetit.agent.navigation.game_cache import WorldGrid
+    from maapetit.agent.navigation.models import MapCheckpointDensity
+    from maapetit.agent.navigation.motion import JumpThrottler
+    from maapetit.agent.navigation.motion_kinematics import MotionProfile
+    from maapetit.agent.navigation.odometry import MotionVerdict, SparseLkMotionMonitor, StallDetector
+    from maapetit.agent.navigation.pose_fusion import PoseConfig, PoseEstimator2D
+    from maapetit.agent.navigation.weighted_grid import WeightedWaypoint
+
+    cache_root, grid = _setup_flat_island(tmp_path)
+    store = IslandCacheStore(cache_root / "islands")
+    wg = WorldGrid(gx_min=320, gz_min=128, width=20, height=20, meters_per_cell=0.6)
+    mapper = IslandCoordinateMapper(world_grid=wg, cell_px=32.0, island_id="fin_approach_island", pano_size=(640, 640))
+    fake_fr = np.zeros((720, 1280, 3), dtype=np.uint8)
+    clock_t = [10.0]
+
+    class _Drv:
+        adapter = SimpleNamespace(bindings={"jump": "space"}, _down=lambda *_: None, _up=lambda *_: None)
+        sprint_controller = SimpleNamespace(is_active=lambda _f: False)
+
+        def move(self, _f: float, _s: float) -> None:
+            pass
+
+        def turn(self, _dx: int, _dy: int = 0) -> None:
+            pass
+
+        def set_sprint(self, _w: bool, **_: object) -> None:
+            pass
+
+        def release_all(self) -> None:
+            pass
+
+    rt = SimpleNamespace(
+        stopped=False,
+        log=lambda *a, **kw: None,
+        sleep=lambda s: clock_t.__setitem__(0, clock_t[0] + float(s)),
+        capture=lambda: fake_fr,
+    )
+    start_px = grid.cell_to_world(2, 6)
+    pose = PoseEstimator2D(x=start_px[0], y=start_px[1], yaw_deg=90.0, config=PoseConfig(tile_px=32.0), clock_fn=lambda: clock_t[0])
+    ctx = mg_mod._GotoSession(
+        runtime=rt, driver=_Drv(), store=store, runtime_base=tmp_path / "rt",
+        pub=SimpleNamespace(publish=lambda **_: None), cid="fin_approach_island", planet_name="测试星",
+        grid=grid, nav_graph=None, wg=wg, eff_wg=wg, coord_mapper=mapper, pano_cache=None, h_rect=None,
+        session=SimpleNamespace(), self_name="", active_trees=[], ov_rev=0, pw=640, ph=640,
+        res_px=32, cell_m=0.6, px_per_m=32.0 / 0.6, clearance_map=np.ones((20, 20), dtype=np.float32),
+        pose=pose, resolved_density=MapCheckpointDensity.LOW, fixed_camera=True, prefer_navmesh=False,
+        standby_sec=0.0, anc0_yaw_known=True, precision_final_approach=True, max_leg_sec=30.0,
+        cal={}, clock_fn=lambda: clock_t[0],
+    )
+    st = mg_mod._GotoLegState(
+        active_seq=0, tx=grid.cell_to_world(10, 6)[0], ty=grid.cell_to_world(10, 6)[1],
+        cur_path=WeightedPath(
+            waypoints=(
+                WeightedWaypoint(*grid.cell_to_world(2, 6)),
+                WeightedWaypoint(*grid.cell_to_world(3, 6), jump=True),
+            ),
+            total_cost=2.0,
+            reachable=True,
+        ),
+        goal_xy=grid.cell_to_world(10, 6), wp_idx=1, reached_count=0,
+        leg_start_t=10.0, last_tick_t=10.0, last_poll_t=10.0, last_progress_log_t=10.0,
+        sprint_since=None, jumper=JumpThrottler(), step_timing=MotionProfile().step_execution_timing(),
+        jump_prompt_latched=False, stall_det=StallDetector(), lk_monitor=SparseLkMotionMonitor(),
+        speed_est=mg_mod.OnlineSpeedEstimator(), anchor_ref_xy=start_px, yaw_vector_calibrated=True,
+        last_body_yaw_deg=90.0, prev_elev_m=None, prev_frame=fake_fr, standby_until=None,
+    )
+
+    # 1. C2: 多格抽稀弦 (1,6)->(10,6) 在当前位姿 (2,6) 受阻，应落成 1-hop 边 ((2,6),(3,6))
+    u_b, v_b, did = mg_mod._record_blocked_edge(
+        ctx, st, grid.cell_to_world(1, 6), grid.cell_to_world(10, 6), require_repeat=False
+    )
+    assert did is True
+    assert (u_b, v_b) == ((2, 6), (3, 6))
+    assert ((2, 6), (3, 6)) in st.blocked_edges
+
+    # 2. C6a: 跨阶执行中途任务停止，不得封边也不得调 M 图重定位
+    st.blocked_edges.clear()
+    locate_called = [0]
+    monkeypatch.setattr(mg_mod, "_locate_player_anchor", lambda *a, **kw: (locate_called.__setitem__(0, locate_called[0] + 1), None)[1])
+
+    def _stop_during_jump(**_kw):
+        rt.stopped = True
+        return SimpleNamespace(jumps_triggered=0, aborted_blocked=False, elapsed_s=0.1, triggered_at_s=())
+
+    monkeypatch.setattr(mg_mod, "execute_timed_step_jump", _stop_during_jump)
+    mg_mod._execute_planned_step_jump_phase(
+        ctx, st, prev_wp=st.cur_path.waypoints[0], lookahead_jump_idx=1, dist_to_jump_wp=32.0,
+    )
+    assert len(st.blocked_edges) == 0 and locate_called[0] == 0
+
+    # 3. C6b: 跨阶失败且 M 图重锚返回 None 时，仍必须执行重规划并复位 final_refined_leg=False
+    rt.stopped = False
+    st.final_refined_leg = True
+    replanned = [0]
+    orig_plan = mg_mod._plan_goto_route
+    monkeypatch.setattr(
+        mg_mod,
+        "_plan_goto_route",
+        lambda c, s, gx, gy, tag="": (replanned.__setitem__(0, replanned[0] + 1), orig_plan(c, s, gx, gy, tag))[1],
+    )
+    monkeypatch.setattr(
+        mg_mod,
+        "execute_timed_step_jump",
+        lambda **_kw: SimpleNamespace(jumps_triggered=0, aborted_blocked=False, elapsed_s=1.0, triggered_at_s=()),
+    )
+    mg_mod._execute_planned_step_jump_phase(
+        ctx, st, prev_wp=st.cur_path.waypoints[0], lookahead_jump_idx=1, dist_to_jump_wp=32.0,
+    )
+    assert ((2, 6), (3, 6)) in st.blocked_edges
+    assert replanned[0] == 1
+    assert st.final_refined_leg is False
+
+    # 4. C15: <0.30m 超短弦上若光流实证 WALL_STOP，必须置 stalled=True 且清零虚增位移
+    class _WallLk:
+        def reset(self, **_kw) -> None:
+            pass
+
+        def observe(self, *_a, **_kw) -> object:
+            return SimpleNamespace(
+                t_s=10.2, dt_s=0.1, inliers=12,
+                d_fwd_m=0.0, d_right_m=0.0, eta_fwd=0.0, eta_lat=0.0,
+                verdict=MotionVerdict.WALL_STOP,
+            )
+
+    fr_a = np.full((720, 1280, 3), 60, dtype=np.uint8)
+    fr_b = np.full((720, 1280, 3), 65, dtype=np.uint8)  # 亮度微波动 >1.0，但光流实证 WALL_STOP
+    rt_short = SimpleNamespace(
+        stopped=False,
+        sleep=lambda s: clock_t.__setitem__(0, clock_t[0] + float(s)),
+        capture=lambda: fr_b,
+    )
+    out_short = mg_mod._execute_modulated_chord(
+        rt_short, _Drv(), rel_yaw_deg=0.0, distance_m=0.20, speed_mps=2.9,
+        turn_angle_deg=0.0, continuous=False, release_on_finish=True,
+        lk_monitor=_WallLk(), stall_det=StallDetector(),  # type: ignore[arg-type]
+        runtime_base=tmp_path / "rt", active_seq=0, cid="fin_approach_island",
+        clock_fn=lambda: clock_t[0], initial_frame=fr_a,
+    )
+    assert out_short.stalled is True
+    assert out_short.executed_m <= 0.01
+
+
+def test_fixed_camera_false_with_precision_final_approach_still_verifies_on_map(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """回归（C8）：fixed_camera=False 且 precision_final_approach=True 时，到达前必须开图核验，不得盲信开环推算。"""
+    import maapetit.agent.action.minimap_goto as mg_mod
+
+    cache_root, grid = _setup_flat_island(tmp_path)
+    start_px = grid.cell_to_world(4, 8)
+    goal_px = grid.cell_to_world(7, 8)
+    clock_t = [0.0]
+
+    # 模拟自由转镜模式下开环以为走到目标，但真实 M 图核验显示玩家仍在起点未动！
+    anchor_calls = [0]
+
+    def _always_at_start(*_a, **_kw):
+        anchor_calls[0] += 1
+        return SimpleNamespace(x=start_px[0], y=start_px[1], yaw_deg=90.0, yaw_known=True, confidence=0.95)
+
+    monkeypatch.setattr(mg_mod, "_locate_player_anchor", _always_at_start)
+    monkeypatch.setattr(mg_mod, "pitch_to_top_down", lambda *a, **kw: None)
+    monkeypatch.setattr(mg_mod, "has_jump_prompt", lambda *a, **kw: False)
+
+    fake_fr = np.full((720, 1280, 3), 90, dtype=np.uint8)
+
+    class _Drv:
+        adapter = SimpleNamespace(bindings={"jump": "space"}, _down=lambda *_: None, _up=lambda *_: None)
+        sprint_controller = SimpleNamespace(is_active=lambda _f: False)
+
+        def move(self, _f: float, _s: float) -> None:
+            pass
+
+        def turn(self, _dx: int, _dy: int = 0) -> None:
+            pass
+
+        def set_sprint(self, _w: bool, **_: object) -> None:
+            pass
+
+        def release_all(self) -> None:
+            pass
+
+    rt = SimpleNamespace(
+        stopped=False,
+        log=lambda *a, **kw: None,
+        sleep=lambda s: clock_t.__setitem__(0, clock_t[0] + max(0.08, float(s))),
+        capture=lambda: fake_fr,
+    )
+    res = run_minimap_goto(
+        rt,
+        island_id="fin_approach_island",
+        target_x=goal_px[0],
+        target_y=goal_px[1],
+        standby_sec=0.0,
+        cache_root=cache_root / "islands",
+        motion_driver=_Drv(),
+        checkpoint_density="low",
+        fixed_camera=False,
+        prefer_navmesh=False,
+        precision_final_approach=True,
+        max_leg_sec=20.0,
+        clock_fn=lambda: clock_t[0],
+    )
+    assert res.succeeded is False
+    assert anchor_calls[0] >= 2

@@ -319,7 +319,12 @@ class DynamicAirWallTracker:
             idx, dt_sep = matched
             prev = self._barriers[idx]
             if prev.kind == BarrierKind.CONFIRMED_AIR_WALL:
-                seg = self._upsert_linear_wall(idx, prev.center_xz, pos_xz, normal)
+                # 先反减 forward offset 还原接触线锚点，避免每次重撞把中心再向前漂移一个 offset。
+                prev_contact = (
+                    prev.center_xz[0] - prev.normal_xz[0] * self.barrier_forward_offset_m,
+                    prev.center_xz[1] - prev.normal_xz[1] * self.barrier_forward_offset_m,
+                )
+                seg = self._upsert_linear_wall(idx, prev_contact, pos_xz, normal)
                 self._confirmed_leg_hits += 1
                 return AirWallAssessment(
                     kind=BarrierKind.CONFIRMED_AIR_WALL,
@@ -358,13 +363,19 @@ class DynamicAirWallTracker:
             )
             self._barriers[idx] = updated
             return AirWallAssessment(
-                kind=BarrierKind.SUSPECTED_AIR_WALL,
+                kind=updated.kind,
                 suppress_jump=True,
                 barrier=updated,
-                suggested_probe_bearings_deg=probe_bearings,
+                suggested_probe_bearings_deg=(
+                    () if updated.kind == BarrierKind.POINT_OBSTACLE else probe_bearings
+                ),
                 same_wall_hits=updated.hits,
                 should_abort_unreachable=False,
-                reason="flat_stall_same_spot_needs_lateral_probe",
+                reason=(
+                    "point_obstacle_same_spot_rehit"
+                    if updated.kind == BarrierKind.POINT_OBSTACLE
+                    else "flat_stall_same_spot_needs_lateral_probe"
+                ),
             )
 
         cx = float(pos_xz[0]) + nx * self.barrier_forward_offset_m
@@ -452,7 +463,9 @@ class DynamicAirWallTracker:
                 reason="lateral_probe_bypassed_point_obstacle",
             )
 
-        if lateral_dt >= self.min_lateral_sep_m and (push_stalled or forward_dn < self.max_stall_disp_m):
+        if lateral_dt >= self.min_lateral_sep_m and forward_dn < self.max_stall_disp_m and (
+            push_stalled or forward_dn <= 0.12
+        ):
             # 切向可滑动而法向依然死锁在同一条线 -> 确证为线性空气墙。
             idx = matched[0] if matched is not None else None
             seg = self._upsert_linear_wall(idx, start_xz, after_lateral_xz, normal)

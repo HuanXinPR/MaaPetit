@@ -478,14 +478,21 @@ def _has_flat_los(
     cache = _search_cache(grid)
     los, hview = cache.los, cache.height_view
     gw = grid.shape[1]
+    if blocked and abs(a[0] - b[0]) <= 1 and abs(a[1] - b[1]) <= 1 and (a, b) in blocked:
+        return False
     cells = _supercover_cells(a, b)
     prev_h: float | None = None
     for idx, (gx, gy) in enumerate(cells):
         u = gy * gw + gx
         if not los[u]:
             return False
-        if idx > 0 and (cells[idx - 1], (gx, gy)) in blocked:
-            return False
+        if blocked and idx > 0:
+            # supercover 在对角步进时会插入两个正交拐角格，需检查近邻 3 步内全部 8-邻接有向边，
+            # 防止抽稀把绕开的已封禁斜边直接拉直穿回。
+            for prev_i in range(max(0, idx - 3), idx):
+                px_c, py_c = cells[prev_i]
+                if abs(px_c - gx) <= 1 and abs(py_c - gy) <= 1 and ((px_c, py_c), (gx, gy)) in blocked:
+                    return False
         # 抽稀不能跨台阶：直线每格都得在同一高程级（未知高度不断链，否则 NaN 会抛空空隙）。
         if hview is not None:
             cur_h = float(hview[u])

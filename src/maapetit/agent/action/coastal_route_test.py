@@ -22,6 +22,7 @@ import cv2
 import numpy as np
 from maa.custom_action import CustomAction
 
+from maapetit.agent.task_control import task_time
 from maapetit.agent.img_types import Frame, MaskBool
 from maapetit.agent.client_config import parse_custom_param
 from maapetit.agent.daily.runtime import Runtime
@@ -589,9 +590,12 @@ def run_coastal_route_test(
         pose = PoseEstimator2D(
             x=anc0.x, y=anc0.y, yaw_deg=anc0.yaw_deg, config=pose_cfg, odometry=VisualOdometry2D(),
             metric=MetricField.from_meta({**(meta or {}), **(cal or {})}), yaw_known=bool(anc0.yaw_known),
-            coord_mapper=coord_mapper,
+            coord_mapper=coord_mapper, clock_fn=task_time.monotonic,
         )
-        pose.apply_map_anchor(anc0.x, anc0.y, anc0.yaw_deg, allow_online_cal=False, yaw_known=bool(anc0.yaw_known))
+        pose.apply_map_anchor(
+            anc0.x, anc0.y, anc0.yaw_deg,
+            allow_online_cal=False, now_sec=task_time.monotonic(), yaw_known=bool(anc0.yaw_known),
+        )
         runtime.log(
             f"[起点定位] 角色位于 px=({anc0.x:.1f},{anc0.y:.1f}) [{_cell_desc(grid, wg, anc0.x, anc0.y)}]，"
             f"镜头航向={anc0.yaw_deg:.1f}°"
@@ -642,7 +646,7 @@ def run_coastal_route_test(
         stall_det = StallDetector(min_dt=0.38, threshold=1.40, max_ticks=4)
         lk_monitor = SparseLkMotionMonitor(downsample=0.5)
         lk_blocked_streak = 0
-        init_t = time.monotonic()
+        init_t = task_time.monotonic()
         stall_det.reset(frame=runtime.capture(), now=init_t, reset_ticks=True)
         lk_monitor.reset(now_s=init_t, turn_loss_s=0.14)
         start_t = init_t
@@ -653,7 +657,7 @@ def run_coastal_route_test(
         completed_coastal = 0
 
         while not runtime.stopped and seq_idx < len(patrol_seq):
-            now = time.monotonic()
+            now = task_time.monotonic()
             if (now - start_t) > float(max_total_sec):
                 runtime.log(f"[巡海超时] 已运行 {max_total_sec:.0f}s，安全结束巡海测试。")
                 break
@@ -791,7 +795,7 @@ def run_coastal_route_test(
                     true_cam_yaw = (float(anc.yaw_deg) - last_body_offset_deg) % 360.0 if anc.yaw_known else pose.yaw_deg
                     pose.apply_map_anchor(
                         anc.x, anc.y, true_cam_yaw, allow_online_cal=False,
-                        now_sec=time.monotonic(), yaw_known=bool(anc.yaw_known),
+                        now_sec=task_time.monotonic(), yaw_known=bool(anc.yaw_known),
                     )
                     runtime.log(
                         f"[闭环纠偏] 原因={reprobe_dec.reason}，重定位至 ({anc.x:.0f},{anc.y:.0f}) "
@@ -820,12 +824,22 @@ def run_coastal_route_test(
                                     ))
                                     for k in range(1, len(re_app.waypoints))
                                 ]
-                                patrol_seq = ins + patrol_seq[seq_idx:]
+                                resume_pos = next(
+                                    (
+                                        s_i
+                                        for s_i in range(seq_idx, len(patrol_seq))
+                                        if patrol_seq[s_i][0] and patrol_seq[s_i][1] == nearest_i
+                                    ),
+                                    None,
+                                )
+                                tail_seq = patrol_seq[resume_pos:] if resume_pos is not None else patrol_seq[seq_idx:]
+                                patrol_seq = ins + tail_seq
                                 seq_idx = 0
-                stall_det.reset(frame=runtime.capture(), now=time.monotonic(), reset_ticks=True)
-                lk_monitor.reset(now_s=time.monotonic(), turn_loss_s=0.14)
+                now_post = task_time.monotonic()
+                stall_det.reset(frame=runtime.capture(), now=now_post, reset_ticks=True)
+                lk_monitor.reset(now_s=now_post, turn_loss_s=0.14)
                 lk_blocked_streak = 0
-                last_tick_t = time.monotonic()
+                last_tick_t = now_post
                 continue
 
             runtime.sleep(0.055)

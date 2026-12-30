@@ -23,7 +23,7 @@ from numpy.typing import NDArray
 from maapetit.agent.img_types import Frame, MaskBool
 from maapetit.agent.game_keys import Binding
 from maapetit.agent.game_view import hud_roi
-from maapetit.agent.task_control import TaskStopped
+from maapetit.agent.task_control import TaskStopped, task_time
 
 from ._panorama_spherical import clamp_reprobe_grid
 from .models import GameWindowClosed
@@ -398,7 +398,7 @@ def _walk_leg_guarded(
     if hold_bind is not None and adapter is not None:
         adapter._down(hold_bind)
     driver.move(1.0, 0.0)
-    t_wall0 = time.monotonic()
+    t_wall0 = task_time.monotonic()
     try:
         if sprint_tap and not getattr(runtime, "stopped", False):
             runtime.sleep(0.05)
@@ -416,7 +416,7 @@ def _walk_leg_guarded(
                 break
             prev_fr = cur_fr
     finally:
-        real_elapsed = max(0.0, time.monotonic() - t_wall0)
+        real_elapsed = max(0.0, task_time.monotonic() - t_wall0)
         driver.move(0.0, 0.0)
         if hold_bind is not None and adapter is not None:
             adapter._up(hold_bind)

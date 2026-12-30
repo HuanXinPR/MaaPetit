@@ -809,12 +809,15 @@ def _ssfa_funnel_corridor(
     return path
 
 
+_DYNAMIC_BARRIER_MARGIN_M = 0.08
+
+
 def _segment_hits_barriers(
     a: Point2D,
     b: Point2D,
     barriers: tuple[DynamicBarrierSegment, ...],
     *,
-    margin_m: float = 0.05,
+    margin_m: float = _DYNAMIC_BARRIER_MARGIN_M,
 ) -> bool:
     return bool(barriers) and any(bar.intersects_segment(a, b, margin_m=margin_m) for bar in barriers)
 
@@ -823,7 +826,7 @@ def _polyline_hits_barriers(
     pts: Sequence[Point2D],
     barriers: tuple[DynamicBarrierSegment, ...],
     *,
-    margin_m: float = 0.05,
+    margin_m: float = _DYNAMIC_BARRIER_MARGIN_M,
 ) -> bool:
     if not barriers:
         return False
@@ -867,10 +870,10 @@ def plan_navmesh_path(
     barriers = tuple(blocked_barriers) if blocked_barriers else ()
     s_poly, s_pt, s_snap = s_loc
     g_poly, g_pt, g_snap = g_loc
-    if barriers and any(bar.contains_point(g_pt[0], g_pt[1], margin_m=0.05) for bar in barriers):
+    if barriers and any(bar.contains_point(g_pt[0], g_pt[1], margin_m=_DYNAMIC_BARRIER_MARGIN_M) for bar in barriers):
         return NavMeshPath((), (), 0.0, float("inf"), 0, False, s_snap, g_snap)
     if s_poly == g_poly:
-        if barriers and any(bar.intersects_segment(s_pt, g_pt, margin_m=0.05) for bar in barriers):
+        if barriers and any(bar.intersects_segment(s_pt, g_pt, margin_m=_DYNAMIC_BARRIER_MARGIN_M) for bar in barriers):
             return NavMeshPath((), (), 0.0, float("inf"), 0, False, s_snap, g_snap)
         sy = graph.polygon_height(s_poly)
         clr = graph.polygon_clearance(s_poly)
@@ -910,11 +913,11 @@ def plan_navmesh_path(
             nxt_pt = portal.landing_xz if portal.landing_xz is not None else portal.mid_xz
             if barriers and any(
                 bar.contains_point(portal.mid_xz[0], portal.mid_xz[1], margin_m=0.10)
-                or bar.intersects_segment(cur_pt, nxt_pt, margin_m=0.05)
+                or bar.intersects_segment(cur_pt, nxt_pt, margin_m=_DYNAMIC_BARRIER_MARGIN_M)
                 for bar in barriers
             ):
                 continue
-            if nxt == g_poly and _segment_hits_barriers(nxt_pt, g_pt, barriers, margin_m=0.05):
+            if nxt == g_poly and _segment_hits_barriers(nxt_pt, g_pt, barriers, margin_m=_DYNAMIC_BARRIER_MARGIN_M):
                 # 动态空气墙横切目标多边形内部：拒绝从被挡侧进入 g_poly，允许 A* 从另一侧未受阻门户绕入。
                 continue
             seg_d = _dist2(cur_pt, portal.takeoff_xz if portal.takeoff_xz is not None else portal.mid_xz)
@@ -966,7 +969,7 @@ def plan_navmesh_path(
         run_polys: list[int],
     ) -> None:
         pts = _ssfa_funnel_corridor(run_start, run_end, run_portals, agent_radius_m=agent_radius_m)
-        if barriers and _polyline_hits_barriers(pts, barriers, margin_m=0.05):
+        if barriers and _polyline_hits_barriers(pts, barriers, margin_m=_DYNAMIC_BARRIER_MARGIN_M):
             # SSFA 拉直切角穿过动态空气墙时，回退至 A* 已逐段校验无穿墙的门户中点折线。
             fallback_pts: list[Point2D] = [run_start]
             for mid_pt in run_portal_mids:
@@ -989,9 +992,9 @@ def plan_navmesh_path(
                 prev_ref = (run_wps[-1].x, run_wps[-1].z) if run_wps else pts[idx_p - 1]
                 next_ref = pts[idx_p + 1]
                 push_safe = not barriers or (
-                    not any(bar.contains_point(pushed[0], pushed[1], margin_m=0.05) for bar in barriers)
-                    and not _segment_hits_barriers(prev_ref, pushed, barriers, margin_m=0.05)
-                    and not _segment_hits_barriers(pushed, next_ref, barriers, margin_m=0.05)
+                    not any(bar.contains_point(pushed[0], pushed[1], margin_m=_DYNAMIC_BARRIER_MARGIN_M) for bar in barriers)
+                    and not _segment_hits_barriers(prev_ref, pushed, barriers, margin_m=_DYNAMIC_BARRIER_MARGIN_M)
+                    and not _segment_hits_barriers(pushed, next_ref, barriers, margin_m=_DYNAMIC_BARRIER_MARGIN_M)
                 )
                 if push_safe:
                     pt_xz = pushed
@@ -1028,7 +1031,7 @@ def plan_navmesh_path(
                 if (
                     perp_d <= 0.16
                     and abs(a_wp.y - c_wp.y) <= WALK_STEP_TOL
-                    and not _segment_hits_barriers((a_wp.x, a_wp.z), (c_wp.x, c_wp.z), barriers, margin_m=0.05)
+                    and not _segment_hits_barriers((a_wp.x, a_wp.z), (c_wp.x, c_wp.z), barriers, margin_m=_DYNAMIC_BARRIER_MARGIN_M)
                 ):
                     can_skip = True
                     seg_len = _dist2((a_wp.x, a_wp.z), (c_wp.x, c_wp.z))
@@ -1088,7 +1091,7 @@ def plan_navmesh_path(
             seg_polys = [seg_start_poly]
 
     _emit_walk_run(seg_start, g_pt, seg_portals, seg_portal_mids, seg_polys)
-    if barriers and _polyline_hits_barriers([(w.x, w.z) for w in waypoints], barriers, margin_m=0.05):
+    if barriers and _polyline_hits_barriers([(w.x, w.z) for w in waypoints], barriers, margin_m=_DYNAMIC_BARRIER_MARGIN_M):
         return NavMeshPath((), (), 0.0, float("inf"), 0, False, s_snap, g_snap)
     total_dist = sum(
         _dist2((waypoints[i].x, waypoints[i].z), (waypoints[i + 1].x, waypoints[i + 1].z))
