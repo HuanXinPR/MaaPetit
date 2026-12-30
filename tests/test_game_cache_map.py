@@ -295,6 +295,163 @@ class TestGameCacheMap(unittest.TestCase):
             self.assertEqual(res_mis.island_id, cid_new)
             self.assertTrue(all(uid_old not in m and uid_new not in m for m in logs))
 
+            # 8. strict_multi_account 默认收紧为 True：不传该参数时 select_cache_set/build_cache_bundle/attach_game_cache 均须拦截多账号歧义
+            with patch("maapetit.agent.navigation.game_cache_map.discover_game_cache", return_value=[cs_old, cs_new]):
+                with self.assertRaises(AmbiguousGameCacheAccountError):
+                    select_cache_set(root)
+                with self.assertRaises(AmbiguousGameCacheAccountError):
+                    build_cache_bundle(root)
+                with self.assertRaises(AmbiguousGameCacheAccountError):
+                    attach_game_cache(_bundle(), root)
+
+            # 9. 已有本地岛屿缓存（IslandCacheStore）同样必须校验当前账号归属，绝不因 explicit_store_hit 绕过 UID 检查
+            from maapetit.agent.navigation.island_cache import IslandCacheStore
+            from maapetit.agent.navigation.terrain_cost import TERRAIN_FLAT
+            from maapetit.agent.navigation.weighted_grid import WeightedTraversableGrid
+
+            store = IslandCacheStore(root / "islands")
+            old_store_id = "home_old_account"
+            gh, gw, res_px = 16, 16, 32
+            wgrid = WeightedTraversableGrid(
+                cost=np.ones((gh, gw), dtype=np.float32),
+                jump_mask=np.zeros((gh, gw), dtype=np.uint8),
+                terrain_code=np.full((gh, gw), TERRAIN_FLAT, dtype=np.uint8),
+                resolution_px=res_px,
+                pano_w=gw * res_px,
+                pano_h=gh * res_px,
+            )
+            store.save_pano(old_store_id, np.zeros((gh * res_px, gw * res_px, 3), dtype=np.uint8))
+            store.save_grid(old_store_id, wgrid)
+            store.save_meta(
+                old_store_id,
+                {
+                    "island_id": old_store_id,
+                    "planet_name": "旧账号星球",
+                    "world_grid": {"width": gw, "height": gh, "meters_per_cell": 0.6},
+                    "game_cache": {"root": str(root), "uid": uid_old, "scene": 2, "map_id": 10000031},
+                },
+            )
+
+            # 9a. 命中旧账号本地缓存但当前活跃账号为 uid_new -> 拦截并返回 account_cache_mismatch（日志零明文 UID）
+            logs.clear()
+            res_store_mis = run_minimap_goto(
+                fake_rt,
+                island_id=old_store_id,
+                target_x=256.0,
+                target_y=256.0,
+                account_uid=uid_new,
+                cache_root=root / "islands",
+                game_cache_root=root,
+                use_game_cache=True,
+            )
+            self.assertFalse(res_store_mis.succeeded)
+            self.assertEqual(res_store_mis.reason, "account_cache_mismatch")
+            self.assertTrue(all(uid_old not in m and uid_new not in m for m in logs))
+
+            # 9b. 自动选中唯一旧账号缓存（use_game_cache=False, island_id=""）同样拦截跨账号复用
+            logs.clear()
+            res_auto_mis = run_minimap_goto(
+                fake_rt,
+                island_id="",
+                target_x=256.0,
+                target_y=256.0,
+                account_uid=uid_new,
+                cache_root=root / "islands",
+                game_cache_root=root,
+                use_game_cache=False,
+            )
+            self.assertFalse(res_auto_mis.succeeded)
+            self.assertEqual(res_auto_mis.reason, "account_cache_mismatch")
+            self.assertTrue(all(uid_old not in m and uid_new not in m for m in logs))
+
+            # 9c. 未识别当前活跃账号且本地存在多账号游戏缓存 -> 命中旧账号本地缓存时拦截并返回 ambiguous_account_cache
+            logs.clear()
+            with patch("maapetit.agent.action.minimap_goto.resolve_active_cache_uid", return_value=""), patch(
+                "maapetit.agent.navigation.game_cache_map.discover_game_cache", return_value=[cs_old, cs_new]
+            ):
+                res_store_amb = run_minimap_goto(
+                    fake_rt,
+                    island_id=old_store_id,
+                    target_x=256.0,
+                    target_y=256.0,
+                    cache_root=root / "islands",
+                    game_cache_root=root,
+                    use_game_cache=False,
+                )
+            self.assertFalse(res_store_amb.succeeded)
+            self.assertEqual(res_store_amb.reason, "ambiguous_account_cache")
+            self.assertTrue(all(uid_old not in m and uid_new not in m for m in logs))
+
+            # 10. _island_flat.try_flat_map_source 的 game_cache 入口须透传当前活跃账号 UID 并拒绝多账号盲选
+            from dataclasses import dataclass
+            from maapetit.agent.action._island_flat import try_flat_map_source
+
+            @dataclass(frozen=True)
+            class _FlatRes:
+                succeeded: bool
+                reason: str = ""
+
+            logs.clear()
+            with patch("maapetit.agent.navigation.game_cache_map.resolve_active_cache_uid", return_value=""), patch(
+                "maapetit.agent.navigation.game_cache_map.discover_game_cache", return_value=[cs_old, cs_new]
+            ):
+                flat_amb = try_flat_map_source(
+                    fake_rt,
+                    store=store,
+                    detector=SimpleNamespace(),
+                    map_source="game_cache",
+                    flat_map_dir=None,
+                    resolution_px=16,
+                    export_diagnostic=False,
+                    refresh_approach=lambda *_a, **_kw: None,
+                    save_artifacts=lambda *_a, **_kw: "",
+                    result_cls=_FlatRes,
+                    game_cache_root=root,
+                )
+            self.assertIsNotNone(flat_amb)
+            assert flat_amb is not None
+            self.assertFalse(flat_amb.succeeded)
+            self.assertEqual(flat_amb.reason, "ambiguous_account_cache")
+            self.assertTrue(all(uid_old not in m and uid_new not in m for m in logs))
+
+            # 10b. _island_flat.try_flat_map_source 解析出活跃账号 uid_new 时，显式按该 UID 调用 build_cache_bundle
+            seen_build_uids: list[str] = []
+
+            def _fake_build_for_flat(
+                root_arg=None,
+                *,
+                uid: str = "",
+                strict_multi_account: bool = True,
+                **_kw,
+            ):
+                seen_build_uids.append(uid)
+                self.assertTrue(strict_multi_account)
+                return _bundle(), SimpleNamespace(layers={"OpenArea": None}, polygon_count=1), cs_new
+
+            with patch("maapetit.agent.navigation.game_cache_map.resolve_active_cache_uid", return_value=uid_new), patch(
+                "maapetit.agent.navigation.game_cache_map.build_cache_bundle", side_effect=_fake_build_for_flat
+            ), patch(
+                "maapetit.agent.action._island_flat.run_flat_map_import",
+                return_value=_FlatRes(True, "flat_map_imported"),
+            ):
+                flat_ok = try_flat_map_source(
+                    fake_rt,
+                    store=store,
+                    detector=SimpleNamespace(),
+                    map_source="game_cache",
+                    flat_map_dir=None,
+                    resolution_px=16,
+                    export_diagnostic=False,
+                    refresh_approach=lambda *_a, **_kw: None,
+                    save_artifacts=lambda *_a, **_kw: "",
+                    result_cls=_FlatRes,
+                    game_cache_root=root,
+                )
+            self.assertIsNotNone(flat_ok)
+            assert flat_ok is not None
+            self.assertTrue(flat_ok.succeeded)
+            self.assertEqual(seen_build_uids, [uid_new])
+
 
 if __name__ == "__main__":
     unittest.main()

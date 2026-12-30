@@ -28,14 +28,16 @@ from maapetit.agent.jump_vision import has_jump_prompt
 from maapetit.agent.navigation._panorama_spherical import clamp_reprobe_grid
 from maapetit.agent.navigation.air_wall import AirWallAssessment, BarrierKind, DynamicAirWallTracker
 from maapetit.agent.navigation.coordinates import IslandCoordinateMapper, IslandElevationProvider
-from maapetit.agent.navigation.game_cache import WorldGrid, discover_game_cache
+from maapetit.agent.navigation.game_cache import WorldGrid
 from maapetit.agent.navigation.game_cache_map import (
     AmbiguousGameCacheAccountError,
     account_cache_tag,
     build_cache_bundle,
+    check_existing_cache_account,
     compute_btid_inland_water_mask,
     make_cache_island_id,
     resolve_active_cache_uid,
+    select_cache_set,
 )
 from maapetit.agent.navigation.island_cache import IslandCacheStore, load_player_name
 from maapetit.agent.navigation.jump_edges import HeightTerrain, build_grid_terrain
@@ -542,32 +544,29 @@ def _render_preview_from_grid(grid: WeightedTraversableGrid) -> Frame:
     return img
 
 
-def _try_load_navmesh_graph(meta: dict[str, Any]) -> NavMeshGraph | None:
-    """按缓存元数据定位本地只读 NVDB 文件并构建原生 3D 连续多边形对偶图（缺失时静默回退栅格）。"""
+def _try_load_navmesh_graph(meta: dict[str, Any], *, active_uid: str = "") -> NavMeshGraph | None:
+    """按缓存元数据与当前活跃账号 UID 定位本地只读 NVDB 文件并构建 3D 连续多边形对偶图。"""
     gc = meta.get("game_cache")
     if not isinstance(gc, dict):
         return None
     raw_root = gc.get("root")
     scene = gc.get("scene")
     map_id = gc.get("map_id")
-    uid = str(gc.get("uid") or "")
+    meta_uid = str(gc.get("uid") or "").strip()
+    if active_uid and meta_uid and account_cache_tag(active_uid) != account_cache_tag(meta_uid):
+        return None
+    eff_uid = active_uid or meta_uid
     try:
-        sets = discover_game_cache(Path(raw_root) if raw_root else None)
+        best = select_cache_set(
+            Path(raw_root) if raw_root else None,
+            uid=eff_uid,
+            scene=int(scene) if scene is not None else None,
+            map_id=int(map_id) if map_id is not None else None,
+            strict_multi_account=True,
+        )
     except Exception:
         return None
-    best = None
-    for cs in sets:
-        if cs.nav_path is None or not cs.nav_path.is_file():
-            continue
-        if scene is not None and cs.scene != int(scene):
-            continue
-        if map_id is not None and cs.map_id != int(map_id):
-            continue
-        if uid and cs.uid != uid:
-            continue
-        best = cs
-        break
-    if best is None or best.nav_path is None:
+    if best is None or best.nav_path is None or not best.nav_path.is_file():
         return None
     try:
         blocked_mask = None
@@ -906,12 +905,13 @@ def _resolve_target_and_map(
     cal: dict[str, Any] = {}
     is_cache_only = False
 
+    # 无论走纯缓存直启还是命中已有本地岛屿缓存，均先统一解析当前活跃账号 UID 以保证多账号隔离。
+    active_uid = resolve_active_cache_uid(runtime, explicit_uid=account_uid)
     explicit_store_hit = bool(cid) and cid != "game_cache" and store.load_grid(cid) is not None
     want_cache_direct = (not explicit_store_hit) and (
         use_game_cache or cid == "game_cache" or cid.startswith("cache_")
     )
     if want_cache_direct:
-        active_uid = resolve_active_cache_uid(runtime, explicit_uid=account_uid)
         try:
             built = _build_grid_from_game_cache(
                 cell_px=32,
@@ -946,6 +946,22 @@ def _resolve_target_and_map(
             cid = cached_ids[0]
         pano = store.load_pano(cid)
         meta = store.load_meta(cid) or {}
+        acct_status = check_existing_cache_account(
+            meta,
+            island_id=cid,
+            active_uid=active_uid,
+            cache_root=game_cache_root,
+        )
+        if acct_status == "account_cache_mismatch":
+            runtime.log(
+                f"定点寻路中止：本地岛屿缓存「{cid}」归属账号与当前活跃账号不一致，已拦截跨账号复用。"
+            )
+            return MinimapGotoResult(False, island_id=cid, reason="account_cache_mismatch")
+        if acct_status == "ambiguous_account_cache":
+            runtime.log(
+                f"定点寻路中止：本地存在多个游戏账号缓存且无法确认岛屿缓存「{cid}」是否归属当前账号，请先完成账号识别。"
+            )
+            return MinimapGotoResult(False, island_id=cid, reason="ambiguous_account_cache")
         grid = store.load_grid(cid)
         obj = store.load_objects(cid)
         overrides = store.load_overrides(cid)
@@ -960,7 +976,7 @@ def _resolve_target_and_map(
             is_cache_only = True
             runtime.log(f"[缓存地图模式] 岛屿「{cid}」无 60 步拼接底图，已启用缓存地形预览 + 零全景相位锁。")
         if prefer_navmesh:
-            nav_graph = _try_load_navmesh_graph(meta)
+            nav_graph = _try_load_navmesh_graph(meta, active_uid=active_uid)
 
     if grid.terrain is None:
         attach_terrain_from_meta(runtime, grid, meta)

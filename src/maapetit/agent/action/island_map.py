@@ -586,14 +586,26 @@ def _probe_game_cache_world(
     """探测并加载完整范围（含北部扩建区块）的本地 BTID/NVDB 游戏缓存，同时把元数据写入 `meta`。"""
     try:
         from maapetit.agent.navigation.game_cache import WorldGrid
-        from maapetit.agent.navigation.game_cache_map import select_cache_set, world_grid_meta
+        from maapetit.agent.navigation.game_cache_map import (
+            account_cache_tag,
+            resolve_active_cache_uid,
+            select_cache_set,
+            world_grid_meta,
+        )
         info = meta["game_cache"] if isinstance(meta.get("game_cache"), dict) else {}
         eff_root = root if root is not None else info.get("root")
+        meta_uid = str(info.get("uid") or "").strip()
+        active_uid = resolve_active_cache_uid(runtime)
+        if active_uid and meta_uid and account_cache_tag(active_uid) != account_cache_tag(meta_uid):
+            runtime.log("[警告] 既有岛屿缓存归属与当前活跃账号不匹配，已跳过跨账号游戏缓存高程加载。")
+            return None, None
+        eff_uid = active_uid or meta_uid
         chosen = select_cache_set(
             eff_root,
-            uid=str(info.get("uid") or ""),
+            uid=eff_uid,
             scene=info.get("scene") if info.get("scene") is not None else 2,
             map_id=info.get("map_id"),
+            strict_multi_account=True,
         )
         if chosen is None or chosen.nav_path is None:
             runtime.log("[警告] 未找到可用的游戏缓存（navmesh 缺失），本次建图将没有高程数据。")
@@ -610,8 +622,13 @@ def _probe_game_cache_world(
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
         runtime.log(f"[警告] 读取游戏缓存高程失败（{exc}），本次建图将没有高程数据。")
         return None, None
+    acct_tag = account_cache_tag(chosen.uid)
+    if acct_tag:
+        meta["account_tag"] = acct_tag
+        wg_dict["account_tag"] = acct_tag
     meta["game_cache"] = {
         "root": str(chosen.root), "uid": chosen.uid,
+        "account_tag": acct_tag,
         "scene": chosen.scene, "map_id": chosen.map_id,
         "layers": sorted(world.layers),
     }

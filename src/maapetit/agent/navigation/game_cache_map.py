@@ -10,7 +10,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 import hashlib
 from pathlib import Path
-from typing import Any
+import re
+from typing import Any, Literal
 
 import cv2
 import numpy as np
@@ -31,6 +32,7 @@ _DEFAULT_SCENE = 2
 _SUBMERGED_WATERFALL_BED_M = -0.35
 _RIVERBANK_LIP_MAX_HEIGHT_M = 0.30
 _RIVERBANK_LIP_MIN_COVERAGE = 0.75
+_CACHE_TAG_ISLAND_RE = re.compile(r"^cache_([0-9a-f]{8})_")
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,6 +70,70 @@ def make_cache_island_id(prefix: str, uid: str = "") -> str:
     tag = account_cache_tag(uid)
     clean_prefix = str(prefix or "game_cache").strip()
     return f"cache_{tag}_{clean_prefix}" if tag else f"cache_{clean_prefix}"
+
+
+def extract_cache_account_tag(meta: Mapping[str, Any] | None, *, island_id: str = "") -> str:
+    """从缓存元数据或 `cache_<8hex>_...` 标识提取账号隔离哈希标签（无原始 UID 输出）。"""
+    if isinstance(meta, Mapping):
+        direct_tag = str(meta.get("account_tag") or "").strip().lower()
+        if len(direct_tag) == 8 and all(ch in "0123456789abcdef" for ch in direct_tag):
+            return direct_tag
+        for section_key in ("game_cache", "world_grid"):
+            sec = meta.get(section_key)
+            if not isinstance(sec, Mapping):
+                continue
+            sec_tag = str(sec.get("account_tag") or "").strip().lower()
+            if len(sec_tag) == 8 and all(ch in "0123456789abcdef" for ch in sec_tag):
+                return sec_tag
+            sec_uid = _normalize_uid_digits(sec.get("uid"))
+            if sec_uid:
+                return account_cache_tag(sec_uid)
+    m = _CACHE_TAG_ISLAND_RE.match(str(island_id or "").strip().lower())
+    if m is not None:
+        return str(m.group(1))
+    return ""
+
+
+def check_existing_cache_account(
+    meta: Mapping[str, Any] | None,
+    *,
+    island_id: str = "",
+    active_uid: str = "",
+    cache_root: Path | str | None = None,
+) -> Literal["ok", "account_cache_mismatch", "ambiguous_account_cache"]:
+    """校验已有本地岛屿缓存与当前活跃账号 UID 的归属一致性，杜绝跨账号静默复用。"""
+    cached_tag = extract_cache_account_tag(meta, island_id=island_id)
+    active_tag = account_cache_tag(active_uid)
+    gc = meta.get("game_cache") if isinstance(meta, Mapping) else None
+    has_game_cache_ref = isinstance(gc, Mapping) or (
+        isinstance(meta, Mapping) and str(meta.get("map_source") or "") in ("game_cache", "flat_cache")
+    )
+    if cached_tag:
+        if active_tag:
+            return "ok" if cached_tag == active_tag else "account_cache_mismatch"
+        probe_root: Path | str | None = cache_root
+        if probe_root is None and isinstance(gc, Mapping) and gc.get("root"):
+            probe_root = str(gc.get("root"))
+        try:
+            sets = discover_game_cache(default_game_cache_root() if probe_root is None else probe_root)
+            distinct_uids = {s.uid for s in sets if s.uid and s.nav_path is not None and s.btid_paths}
+            if len(distinct_uids) > 1:
+                return "ambiguous_account_cache"
+        except Exception:
+            pass
+        return "ok"
+    if has_game_cache_ref and not active_tag:
+        probe_root = cache_root
+        if probe_root is None and isinstance(gc, Mapping) and gc.get("root"):
+            probe_root = str(gc.get("root"))
+        try:
+            sets = discover_game_cache(default_game_cache_root() if probe_root is None else probe_root)
+            distinct_uids = {s.uid for s in sets if s.uid and s.nav_path is not None and s.btid_paths}
+            if len(distinct_uids) > 1:
+                return "ambiguous_account_cache"
+        except Exception:
+            pass
+    return "ok"
 
 
 def resolve_active_cache_uid(
@@ -218,7 +284,7 @@ def select_cache_set(
     uid: str = "",
     scene: int | None = _DEFAULT_SCENE,
     map_id: int | None = None,
-    strict_multi_account: bool = False,
+    strict_multi_account: bool = True,
 ) -> GameCacheSet | None:
     """按显式 uid/scene/map 或“最新 navmesh 修改时间 + 图层完整度 + 文件体积”选一个缓存集。
 
@@ -429,9 +495,16 @@ def attach_game_cache(
     scene: int | None = _DEFAULT_SCENE,
     map_id: int | None = None,
     grid: WorldGrid | None = None,
+    strict_multi_account: bool = True,
 ) -> tuple[FlatMapBundle, GameCacheWorld, GameCacheSet]:
     """读取缓存并附加到 bundle；网格 chunk 数不匹配时拒绝，避免错位。"""
-    chosen = select_cache_set(root, uid=uid, scene=scene, map_id=map_id)
+    chosen = select_cache_set(
+        root,
+        uid=uid,
+        scene=scene,
+        map_id=map_id,
+        strict_multi_account=strict_multi_account,
+    )
     if chosen is None:
         raise FileNotFoundError(f"未找到可用的 BTID/NVDB 缓存：{root or default_game_cache_root()}")
     world = chosen.to_world_grid(grid=grid, samples=1)
@@ -446,9 +519,12 @@ def attach_game_cache(
             "请确认扫描的是整岛且未裁掉边缘。"
         )
     bundle.cell_meters = float(world.grid.meters_per_cell)
+    chosen_uid = str(getattr(chosen, "uid", "") or "")
+    acct_tag = account_cache_tag(chosen_uid)
     meta = world_grid_meta(world.grid)
     meta.update({
-        "uid": chosen.uid,
+        "uid": chosen_uid,
+        "account_tag": acct_tag,
         "scene": chosen.scene,
         "map_id": chosen.map_id,
         "prefix": chosen.prefix,
@@ -456,9 +532,12 @@ def attach_game_cache(
         "polygons": world.polygon_count,
         "nav_coverage": round(world.nav_coverage, 6),
     })
+    if acct_tag:
+        bundle.registration["account_tag"] = acct_tag
     bundle.registration["world_grid"] = meta
     bundle.registration["game_cache"] = {
-        "root": str(chosen.root), "uid": chosen.uid,
+        "root": str(chosen.root), "uid": chosen_uid,
+        "account_tag": acct_tag,
         "scene": chosen.scene, "map_id": chosen.map_id,
         "layers": sorted(world.layers),
     }
@@ -493,7 +572,7 @@ def build_cache_bundle(
     cell_px: int = 16,
     grid: WorldGrid | None = None,
     nav_samples: int = 1,
-    strict_multi_account: bool = False,
+    strict_multi_account: bool = True,
 ) -> tuple[FlatMapBundle, GameCacheWorld, GameCacheSet]:
     """仅用游戏缓存渲染一张世界栅格底图（B 的独立地图源）。
 
@@ -589,6 +668,7 @@ def _draw_grid(image: Frame, xs: tuple[float, ...], ys: tuple[float, ...]) -> No
 __all__ = [
     "AmbiguousGameCacheAccountError", "CacheWaterMasks", "account_cache_tag",
     "align_chunk_grid_to_world", "attach_game_cache", "build_cache_bundle",
-    "compute_btid_inland_water_mask", "flat_cell_to_world", "make_cache_island_id",
+    "check_existing_cache_account", "compute_btid_inland_water_mask",
+    "extract_cache_account_tag", "flat_cell_to_world", "make_cache_island_id",
     "resolve_active_cache_uid", "select_cache_set", "world_grid_meta",
 ]

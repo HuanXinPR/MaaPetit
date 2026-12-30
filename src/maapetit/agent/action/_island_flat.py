@@ -339,7 +339,11 @@ def attach_terrain_from_meta(runtime: Any, grid: Any, meta: dict[str, Any] | Non
         return False
     try:
         from maapetit.agent.navigation.game_cache import WorldGrid
-        from maapetit.agent.navigation.game_cache_map import select_cache_set
+        from maapetit.agent.navigation.game_cache_map import (
+            account_cache_tag,
+            resolve_active_cache_uid,
+            select_cache_set,
+        )
         # 米制格宽必须行列一致：不校验就会把全岛高度硬拉成残图的行数，高程错位。
         m_per_w = float(wg["meters_per_cell"]) * float(wg["width"])
         m_per_h = float(wg["meters_per_cell"]) * float(wg["height"])
@@ -351,8 +355,19 @@ def attach_terrain_from_meta(runtime: Any, grid: Any, meta: dict[str, Any] | Non
                 f"本次不挂接高程；请在 M 图里关闭「区域加载网格」后重新建图。{DEGRADE_NOTE}"
             )
             return False
-        chosen = select_cache_set(info.get("root"), uid=str(info.get("uid") or ""),
-                                  scene=info.get("scene"), map_id=info.get("map_id"))
+        meta_uid = str(info.get("uid") or "").strip()
+        active_uid = resolve_active_cache_uid(runtime)
+        if active_uid and meta_uid and account_cache_tag(active_uid) != account_cache_tag(meta_uid):
+            runtime.log(f"[警告] 缓存高程归属与当前活跃账号不匹配，已跳过跨账号高程挂接。{DEGRADE_NOTE}")
+            return False
+        eff_uid = active_uid or meta_uid
+        chosen = select_cache_set(
+            info.get("root"),
+            uid=eff_uid,
+            scene=info.get("scene"),
+            map_id=info.get("map_id"),
+            strict_multi_account=True,
+        )
         if chosen is None:
             raise FileNotFoundError("缓存集不存在或已被清理")
         wg_obj = WorldGrid.from_meta(wg)
@@ -461,8 +476,20 @@ def try_flat_map_source[T](
         return None
     if source == "game_cache":
         try:
-            from maapetit.agent.navigation.game_cache_map import build_cache_bundle
-            bundle, world, chosen = build_cache_bundle(game_cache_root)
+            from maapetit.agent.navigation.game_cache_map import (
+                AmbiguousGameCacheAccountError,
+                build_cache_bundle,
+                resolve_active_cache_uid,
+            )
+            active_uid = resolve_active_cache_uid(runtime)
+            bundle, world, chosen = build_cache_bundle(
+                game_cache_root,
+                uid=active_uid,
+                strict_multi_account=True,
+            )
+        except AmbiguousGameCacheAccountError as exc:
+            runtime.log(f"游戏缓存 B 账号不明确：{exc}")
+            return result_cls(succeeded=False, reason="ambiguous_account_cache")
         except (OSError, ValueError) as exc:
             runtime.log(f"游戏缓存 B 读取失败：{game_cache_root or '自动探测'}（{exc}）。")
             return result_cls(succeeded=False, reason="game_cache_read_failed")
@@ -485,8 +512,17 @@ def try_flat_map_source[T](
     nav_world, nav_path = None, None
     if source == "flat_cache":
         try:
-            from maapetit.agent.navigation.game_cache_map import attach_game_cache
-            bundle, nav_world, chosen = attach_game_cache(bundle, game_cache_root)
+            from maapetit.agent.navigation.game_cache_map import (
+                attach_game_cache,
+                resolve_active_cache_uid,
+            )
+            active_uid = resolve_active_cache_uid(runtime)
+            bundle, nav_world, chosen = attach_game_cache(
+                bundle,
+                game_cache_root,
+                uid=active_uid,
+                strict_multi_account=True,
+            )
             nav_path = chosen.nav_path
             bundle.registration["map_source"] = "flat_cache"
             runtime.log(
