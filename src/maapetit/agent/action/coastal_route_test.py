@@ -46,8 +46,8 @@ from maapetit.agent.navigation.weighted_grid import WeightedTraversableGrid, Wei
 from maapetit.agent.registration import agent_action
 from ._island_flat import attach_terrain_from_meta, decode_mask_runs
 from .minimap_goto import (
-    _angle_diff_deg, _bearing_deg, _build_grid_from_game_cache, _build_in_memory_pano_cache,
-    _build_pose_config, _cell_desc, _locate_player_anchor, _render_preview_from_grid,
+    _CacheLoadFailure, _angle_diff_deg, _bearing_deg, _build_in_memory_pano_cache,
+    _build_pose_config, _cell_desc, _load_verified_island_cache, _locate_player_anchor,
     _try_build_motion_driver,
 )
 
@@ -460,54 +460,33 @@ def run_coastal_route_test(
     motion_driver: Any | None = None,
     map_session: MapViewSession | None = None,
     use_game_cache: bool = False,
+    game_cache_root: Path | str | None = None,
+    account_uid: str = "",
 ) -> CoastalRouteTestResult:
     """自动生成环岛巡海路线标注图，并以「贴海走线 + 镜头朝海」模式闭环执行巡海测试（支持零全景缓存地图直启）。"""
     store = IslandCacheStore(cache_root)
     runtime_base = store.root.parent if store.root.name == "islands" else store.root
-    cid = str(island_id or "").strip()
-    pano: Frame | None = None
-    meta: dict[str, Any] = {}
-    grid: WeightedTraversableGrid | None = None
-    obj = None
-    overrides: dict[str, Any] = {}
-    cal: dict[str, Any] = {}
-    is_cache_only = False
+    loaded = _load_verified_island_cache(
+        runtime,
+        store,
+        island_id=island_id,
+        game_cache_root=game_cache_root,
+        account_uid=account_uid,
+        use_game_cache=use_game_cache,
+        prefer_navmesh=False,
+        task_label="巡海测试",
+    )
+    if isinstance(loaded, _CacheLoadFailure):
+        return CoastalRouteTestResult(False, island_id=loaded.island_id, reason=loaded.reason)
 
-    if use_game_cache or cid == "game_cache":
-        built = _build_grid_from_game_cache(cell_px=32)
-        if built is None:
-            runtime.log("巡海测试中止：未能从本地游戏缓存（NVDB/BTID）构建地图。")
-            return CoastalRouteTestResult(False, island_id=cid or "game_cache", reason="no_game_cache")
-        pano, grid, meta, _ = built
-        cid = str(meta.get("island_id") or "game_cache")
-        is_cache_only = True
-    else:
-        if not cid:
-            cached_ids = store.list_island_ids()
-            if not cached_ids:
-                runtime.log("巡海测试中止：未找到岛屿地图缓存，请先运行一次「岛屿地图初始化」。")
-                return CoastalRouteTestResult(False, reason="no_island_cache")
-            if len(cached_ids) > 1:
-                runtime.log("巡海测试中止：找到多个岛屿地图缓存，请指定 island_id。")
-                return CoastalRouteTestResult(False, reason="ambiguous_island_cache")
-            cid = cached_ids[0]
-
-        pano = store.load_pano(cid)
-        meta = store.load_meta(cid) or {}
-        grid = store.load_grid(cid)
-        obj = store.load_objects(cid)
-        overrides = store.load_overrides(cid)
-        cal = store.load_calibration(cid)
-        if grid is None:
-            runtime.log(f"巡海测试中止：岛屿缓存「{cid}」缺少底图或导航栅格。")
-            return CoastalRouteTestResult(False, island_id=cid, reason="incomplete_cache")
-        if pano is None:
-            # 无 60 步拼接全景时，直接基于缓存地形栅格合成预览底图并启用零全景相位锁。
-            pano = _render_preview_from_grid(grid)
-            meta = dict(meta)
-            meta["map_source"] = "game_cache"
-            is_cache_only = True
-            runtime.log(f"[缓存地图模式] 岛屿「{cid}」无 60 步拼接底图，巡海任务已切换缓存地形预览 + 零全景相位锁。")
+    cid = loaded.cid
+    pano = loaded.pano
+    grid = loaded.grid
+    meta = loaded.meta
+    obj = loaded.obj
+    overrides = loaded.overrides
+    cal = loaded.cal
+    is_cache_only = loaded.is_cache_only
 
     if grid.terrain is None or "coastal_dock_runs" not in (grid.meta or {}):
         attach_terrain_from_meta(runtime, grid, meta)
@@ -873,8 +852,13 @@ class CoastalRouteTestAction(CustomAction):
         use_cache = False if raw_cache in (None, "") else str(raw_cache).strip().lower() in ("1", "true", "yes", "on")
         runtime = Runtime(context)
         return run_coastal_route_test(
-            runtime, island_id=str(params.get("island_id") or ""), clockwise=cw, laps=laps,
-            export_only=export_only, use_game_cache=use_cache,
+            runtime,
+            island_id=str(params.get("island_id") or ""),
+            clockwise=cw,
+            laps=laps,
+            export_only=export_only,
+            use_game_cache=use_cache,
+            account_uid=str(params.get("account_uid") or ""),
         ).succeeded
 
 

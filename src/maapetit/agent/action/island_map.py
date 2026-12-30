@@ -588,6 +588,7 @@ def _probe_game_cache_world(
         from maapetit.agent.navigation.game_cache import WorldGrid
         from maapetit.agent.navigation.game_cache_map import (
             account_cache_tag,
+            redact_sensitive_path_text,
             resolve_active_cache_uid,
             select_cache_set,
             world_grid_meta,
@@ -619,8 +620,12 @@ def _probe_game_cache_world(
             target_wg = inferred_wg
         world = chosen.to_world_grid(grid=target_wg, samples=4)
         wg_dict = world_grid_meta(world.grid)
+    except (TaskStopped, GameWindowClosed):
+        raise
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
-        runtime.log(f"[警告] 读取游戏缓存高程失败（{exc}），本次建图将没有高程数据。")
+        from maapetit.agent.navigation.game_cache_map import redact_sensitive_path_text
+
+        runtime.log(f"[警告] 读取游戏缓存高程失败（{redact_sensitive_path_text(exc)}），本次建图将没有高程数据。")
         return None, None
     acct_tag = account_cache_tag(chosen.uid)
     if acct_tag:

@@ -18,6 +18,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from maapetit.agent.img_types import F32Array, Frame, MaskBool
+from maapetit.agent.task_control import TaskStopped
 from .flat_map import (
     ChunkGrid, FlatMapBundle, _MAX_CHUNK_PERIOD_PX, _fit_axis_lattice,
     materialize_lattice_lines, rectify_to_square_chunks,
@@ -26,6 +27,7 @@ from .game_cache import (
     BtidLayerMask, GameCacheSet, GameCacheWorld, WorldGrid, default_game_cache_root,
     discover_game_cache,
 )
+from .models import GameWindowClosed
 
 _WORLD_CHUNK_SIZE = 16
 _DEFAULT_SCENE = 2
@@ -33,6 +35,10 @@ _SUBMERGED_WATERFALL_BED_M = -0.35
 _RIVERBANK_LIP_MAX_HEIGHT_M = 0.30
 _RIVERBANK_LIP_MIN_COVERAGE = 0.75
 _CACHE_TAG_ISLAND_RE = re.compile(r"^cache_([0-9a-f]{8})_")
+_UID_SEGMENT_RE = re.compile(r"Uid_\d+", re.IGNORECASE)
+_ABS_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:[\\/]|\\\\[^\\/\s]+[\\/]|/(?:Users|home|var|tmp|mnt|opt|root)/)[^\s'\"<>|;,)}\]]+"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +52,23 @@ class CacheWaterMasks:
 
 class AmbiguousGameCacheAccountError(ValueError):
     """本地存在多个游戏账号缓存目录且未能确定当前活跃账号 UID 时抛出（消息严禁包含原始 UID）。"""
+
+
+def redact_sensitive_path_text(value: object) -> str:
+    """对日志或报错中的本地绝对路径与 `Uid_<digits>` 目录脱敏，避免泄露本机路径或原始账号 UID。"""
+    text = str(value or "")
+    if not text:
+        return ""
+
+    def _mask_abs(match: re.Match[str]) -> str:
+        raw = match.group(0).rstrip("\\/")
+        parts = [p for p in re.split(r"[\\/]+", raw) if p]
+        tail = parts[-1] if parts else ""
+        tail = _UID_SEGMENT_RE.sub("Uid_<redacted>", tail)
+        return f"<path>/{tail}" if tail else "<path>"
+
+    masked = _ABS_PATH_RE.sub(_mask_abs, text)
+    return _UID_SEGMENT_RE.sub("Uid_<redacted>", masked)
 
 
 def _normalize_uid_digits(raw: object) -> str:
@@ -119,6 +142,8 @@ def check_existing_cache_account(
             distinct_uids = {s.uid for s in sets if s.uid and s.nav_path is not None and s.btid_paths}
             if len(distinct_uids) > 1:
                 return "ambiguous_account_cache"
+        except (TaskStopped, GameWindowClosed):
+            raise
         except Exception:
             pass
         return "ok"
@@ -131,6 +156,8 @@ def check_existing_cache_account(
             distinct_uids = {s.uid for s in sets if s.uid and s.nav_path is not None and s.btid_paths}
             if len(distinct_uids) > 1:
                 return "ambiguous_account_cache"
+        except (TaskStopped, GameWindowClosed):
+            raise
         except Exception:
             pass
     return "ok"
@@ -144,11 +171,13 @@ def resolve_active_cache_uid(
 ) -> str:
     """按「显式参数 -> 实时右下角 HUD OCR -> account_state.json 当前账号」解析当前活跃账号 UID。
 
-    绝不向日志输出原始 UID；若无可用来源则返回空字符串。
+    绝不向日志输出原始 UID；若无可用来源则返回空字符串；控制流停止异常（`TaskStopped`）显式向上传播。
     """
     direct = _normalize_uid_digits(explicit_uid)
     if direct:
         return direct
+    if runtime is not None and bool(getattr(runtime, "stopped", False)):
+        raise TaskStopped("stopped")
     if runtime is not None and callable(getattr(runtime, "ocr", None)) and callable(getattr(runtime, "capture", None)):
         try:
             from maapetit.agent.stats_accounts import detect_account_key
@@ -157,6 +186,8 @@ def resolve_active_cache_uid(
             uid_ocr = _normalize_uid_digits(detected)
             if uid_ocr:
                 return uid_ocr
+        except (TaskStopped, GameWindowClosed):
+            raise
         except Exception:
             pass
     try:
@@ -166,6 +197,8 @@ def resolve_active_cache_uid(
         uid_state = _normalize_uid_digits(state.get("current_uid"))
         if uid_state:
             return uid_state
+    except (TaskStopped, GameWindowClosed):
+        raise
     except Exception:
         pass
     return ""
@@ -506,7 +539,9 @@ def attach_game_cache(
         strict_multi_account=strict_multi_account,
     )
     if chosen is None:
-        raise FileNotFoundError(f"未找到可用的 BTID/NVDB 缓存：{root or default_game_cache_root()}")
+        raise FileNotFoundError(
+            f"未找到可用的 BTID/NVDB 缓存：{redact_sensitive_path_text(root or default_game_cache_root())}"
+        )
     world = chosen.to_world_grid(grid=grid, samples=1)
     expected_x = world.grid.width // _WORLD_CHUNK_SIZE
     expected_y = world.grid.height // _WORLD_CHUNK_SIZE
@@ -587,7 +622,9 @@ def build_cache_bundle(
         strict_multi_account=strict_multi_account,
     )
     if chosen is None:
-        raise FileNotFoundError(f"未找到可用的 BTID/NVDB 缓存：{root or default_game_cache_root()}")
+        raise FileNotFoundError(
+            f"未找到可用的 BTID/NVDB 缓存：{redact_sensitive_path_text(root or default_game_cache_root())}"
+        )
     world = chosen.to_world_grid(grid=grid, samples=max(1, int(nav_samples)))
     px = max(1, int(cell_px))
     height, width = world.grid.height * px, world.grid.width * px
@@ -670,5 +707,6 @@ __all__ = [
     "align_chunk_grid_to_world", "attach_game_cache", "build_cache_bundle",
     "check_existing_cache_account", "compute_btid_inland_water_mask",
     "extract_cache_account_tag", "flat_cell_to_world", "make_cache_island_id",
-    "resolve_active_cache_uid", "select_cache_set", "world_grid_meta",
+    "redact_sensitive_path_text", "resolve_active_cache_uid", "select_cache_set",
+    "world_grid_meta",
 ]

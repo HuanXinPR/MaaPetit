@@ -452,6 +452,217 @@ class TestGameCacheMap(unittest.TestCase):
             self.assertTrue(flat_ok.succeeded)
             self.assertEqual(seen_build_uids, [uid_new])
 
+            # 11. 巡海纯缓存与已有缓存入口（coastal_route_test.py）共用多账号归属校验（项 4）
+            from maapetit.agent.action.coastal_route_test import run_coastal_route_test
+
+            logs.clear()
+            with patch("maapetit.agent.action.minimap_goto.resolve_active_cache_uid", return_value=""), patch(
+                "maapetit.agent.navigation.game_cache_map.discover_game_cache", return_value=[cs_old, cs_new]
+            ):
+                coast_amb = run_coastal_route_test(
+                    fake_rt,
+                    export_only=True,
+                    cache_root=root / "islands",
+                    game_cache_root=root,
+                    use_game_cache=True,
+                )
+            self.assertFalse(coast_amb.succeeded)
+            self.assertEqual(coast_amb.reason, "ambiguous_account_cache")
+            self.assertTrue(all(uid_old not in m and uid_new not in m for m in logs))
+
+            logs.clear()
+            coast_mis = run_coastal_route_test(
+                fake_rt,
+                island_id=old_store_id,
+                export_only=True,
+                cache_root=root / "islands",
+                game_cache_root=root,
+                account_uid=uid_new,
+                use_game_cache=False,
+            )
+            self.assertFalse(coast_mis.succeeded)
+            self.assertEqual(coast_mis.reason, "account_cache_mismatch")
+            self.assertTrue(all(uid_old not in m and uid_new not in m for m in logs))
+
+            # 12. 双账号相同地形实际落盘与重载隔离回归（项 5）：图像完全一致时也不得覆盖账号隔离 ID、校准或覆写
+            from maapetit.agent.action._island_flat import run_flat_map_import
+            from maapetit.agent.navigation.game_cache_map import redact_sensitive_path_text
+            from maapetit.agent.navigation.island_cache import IslandCacheStore as _Store
+            from maapetit.agent.task_control import TaskStopped
+
+            iso_store = _Store(root / "isolated_islands")
+            identical_img = np.full((144, 208, 3), (95, 145, 95), dtype=np.uint8)
+            identical_img[20:120, 30:170] = (140, 175, 120)
+
+            def _make_acct_bundle(uid_val: str) -> FlatMapBundle:
+                tag = account_cache_tag(uid_val)
+                cid_val = make_cache_island_id("2_10000031", uid_val)
+                b = _bundle()
+                b.image[:] = identical_img
+                b.registration.update(
+                    {
+                        "map_source": "game_cache",
+                        "island_id": cid_val,
+                        "account_tag": tag,
+                        "world_grid": {"width": 208, "height": 144, "meters_per_cell": 0.6, "uid": uid_val, "account_tag": tag},
+                        "game_cache": {"root": str(root), "uid": uid_val, "account_tag": tag, "scene": 2, "map_id": 10000031},
+                    }
+                )
+                return b
+
+            def _save_to_store(st_obj, iid, clean_pano, center_rect, meta_d, grid_o, obj_res, ovs, *, calibration=None, export_diagnostic=False):
+                st_obj.save_pano(iid, clean_pano)
+                st_obj.save_center_thumb(iid, center_rect)
+                st_obj.save_meta(iid, meta_d)
+                st_obj.save_grid(iid, grid_o)
+                st_obj.save_objects(iid, obj_res)
+                st_obj.save_overrides(iid, ovs)
+                if calibration is not None:
+                    st_obj.save_calibration(iid, calibration)
+                return ""
+
+            @dataclass(frozen=True)
+            class _ImpRes:
+                succeeded: bool
+                island_id: str = ""
+                planet_name: str = ""
+                trees: int = 0
+                fruit: int = 0
+                plain: int = 0
+                buildings: int = 0
+                updated: bool = False
+                diag: str = ""
+                reason: str = ""
+
+            imp_a = run_flat_map_import(
+                fake_rt,
+                store=iso_store,
+                detector=SimpleNamespace(),
+                bundle=_make_acct_bundle(uid_old),
+                planet_name="home",
+                resolution_px=16,
+                export_diagnostic=False,
+                refresh_approach=lambda o, _g: o,
+                save_artifacts=_save_to_store,
+                result_cls=_ImpRes,
+                detect_objects=False,
+            )
+            imp_b = run_flat_map_import(
+                fake_rt,
+                store=iso_store,
+                detector=SimpleNamespace(),
+                bundle=_make_acct_bundle(uid_new),
+                planet_name="home",
+                resolution_px=16,
+                export_diagnostic=False,
+                refresh_approach=lambda o, _g: o,
+                save_artifacts=_save_to_store,
+                result_cls=_ImpRes,
+                detect_objects=False,
+            )
+            self.assertTrue(imp_a.succeeded and imp_b.succeeded)
+            self.assertEqual(imp_a.island_id, cid_old)
+            self.assertEqual(imp_b.island_id, cid_new)
+            self.assertNotEqual(imp_a.island_id, imp_b.island_id)
+
+            # 修改账号 A 的校准与覆写并重载账号 B：确认两账号彻底隔离，互不污染
+            cal_a = iso_store.load_calibration(cid_old)
+            cal_a["v_walk_px_s"] = 123.45
+            iso_store.save_calibration(cid_old, cal_a)
+            ov_a = iso_store.load_overrides(cid_old)
+            ov_a["excluded_ids"] = ["tree_only_in_a"]
+            iso_store.save_overrides(cid_old, ov_a)
+
+            imp_b_reload = run_flat_map_import(
+                fake_rt,
+                store=iso_store,
+                detector=SimpleNamespace(),
+                bundle=_make_acct_bundle(uid_new),
+                planet_name="home",
+                resolution_px=16,
+                export_diagnostic=False,
+                refresh_approach=lambda o, _g: o,
+                save_artifacts=_save_to_store,
+                result_cls=_ImpRes,
+                detect_objects=False,
+            )
+            self.assertEqual(imp_b_reload.island_id, cid_new)
+            self.assertNotEqual(iso_store.load_calibration(cid_new).get("v_walk_px_s"), 123.45)
+            self.assertEqual(iso_store.load_overrides(cid_new).get("excluded_ids"), [])
+            # 同账号 A 重载则保留 A 自己的校准与覆写
+            imp_a_reload = run_flat_map_import(
+                fake_rt,
+                store=iso_store,
+                detector=SimpleNamespace(),
+                bundle=_make_acct_bundle(uid_old),
+                planet_name="home",
+                resolution_px=16,
+                export_diagnostic=False,
+                refresh_approach=lambda o, _g: o,
+                save_artifacts=_save_to_store,
+                result_cls=_ImpRes,
+                detect_objects=False,
+            )
+            self.assertEqual(imp_a_reload.island_id, cid_old)
+            self.assertEqual(iso_store.load_calibration(cid_old).get("v_walk_px_s"), 123.45)
+            self.assertEqual(iso_store.load_overrides(cid_old).get("excluded_ids"), ["tree_only_in_a"])
+
+            # 13. TaskStopped 传播与文件错误路径脱敏回归（项 6）
+            stop_rt = SimpleNamespace(
+                stopped=False,
+                ocr=lambda **_kw: [],
+                capture=lambda: np.zeros((720, 1280, 3), dtype=np.uint8),
+            )
+            with patch("maapetit.agent.stats_accounts.detect_account_key", side_effect=TaskStopped("stopped")):
+                with self.assertRaises(TaskStopped):
+                    resolve_active_cache_uid(stop_rt)
+            with patch("maapetit.agent.account_state.load_account_state", side_effect=TaskStopped("stopped")):
+                with self.assertRaises(TaskStopped):
+                    resolve_active_cache_uid(None)
+
+            from maapetit.agent.navigation.game_cache_map import check_existing_cache_account
+
+            with patch("maapetit.agent.navigation.game_cache_map.discover_game_cache", side_effect=TaskStopped("stopped")):
+                with self.assertRaises(TaskStopped):
+                    check_existing_cache_account(
+                        {"game_cache": {"root": str(root), "uid": uid_old}},
+                        island_id=old_store_id,
+                        active_uid="",
+                    )
+
+            leaked_err = (
+                f"[Errno 2] No such file or directory: "
+                f"'C:\\Users\\alice\\AppData\\LocalLow\\Studio\\Navmesh\\Uid_{uid_old}\\navmesh_2_10000031_1.nav'"
+            )
+            sanitized = redact_sensitive_path_text(leaked_err)
+            self.assertNotIn(uid_old, sanitized)
+            self.assertNotIn("alice", sanitized)
+            self.assertIn("navmesh_2_10000031_1.nav", sanitized)
+
+            # 核实 _island_flat 读取异常日志中不泄露原始 UID 目录
+            logs.clear()
+            with patch(
+                "maapetit.agent.navigation.game_cache_map.build_cache_bundle",
+                side_effect=OSError(leaked_err),
+            ):
+                flat_err = try_flat_map_source(
+                    fake_rt,
+                    store=store,
+                    detector=SimpleNamespace(),
+                    map_source="game_cache",
+                    flat_map_dir=None,
+                    resolution_px=16,
+                    export_diagnostic=False,
+                    refresh_approach=lambda *_a, **_kw: None,
+                    save_artifacts=lambda *_a, **_kw: "",
+                    result_cls=_FlatRes,
+                    game_cache_root=f"C:\\Users\\alice\\LocalLow\\Uid_{uid_old}",
+                )
+            self.assertIsNotNone(flat_err)
+            assert flat_err is not None
+            self.assertFalse(flat_err.succeeded)
+            self.assertTrue(all(uid_old not in m and "alice" not in m for m in logs))
+
 
 if __name__ == "__main__":
     unittest.main()
