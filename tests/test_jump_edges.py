@@ -214,6 +214,117 @@ class JumpEdgeTests(unittest.TestCase):
         for a_c, b_c in zip(wp_cells, wp_cells[1:]):
             self.assertTrue(_has_flat_los(grid, a_c, b_c, blocked_diag))
 
+    def test_terrain_jump_expansion_rechecks_dynamic_barrier_landing_walkability(self) -> None:
+        """动态封墙将跳边落点标为 inf 后，weighted_astar_plan 不得展开落到不可走格的跳边。"""
+        from maapetit.agent.navigation.air_wall import BarrierKind, DynamicBarrierSegment, stamp_barriers_onto_grid
+        from maapetit.agent.navigation.game_cache import WorldGrid
+
+        grid, height = _two_level_grid(0.6, gh=9, gw=16)
+        _attach(grid, height)
+        wg = WorldGrid(gx_min=0, gz_min=0, width=16, height=9, meters_per_cell=0.6)
+        # 在整条 x=8（台阶高侧落点列）贴一道横向空气墙，把整列落点都封为 inf
+        wall_xz = wg.continuous_cell_to_world(8.5, 4.5)
+        wall = DynamicBarrierSegment(
+            center_xz=wall_xz,
+            normal_xz=(1.0, 0.0),
+            tangent_xz=(0.0, 1.0),
+            half_width_m=6.0,
+            thickness_m=0.6,
+            kind=BarrierKind.CONFIRMED_AIR_WALL,
+            hits=2,
+        )
+        stamped = stamp_barriers_onto_grid(grid, wg, (wall,), margin_m=0.15)
+        # 确认落点列已被封为 inf
+        self.assertTrue(bool(np.all(~np.isfinite(stamped.cost[:, 8]))))
+        p_blocked = weighted_astar_plan(stamped, (2.5, 4.5), (13.5, 4.5), simplify=False)
+        self.assertFalse(p_blocked.reachable)
+
+        # 仅封中路 (8, 4) 单个落点格：必须绕行邻行台阶，绝不落到被封格 (8, 4)
+        p_mid_xz = wg.continuous_cell_to_world(8.5, 4.5)
+        small_wall = DynamicBarrierSegment(
+            center_xz=p_mid_xz,
+            normal_xz=(1.0, 0.0),
+            tangent_xz=(0.0, 1.0),
+            half_width_m=0.25,
+            thickness_m=0.25,
+            kind=BarrierKind.POINT_OBSTACLE,
+            hits=1,
+        )
+        stamped_mid = stamp_barriers_onto_grid(grid, wg, (small_wall,), margin_m=0.05)
+        self.assertFalse(bool(np.isfinite(stamped_mid.cost[4, 8])))
+        p_detour = weighted_astar_plan(stamped_mid, (2.5, 4.5), (13.5, 4.5), simplify=False)
+        self.assertTrue(p_detour.reachable)
+        detour_cells = [stamped_mid.world_to_cell(w.x, w.y) for w in p_detour.waypoints]
+        self.assertNotIn((8, 4), detour_cells)
+
+    def test_legacy_grid_and_jump_edge_cache_auto_rebuild_on_rules_version_upgrade(self) -> None:
+        """旧版 grid.npz 与 jump_edges.npz 缺规则版本（仅含上跳无单层下跳）加载时须自动重建新版跳边。"""
+        import tempfile
+        from pathlib import Path
+        from maapetit.agent.navigation.jump_edges import (
+            JUMP_RULES_VERSION,
+            WorldJumpEdges,
+            load_or_build_jump_edges,
+        )
+
+        grid, height = _two_level_grid(0.6, gh=9, gw=16)
+        _attach(grid, height)
+        assert grid.terrain is not None and grid.terrain.jumps is not None
+        # 先验证正常 v2 缓存可上可下
+        self.assertGreater(grid.terrain.jumps.kinds.get("down", 0), 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            npz_path = Path(tmp) / "legacy_grid.npz"
+            grid.save(npz_path)
+            # 改写为旧版 v1 格式：删去 jump_rules_version 并移除全部下跳边（仅留上跳边）
+            with np.load(npz_path, allow_pickle=False) as raw:
+                payload = {k: raw[k] for k in raw.files if k != "jump_rules_version"}
+            keep_up = payload["jump_kind"] == 0
+            for k in ("jump_u", "jump_v", "jump_cost", "jump_kind"):
+                payload[k] = payload[k][keep_up]
+            np.savez_compressed(npz_path, **payload)
+
+            reloaded = WeightedTraversableGrid.load(npz_path)
+            self.assertIsNotNone(reloaded.terrain)
+            assert reloaded.terrain is not None
+            self.assertEqual(reloaded.terrain.rules_version, JUMP_RULES_VERSION)
+            self.assertIsNotNone(reloaded.terrain.jumps)
+            assert reloaded.terrain.jumps is not None
+            self.assertGreater(reloaded.terrain.jumps.kinds.get("down", 0), 0)
+            # 升级后高台 (13.5, 4.5) 必须能成功规划路径下跳回平地 (2.5, 4.5)
+            p_down = weighted_astar_plan(reloaded, (13.5, 4.5), (2.5, 4.5), simplify=False)
+            self.assertTrue(p_down.reachable)
+
+            # 独立 jump_edges.npz 若使用旧版无 jv2: 前缀的 key，load_or_build_jump_edges 必须自动失效重建
+            je_path = Path(tmp) / "jump_edges.npz"
+            old_key = "legacy_nav:100:200"
+            np.savez_compressed(
+                je_path,
+                key=np.frombuffer(old_key.encode("utf-8"), dtype=np.uint8),
+                u=np.asarray([1], dtype=np.int32),
+                v=np.asarray([2], dtype=np.int32),
+                kind=np.asarray([0], dtype=np.int8),
+                dh=np.asarray([0.6], dtype=np.float32),
+            )
+            rebuilt_calls = [0]
+
+            def _builder() -> WorldJumpEdges:
+                rebuilt_calls[0] += 1
+                return WorldJumpEdges(
+                    u=np.asarray([1, 2], dtype=np.int32),
+                    v=np.asarray([2, 1], dtype=np.int32),
+                    kind=np.asarray([0, 1], dtype=np.int8),
+                    dh=np.asarray([0.6, -0.6], dtype=np.float32),
+                )
+
+            upgraded = load_or_build_jump_edges(je_path, old_key, _builder)
+            self.assertEqual(rebuilt_calls[0], 1)
+            self.assertEqual(len(upgraded), 2)
+            # 再次按同一 key 加载命中新版缓存，不再重复构建
+            cached_again = load_or_build_jump_edges(je_path, old_key, _builder)
+            self.assertEqual(rebuilt_calls[0], 1)
+            self.assertEqual(len(cached_again), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

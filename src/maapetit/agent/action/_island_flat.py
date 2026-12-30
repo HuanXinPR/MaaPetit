@@ -20,7 +20,7 @@ from maapetit.agent.navigation.game_cache_map import extract_cache_account_tag, 
 from maapetit.agent.navigation.island_cache import (
     IslandCacheStore, default_calibration, default_overrides,
 )
-from maapetit.agent.navigation.jump_edges import DEGRADE_NOTE, build_grid_terrain, resample_height
+from maapetit.agent.navigation.jump_edges import DEGRADE_NOTE, JUMP_RULES_VERSION, build_grid_terrain, resample_height
 from maapetit.agent.navigation.map_objects import MapObjectDetector, MapObjectResult
 from maapetit.agent.navigation.map_rectify import build_island_id, compute_center_dhash, match_existing_island_id
 from maapetit.agent.navigation.models import GameWindowClosed
@@ -304,11 +304,11 @@ def attach_terrain(
     walkable = np.isfinite(grid.cost)
     walk_crc = zlib.crc32(np.packbits(np.ascontiguousarray(walkable).reshape(-1)).tobytes()) & 0xFFFFFFFF
     cell_m = float(cell_meters)
-    key = f"{getattr(world, 'prefix', '')}:{grid.shape}:{cell_m:.4f}:{walk_crc:08x}"
+    key = f"jv{JUMP_RULES_VERSION}:{getattr(world, 'prefix', '')}:{grid.shape}:{cell_m:.4f}:{walk_crc:08x}"
     if nav_path is not None:
         try:
             st = Path(nav_path).stat()
-            key = f"{nav_path}:{int(st.st_mtime)}:{st.st_size}:{grid.shape}:{cell_m:.4f}:{walk_crc:08x}"
+            key = f"jv{JUMP_RULES_VERSION}:{nav_path}:{int(st.st_mtime)}:{st.st_size}:{grid.shape}:{cell_m:.4f}:{walk_crc:08x}"
         except OSError:
             pass
     try:

@@ -1477,6 +1477,7 @@ def _record_blocked_edge(
     *,
     require_repeat: bool,
     contact_px: tuple[float, float] | None = None,
+    preserve_full_edge: bool = False,
 ) -> tuple[tuple[int, int], tuple[int, int], bool]:
     """将连续受阻或不可跳的边同步封入 2.5D 栅格边集与 3D NavMesh 多边形边集。"""
     u_cell = ctx.grid.world_to_cell(u_px[0], u_px[1])
@@ -1484,10 +1485,18 @@ def _record_blocked_edge(
     if u_cell == v_cell:
         return (u_cell, v_cell, False)
     is_multi_hop = max(abs(v_cell[0] - u_cell[0]), abs(v_cell[1] - u_cell[1])) > 1
+    gw_grid = ctx.grid.shape[1]
+    jumps_tbl = ctx.grid.terrain.jumps if ctx.grid.terrain is not None else None
+    is_terrain_jump_edge = bool(
+        jumps_tbl is not None
+        and (u_cell[1] * gw_grid + u_cell[0], v_cell[1] * gw_grid + v_cell[0]) in jumps_tbl.edges
+    )
     eff_u_px, eff_v_px = u_px, v_px
     eff_u_cell, eff_v_cell = u_cell, v_cell
-    if is_multi_hop:
-        # 抽稀后的多格直弦不能以首尾远距格对写入 1-hop A* 封边集：改为封禁当前接触位置沿前进方向的紧邻 1-hop 边。
+    shorten_to_1hop = is_multi_hop and (not preserve_full_edge) and (not is_terrain_jump_edge)
+    if shorten_to_1hop:
+        # 抽稀后的多格平地直弦不能以首尾远距格对写入 1-hop A* 封边集：改为封禁当前接触位置沿前进方向的紧邻 1-hop 边；
+        # 真实地形跳边（默认 16px 世界格 / 6px 导航格下可跨 2–3 导航格）必须完整保留 (u_cell, v_cell)。
         base_px = contact_px if contact_px is not None else (float(ctx.pose.x), float(ctx.pose.y))
         base_cell = ctx.grid.world_to_cell(base_px[0], base_px[1])
         dx = float(v_px[0]) - float(base_px[0])
@@ -1526,7 +1535,7 @@ def _record_blocked_edge(
             v_z_hint = _sample_cell_height_hint(ctx.grid, eff_v_cell)
             pv = ctx.coord_mapper.cell_to_world_xy(*ctx.coord_mapper.pano_to_cell(eff_v_px[0], eff_v_px[1]))
             loc_v = ctx.nav_graph.locate_point(pv[0], pv[1], y_hint=v_z_hint, max_snap_m=2.0)
-            if is_multi_hop and (loc_v is None or loc_v[0] == loc_u[0]):
+            if shorten_to_1hop and (loc_v is None or loc_v[0] == loc_u[0]):
                 seg_dx = float(v_px[0]) - float(eff_u_px[0])
                 seg_dy = float(v_px[1]) - float(eff_u_px[1])
                 seg_len = max(1e-6, math.hypot(seg_dx, seg_dy))
@@ -2365,7 +2374,14 @@ def _execute_planned_step_jump_phase(
     else:
         if ctx.runtime.stopped:
             return None
-        u_j, v_j, _ = _record_blocked_edge(ctx, st, (prev_wp.x, prev_wp.y), (jump_wp.x, jump_wp.y), require_repeat=False)
+        u_j, v_j, _ = _record_blocked_edge(
+            ctx,
+            st,
+            (prev_wp.x, prev_wp.y),
+            (jump_wp.x, jump_wp.y),
+            require_repeat=False,
+            preserve_full_edge=True,
+        )
         fail_tag = "受阻早退且无跳跃键" if outcome.aborted_blocked else "超时未检出跳跃键"
         ctx.runtime.log(f"[跨阶失败] 逼近台阶{fail_tag}，已封禁不可跳边 {u_j}→{v_j} 并触发 M 图重定位重规划。")
         anc_jf = _locate_player_anchor(

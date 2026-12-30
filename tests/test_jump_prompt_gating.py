@@ -749,3 +749,177 @@ def test_real_weighted_astar_step_up_down_blocking_and_detour_in_minimap_goto(
     assert res_dn.succeeded
     assert attempts_dn == [(8, 7)]
     assert spaces_dn == 1
+
+
+def test_real_non_1to1_16px_world_6px_nav_multi_cell_jump_blocking_and_detour(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """回归（第5轮项1）：默认 16px 世界格 / 6px 导航格下，真实地形跳边跨 2-3 个导航格，失败封边必须完整保留并成功绕行。"""
+    import maapetit.agent.action.minimap_goto as mg_mod
+    from maapetit.agent.navigation.jump_edges import build_grid_terrain
+
+    world_h, world_w, world_cell_px, nav_res_px = 14, 18, 16, 6
+    pano_h, pano_w = world_h * world_cell_px, world_w * world_cell_px  # 224 x 288
+    gh, gw = pano_h // nav_res_px, pano_w // nav_res_px  # 37 x 48
+    cell_m_nav = 0.6 * (float(nav_res_px) / float(world_cell_px))  # 0.225 m/nav-cell
+
+    # 世界格 x < 9 为平地 0.0m，x >= 9 为高台 +0.6m
+    nav_h = np.zeros((world_h, world_w), dtype=np.float32)
+    nav_h[:, 9:] = 0.60
+    cost = np.ones((gh, gw), dtype=np.float32)
+    terrain = build_grid_terrain(
+        nav_h,
+        walkable=np.ones((gh, gw), dtype=bool),
+        grid_shape=(gh, gw),
+        cell_meters=cell_m_nav,
+    )
+    assert terrain is not None and terrain.jumps is not None and terrain.jumps.count > 0
+    # 确认在 16/6 尺度下确实存在跨越 >= 2 个导航格的真实地形跳边
+    multi_cell_jumps = [
+        (u, v)
+        for (u, v) in terrain.jumps.edges
+        if max(abs((v % gw) - (u % gw)), abs((v // gw) - (u // gw))) >= 2
+    ]
+    assert multi_cell_jumps, "expected multi-cell jump edges under 16px world / 6px nav resolution"
+
+    grid = WeightedTraversableGrid(
+        cost=cost,
+        jump_mask=np.zeros((gh, gw), dtype=np.uint8),
+        terrain_code=np.full((gh, gw), TERRAIN_FLAT, dtype=np.uint8),
+        resolution_px=nav_res_px,
+        pano_w=pano_w,
+        pano_h=pano_h,
+        terrain=terrain,
+    )
+    cache_root = tmp_path / "cache_16_6"
+    store = IslandCacheStore(cache_root / "islands")
+    island_id = "non_1to1_step_island"
+    store.save_pano(island_id, np.full((pano_h, pano_w, 3), (105, 150, 105), dtype=np.uint8))
+    store.save_meta(
+        island_id,
+        {
+            "island_id": island_id,
+            "planet_name": "非等比台阶测试星",
+            "flat_rectified": True,
+            "pano_w": pano_w,
+            "pano_h": pano_h,
+            "world_cell_px": float(world_cell_px),
+            "tile_px": float(world_cell_px),
+            "grid_resolution_px": nav_res_px,
+            "world_grid": {"gx_min": 320, "gz_min": 128, "width": world_w, "height": world_h, "meters_per_cell": 0.6},
+        },
+    )
+    store.save_grid(island_id, grid)
+    store.save_objects(island_id, MapObjectResult())
+
+    start_px = (5.5 * world_cell_px, 7.5 * world_cell_px)
+    goal_px = (13.5 * world_cell_px, 7.5 * world_cell_px)
+    cur_xy = [float(start_px[0]), float(start_px[1])]
+    clock_t = [0.0]
+    px_per_m = float(world_cell_px) / 0.6
+    failed_first_edge: list[tuple[tuple[int, int], tuple[int, int]]] = []
+    attempted_edges: list[tuple[tuple[int, int], tuple[int, int]]] = []
+
+    class _Adapter:
+        bindings = {"jump": "space"}
+
+        def _down(self, _k: object) -> None:
+            pass
+
+        def _up(self, _k: object) -> None:
+            pass
+
+    class _Drv:
+        adapter = _Adapter()
+        sprint_controller = SimpleNamespace(is_active=lambda _f: False)
+
+        def move(self, _f: float, _s: float) -> None:
+            pass
+
+        def turn(self, _dx: int, _dy: int = 0) -> None:
+            pass
+
+        def set_sprint(self, _w: bool, **_: object) -> None:
+            pass
+
+        def release_all(self) -> None:
+            pass
+
+    fake_frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    rt = SimpleNamespace(
+        stopped=False,
+        log=lambda *a, **kw: None,
+        sleep=lambda s: clock_t.__setitem__(0, clock_t[0] + max(0.02, float(s))),
+        capture=lambda: fake_frame,
+    )
+    monkeypatch.setattr(mg_mod, "pitch_to_top_down", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        mg_mod,
+        "_locate_player_anchor",
+        lambda *a, **kw: SimpleNamespace(x=cur_xy[0], y=cur_xy[1], yaw_deg=0.0, yaw_known=True, confidence=0.95),
+    )
+
+    def _sim_chord(_rt, _drv, *, rel_yaw_deg: float, distance_m: float, **_kw) -> mg_mod._ChordExecOutcome:
+        rad = float(np.deg2rad(rel_yaw_deg))
+        cur_xy[0] += float(np.sin(rad)) * distance_m * px_per_m
+        cur_xy[1] += -float(np.cos(rad)) * distance_m * px_per_m
+        clock_t[0] += max(0.08, distance_m / 2.95)
+        return mg_mod._ChordExecOutcome(
+            executed_m=distance_m,
+            effective_move_s=distance_m / 2.95,
+            elapsed_s=max(0.08, distance_m / 2.95),
+            motion_verified=True,
+        )
+
+    monkeypatch.setattr(mg_mod, "_execute_modulated_chord", _sim_chord)
+
+    orig_jump = mg_mod._execute_planned_step_jump_phase
+    orig_rec = mg_mod._record_blocked_edge
+
+    def _spy_rec(ctx, st, u_px, v_px, **kw):
+        out = orig_rec(ctx, st, u_px, v_px, **kw)
+        failed_first_edge.append((out[0], out[1]))
+        return out
+
+    monkeypatch.setattr(mg_mod, "_record_blocked_edge", _spy_rec)
+
+    def _wrap_jump(ctx, st, **kw):
+        wps = st.cur_path.waypoints
+        j_idx = kw["lookahead_jump_idx"]
+        u_c = grid.world_to_cell(wps[j_idx - 1].x, wps[j_idx - 1].y)
+        v_c = grid.world_to_cell(wps[j_idx].x, wps[j_idx].y)
+        attempted_edges.append((u_c, v_c))
+        cur_xy[0], cur_xy[1] = float(ctx.pose.x), float(ctx.pose.y)
+        out = orig_jump(ctx, st, **kw)
+        cur_xy[0], cur_xy[1] = float(ctx.pose.x), float(ctx.pose.y)
+        return out
+
+    monkeypatch.setattr(mg_mod, "_execute_planned_step_jump_phase", _wrap_jump)
+    # 首次尝试的真实多格跳边模拟无跳跃键失败，后续绕行邻行台阶放行
+    monkeypatch.setattr(
+        mg_mod,
+        "has_jump_prompt",
+        lambda *_a, **_kw: len(attempted_edges) >= 2 and attempted_edges[-1] != attempted_edges[0],
+    )
+
+    res = run_minimap_goto(
+        rt,
+        island_id=island_id,
+        target_x=goal_px[0],
+        target_y=goal_px[1],
+        standby_sec=0.0,
+        cache_root=cache_root / "islands",
+        motion_driver=_Drv(),
+        checkpoint_density="low",
+        fixed_camera=True,
+        prefer_navmesh=False,
+        precision_final_approach=False,
+        clock_fn=lambda: clock_t[0],
+    )
+    assert res.succeeded, f"expected 16/6 multi-cell jump failure to block full edge and detour, got {res}"
+    assert failed_first_edge, "expected failed jump edge to be recorded"
+    u0, v0 = failed_first_edge[0]
+    assert max(abs(v0[0] - u0[0]), abs(v0[1] - u0[1])) >= 2, f"multi-cell jump edge was truncated: {(u0, v0)}"
+    assert (u0, v0) == attempted_edges[0]
+    assert len(attempted_edges) >= 2 and attempted_edges[1] != attempted_edges[0]
