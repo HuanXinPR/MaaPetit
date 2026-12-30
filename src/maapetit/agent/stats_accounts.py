@@ -16,7 +16,9 @@ from maapetit.agent.file_io import read_json
 from maapetit.agent.game_view import GameFrameSizeError, parse_game_frame
 from maapetit.agent.img_types import Frame, OCRHit
 from maapetit.agent.navigation.controller import desktop_captured_window
+from maapetit.agent.navigation.models import GameWindowClosed
 from maapetit.agent.runtime_paths import data_directory
+from maapetit.agent.task_control import TaskStopped
 from maapetit.agent.uid_cover import cover_shown, window_picture
 from maapetit.paths import app_root
 
@@ -239,6 +241,8 @@ def detect_account_key(
             uid = _read_uid(runtime, uncovered, min_score=min_score, root=root)
         if uid:
             return normalize_account_key(f"CN:{uid}")
+    except (TaskStopped, GameWindowClosed):
+        raise
     except Exception:
         return None
     return None

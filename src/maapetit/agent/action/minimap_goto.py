@@ -27,7 +27,11 @@ from maapetit.agent.daily.runtime import Runtime
 from maapetit.agent.jump_vision import has_jump_prompt
 from maapetit.agent.navigation._panorama_spherical import clamp_reprobe_grid
 from maapetit.agent.navigation.air_wall import AirWallAssessment, BarrierKind, DynamicAirWallTracker
-from maapetit.agent.navigation.coordinates import IslandCoordinateMapper, IslandElevationProvider
+from maapetit.agent.navigation.coordinates import (
+    IslandCoordinateMapper,
+    IslandElevationProvider,
+    resolve_world_cell_px,
+)
 from maapetit.agent.navigation.game_cache import WorldGrid
 from maapetit.agent.navigation.game_cache_map import (
     AmbiguousGameCacheAccountError,
@@ -625,7 +629,7 @@ def _try_build_motion_driver(runtime: Any) -> Any | None:
 
 def _build_pose_config(
     cal: dict[str, Any],
-    res_px: int,
+    res_px: float,
     cell_m: float,
     *,
     checkpoint_density: str = "medium",
@@ -900,7 +904,7 @@ class _GotoSession:
     nav_graph: NavMeshGraph | None
     wg: WorldGrid | None
     eff_wg: WorldGrid
-    res_px: int
+    res_px: float
     cell_m: float
     px_per_m: float
     pw: int
@@ -1214,14 +1218,20 @@ def _resolve_target_and_map(
 
     wg = WorldGrid.from_meta(meta.get("world_grid"))
     eff_wg = wg if wg is not None else WorldGrid(width=max(1, int(grid.shape[1])), height=max(1, int(grid.shape[0])))
-    res_px = int(grid.resolution_px)
+    world_cell_px = resolve_world_cell_px(
+        meta,
+        world_grid=eff_wg,
+        grid=grid,
+        pano_size=(int(pano.shape[1]), int(pano.shape[0])),
+        calibration=cal,
+    )
     if raw_px_target is not None:
         tx, ty = raw_px_target
     elif target_world_xz is not None:
         tu, tv = eff_wg.continuous_world_position(float(target_world_xz[0]), float(target_world_xz[1]))
-        tx, ty = tu * float(res_px), tv * float(res_px)
+        tx, ty = tu * float(world_cell_px), tv * float(world_cell_px)
     elif target_cell is not None:
-        tx, ty = (float(target_cell[0]) + 0.5) * float(res_px), (float(target_cell[1]) + 0.5) * float(res_px)
+        tx, ty = (float(target_cell[0]) + 0.5) * float(world_cell_px), (float(target_cell[1]) + 0.5) * float(world_cell_px)
     else:
         return MinimapGotoResult(False, island_id=cid, reason="no_target")
 
@@ -2730,7 +2740,13 @@ def run_minimap_goto(
         return prep
 
     ph, pw = prep.pano.shape[:2]
-    res_px = int(prep.grid.resolution_px)
+    res_px = resolve_world_cell_px(
+        prep.meta,
+        world_grid=prep.eff_wg,
+        grid=prep.grid,
+        pano_size=(pw, ph),
+        calibration=prep.cal,
+    )
     cell_m = float(prep.wg.meters_per_cell) if prep.wg is not None else 0.6
     px_per_m = float(res_px) / max(0.1, cell_m)
     self_name = str(prep.cal.get("self_player_name") or load_player_name(store.root) or "")

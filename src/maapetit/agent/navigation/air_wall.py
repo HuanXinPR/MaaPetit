@@ -503,20 +503,24 @@ def stamp_barriers_onto_grid(
     gh, gw = grid.shape
     new_cost = grid.cost.copy()
     mpc = max(0.1, float(world_grid.meters_per_cell))
+    sx = float(gw) / float(max(1, int(world_grid.width)))
+    sy = float(gh) / float(max(1, int(world_grid.height)))
     changed = False
     for bar in bar_list:
         reach_m = max(bar.half_width_m, bar.thickness_m * 0.5) + max(0.0, float(margin_m)) + mpc
         cu, cv = world_grid.continuous_world_position(bar.center_xz[0], bar.center_xz[1])
-        rad_cells = int(math.ceil(reach_m / mpc)) + 1
-        c0 = max(0, int(math.floor(cu)) - rad_cells)
-        c1 = min(gw - 1, int(math.floor(cu)) + rad_cells)
-        r0 = max(0, int(math.floor(cv)) - rad_cells)
-        r1 = min(gh - 1, int(math.floor(cv)) + rad_cells)
+        cu_g, cv_g = cu * sx, cv * sy
+        rad_x = int(math.ceil((reach_m / mpc) * sx)) + 1
+        rad_y = int(math.ceil((reach_m / mpc) * sy)) + 1
+        c0 = max(0, int(math.floor(cu_g)) - rad_x)
+        c1 = min(gw - 1, int(math.floor(cu_g)) + rad_x)
+        r0 = max(0, int(math.floor(cv_g)) - rad_y)
+        r1 = min(gh - 1, int(math.floor(cv_g)) + rad_y)
         for r in range(r0, r1 + 1):
             for c in range(c0, c1 + 1):
                 if not np.isfinite(new_cost[r, c]):
                     continue
-                wx, wz = world_grid.continuous_cell_to_world(c + 0.5, r + 0.5)
+                wx, wz = world_grid.continuous_cell_to_world((c + 0.5) / sx, (r + 0.5) / sy)
                 if bar.contains_point(wx, wz, margin_m=margin_m):
                     new_cost[r, c] = np.inf
                     changed = True

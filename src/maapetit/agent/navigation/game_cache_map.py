@@ -36,9 +36,13 @@ _RIVERBANK_LIP_MAX_HEIGHT_M = 0.30
 _RIVERBANK_LIP_MIN_COVERAGE = 0.75
 _CACHE_TAG_ISLAND_RE = re.compile(r"^cache_([0-9a-f]{8})_")
 _UID_SEGMENT_RE = re.compile(r"Uid_\d+", re.IGNORECASE)
-_ABS_PATH_RE = re.compile(
-    r"(?:[A-Za-z]:[\\/]|\\\\[^\\/\s]+[\\/]|/(?:Users|home|var|tmp|mnt|opt|root)/)[^\s'\"<>|;,)}\]]+"
+_QUOTED_ABS_PATH_RE = re.compile(
+    r"""(?P<q>['"])(?P<path>(?:[A-Za-z]:[\\/]|\\\\[^\\/\r\n]+[\\/]|/(?:Users|home|var|tmp|mnt|opt|root)/)[^'"<>|\r\n]+)(?P=q)"""
 )
+_UNQUOTED_ABS_PATH_RE = re.compile(
+    r"""(?:[A-Za-z]:[\\/]|\\\\[^\\/\s\r\n]+[\\/]|/(?:Users|home|var|tmp|mnt|opt|root)/)(?:[^'"<>|;,\r\n()（）\[\]{}：:]|:(?=[\\/]))+"""
+)
+_SAFE_FILE_EXT_RE = re.compile(r"\.[A-Za-z0-9]{1,8}$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,20 +58,36 @@ class AmbiguousGameCacheAccountError(ValueError):
     """本地存在多个游戏账号缓存目录且未能确定当前活跃账号 UID 时抛出（消息严禁包含原始 UID）。"""
 
 
+def _mask_single_path(raw_path: str, *, allow_trailing_prose: bool = False) -> str:
+    cleaned = raw_path.rstrip("\\/")
+    parts = [p for p in re.split(r"[\\/]+", cleaned) if p]
+    if not parts:
+        return "<path>"
+    last = parts[-1]
+    suffix = ""
+    if allow_trailing_prose and " " in last and not _SAFE_FILE_EXT_RE.search(last.strip()):
+        head, tail_rest = last.split(" ", 1)
+        last = head
+        suffix = f" {tail_rest}"
+    last = _UID_SEGMENT_RE.sub("Uid_<redacted>", last.strip())
+    return (f"<path>/{last}{suffix}" if last else f"<path>{suffix}")
+
+
 def redact_sensitive_path_text(value: object) -> str:
-    """对日志或报错中的本地绝对路径与 `Uid_<digits>` 目录脱敏，避免泄露本机路径或原始账号 UID。"""
+    """对日志或报错中的本地绝对路径（含空格与带引号路径）与 `Uid_<digits>` 目录脱敏。"""
+    if isinstance(value, Path):
+        return _mask_single_path(str(value), allow_trailing_prose=False)
     text = str(value or "")
     if not text:
         return ""
-
-    def _mask_abs(match: re.Match[str]) -> str:
-        raw = match.group(0).rstrip("\\/")
-        parts = [p for p in re.split(r"[\\/]+", raw) if p]
-        tail = parts[-1] if parts else ""
-        tail = _UID_SEGMENT_RE.sub("Uid_<redacted>", tail)
-        return f"<path>/{tail}" if tail else "<path>"
-
-    masked = _ABS_PATH_RE.sub(_mask_abs, text)
+    masked = _QUOTED_ABS_PATH_RE.sub(
+        lambda m: f"{m.group('q')}{_mask_single_path(m.group('path'), allow_trailing_prose=False)}{m.group('q')}",
+        text,
+    )
+    masked = _UNQUOTED_ABS_PATH_RE.sub(
+        lambda m: _mask_single_path(m.group(0), allow_trailing_prose=True),
+        masked,
+    )
     return _UID_SEGMENT_RE.sub("Uid_<redacted>", masked)
 
 
@@ -142,6 +162,10 @@ def check_existing_cache_account(
             distinct_uids = {s.uid for s in sets if s.uid and s.nav_path is not None and s.btid_paths}
             if len(distinct_uids) > 1:
                 return "ambiguous_account_cache"
+            if len(distinct_uids) == 1:
+                only_tag = account_cache_tag(next(iter(distinct_uids)))
+                if only_tag and only_tag != cached_tag:
+                    return "account_cache_mismatch"
         except (TaskStopped, GameWindowClosed):
             raise
         except Exception:
@@ -569,6 +593,12 @@ def attach_game_cache(
     })
     if acct_tag:
         bundle.registration["account_tag"] = acct_tag
+        old_id = str(bundle.registration.get("island_id") or "").strip()
+        if old_id:
+            old_tag = extract_cache_account_tag(None, island_id=old_id)
+            if old_tag != acct_tag:
+                # 防止旧账号导出的 FlatMapBundle 附加新账号缓存后继续复用旧账号目录。
+                bundle.registration.pop("island_id", None)
     bundle.registration["world_grid"] = meta
     bundle.registration["game_cache"] = {
         "root": str(chosen.root), "uid": chosen_uid,

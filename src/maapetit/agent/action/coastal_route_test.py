@@ -26,7 +26,11 @@ from maapetit.agent.img_types import Frame, MaskBool
 from maapetit.agent.client_config import parse_custom_param
 from maapetit.agent.daily.runtime import Runtime
 from maapetit.agent.jump_vision import has_jump_prompt
-from maapetit.agent.navigation.coordinates import IslandCoordinateMapper, IslandElevationProvider
+from maapetit.agent.navigation.coordinates import (
+    IslandCoordinateMapper,
+    IslandElevationProvider,
+    resolve_world_cell_px,
+)
 from maapetit.agent.navigation.game_cache import WorldGrid
 from maapetit.agent.navigation.island_cache import IslandCacheStore, load_player_name
 from maapetit.agent.navigation.map_session import MapViewSession
@@ -493,12 +497,14 @@ def run_coastal_route_test(
 
     planet_name = str(meta.get("planet_name") or cid)
     ph, pw = pano.shape[:2]
-    res_px = int(grid.resolution_px)
     wg = WorldGrid.from_meta(meta.get("world_grid"))
+    eff_wg = wg if wg is not None else WorldGrid(width=max(1, int(grid.shape[1])), height=max(1, int(grid.shape[0])))
+    res_px = resolve_world_cell_px(meta, world_grid=eff_wg, grid=grid, pano_size=(pw, ph), calibration=cal)
     cell_m = float(wg.meters_per_cell) if wg is not None else 0.6
     px_per_m = float(res_px) / max(0.1, cell_m)
+    nav_cell_m = cell_m * (float(grid.resolution_px) / max(1.0, float(res_px)))
 
-    plan = build_coastal_patrol_plan(grid, cell_meters=cell_m, clockwise=clockwise)
+    plan = build_coastal_patrol_plan(grid, cell_meters=nav_cell_m, clockwise=clockwise)
     if len(plan.waypoints) < 3:
         runtime.log(f"巡海测试中止：未能从岛屿「{planet_name}」提取闭合海岸巡逻路线。")
         return CoastalRouteTestResult(False, island_id=cid, reason="route_empty")
@@ -536,7 +542,6 @@ def run_coastal_route_test(
         if is_cache_only
         else _build_in_memory_pano_cache(pano, meta, store.root / "_tmp_coastal", runtime)
     )
-    eff_wg = wg if wg is not None else WorldGrid(width=max(1, int(grid.shape[1])), height=max(1, int(grid.shape[0])))
     coord_mapper = IslandCoordinateMapper(
         world_grid=eff_wg,
         cell_px=float(res_px),

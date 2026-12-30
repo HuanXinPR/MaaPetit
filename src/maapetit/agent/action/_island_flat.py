@@ -430,9 +430,11 @@ def run_flat_map_import[T](
     obj_result = refresh_approach(obj_result, grid)
     reg = bundle.registration if isinstance(bundle.registration, dict) else {}
     bundle_cache_id = str(reg.get("island_id") or "").strip()
-    acct_tag = extract_cache_account_tag(reg, island_id=bundle_cache_id)
-    if bundle_cache_id:
-        # 纯缓存 bundle 已携带账号隔离标识（如 cache_<8hex>_...），严禁被基于图像的 dHash 匹配覆盖成他账号目录。
+    reg_acct_tag = extract_cache_account_tag(reg, island_id="")
+    id_acct_tag = extract_cache_account_tag(None, island_id=bundle_cache_id)
+    acct_tag = reg_acct_tag or id_acct_tag
+    if bundle_cache_id and (not reg_acct_tag or id_acct_tag == reg_acct_tag):
+        # 纯缓存 bundle 已携带与当前账号一致的隔离标识（如 cache_<8hex>_...），严禁被基于图像的 dHash 匹配覆盖成他账号目录。
         island_id = bundle_cache_id
         existing_id: str | None = island_id if store.load_meta(island_id) is not None else None
     else:
@@ -440,7 +442,7 @@ def run_flat_map_import[T](
         if matched_id and acct_tag:
             matched_meta = store.load_meta(matched_id) or {}
             matched_tag = extract_cache_account_tag(matched_meta, island_id=matched_id)
-            if matched_tag and matched_tag != acct_tag:
+            if matched_tag != acct_tag:
                 matched_id = None
         existing_id = matched_id
         if existing_id:
@@ -457,13 +459,21 @@ def run_flat_map_import[T](
     calibration = store.load_calibration(island_id) if existing_id else default_calibration()
     calibration["meters_per_pixel"] = round(float(bundle.meters_per_pixel), 8)
     calibration["cell_meters"] = round(float(bundle.cell_meters), 6)
+    world_cell_px = (
+        float(bundle.cell_meters) / max(float(bundle.meters_per_pixel), 1e-6)
+        if (bundle.meters_per_pixel and float(bundle.meters_per_pixel) > 0.0)
+        else (float(bundle.grid.cell_width_px) if bundle.grid is not None else float(resolution_px))
+    )
     meta = dict(bundle.to_meta())
     meta.update({
         "island_id": island_id, "planet_name": planet_name,
         "center_dhash": compute_center_dhash(center_rect),
         "rectify": {"source": "flat_chunk_grid"},
         "H_rect": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-        "map_source": str(bundle.registration.get("map_source", "flat")), "grid_resolution_px": int(resolution_px),
+        "map_source": str(bundle.registration.get("map_source", "flat")),
+        "grid_resolution_px": int(resolution_px),
+        "world_cell_px": round(float(world_cell_px), 6),
+        "tile_px": round(float(world_cell_px), 6),
         "tile_count": 1, "raw_tile_count": 1, "tile_w": pw, "tile_h": ph,
         "canvas_w": pw, "canvas_h": ph, "west_x": 0.0, "east_x": float(pw),
         "north_y": 0.0, "south_y": float(ph),
