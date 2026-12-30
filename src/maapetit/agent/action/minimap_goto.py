@@ -2479,15 +2479,12 @@ def run_minimap_goto(
             wp = wps[st.wp_idx]
             prev_wp = wps[max(0, st.wp_idx - 1)]
             dist_wp = math.hypot(wp.x - pose.x, wp.y - pose.y)
-            if (
-                (skip_blocked_by_barrier and dist_wp <= max(4.0, res_px * 0.22))
-                or _pano_segment_hits_dynamic_barriers(ctx, st, (pose.x, pose.y), (wp.x, wp.y))
-            ):
+            if skip_blocked_by_barrier and dist_wp <= max(4.0, res_px * 0.22):
                 driver.release_all()
                 st.moving_continuously = False
                 if st.barrier_replan_count < 3:
                     st.barrier_replan_count += 1
-                    runtime.log("[动态防穿墙] 当前位置直连下一路点穿越动态空气墙，触发重规划绕行。")
+                    runtime.log("[动态防穿墙] 拐点处直连下一路点仍穿越动态空气墙，触发重规划绕行。")
                     st.cur_path, st.goal_xy = _plan_goto_route(ctx, st, st.tx, st.ty, "防穿墙重规划")
                     st.wp_idx = 1 if len(st.cur_path.waypoints) >= 2 else 0
                     if st.cur_path.reachable and st.cur_path.waypoints:

@@ -761,3 +761,87 @@ def test_final_approach_direct_chord_blocked_by_air_wall_replans_instead_of_cutt
     # 末段精近必须因直连穿墙而放弃直连发弦（仅初段发弦 1 次，绝不发出穿墙的第 2 次精近弦）
     assert chord_calls[0] == 1
     assert plan_n[0] >= 2
+
+
+def test_planner_output_into_executor_detours_air_wall_with_zero_barrier_crossings(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """集成回归：真实规划器输出绕墙路径直接进入 run_minimap_goto 执行器，全程零穿墙并成功抵达。"""
+    from maapetit.agent.navigation.air_wall import BarrierKind, DynamicBarrierSegment
+    from maapetit.agent.navigation.coordinates import IslandCoordinateMapper
+    from maapetit.agent.navigation.game_cache import WorldGrid
+
+    cache_root, grid = _setup_flat_island(tmp_path)
+    wg = WorldGrid(gx_min=320, gz_min=128, width=20, height=20, meters_per_cell=0.6)
+    mapper = IslandCoordinateMapper(world_grid=wg, cell_px=32.0)
+
+    start_px = grid.cell_to_world(4, 10)
+    goal_px = grid.cell_to_world(14, 10)
+    # 在起点与终点正中间横放一道宽 2.4 m 的确证空气墙（可从南北两侧安全绕行）
+    mid_xz = mapper.cell_to_world_xy(*mapper.pano_to_cell(*grid.cell_to_world(9, 10)))
+    barrier = DynamicBarrierSegment(
+        center_xz=mid_xz,
+        normal_xz=(1.0, 0.0),
+        tangent_xz=(0.0, 1.0),
+        half_width_m=1.2,
+        thickness_m=0.5,
+        kind=BarrierKind.CONFIRMED_AIR_WALL,
+        hits=2,
+    )
+
+    orig_plan = mg_mod._plan_goto_route
+
+    def _plan_with_seeded_wall(ctx, st, gx, gy, tag="路线规划"):
+        if barrier not in st.air_wall_tracker._barriers:
+            st.air_wall_tracker._barriers.append(barrier)
+        return orig_plan(ctx, st, gx, gy, tag)
+
+    monkeypatch.setattr(mg_mod, "_plan_goto_route", _plan_with_seeded_wall)
+    monkeypatch.setattr(
+        mg_mod,
+        "_locate_player_anchor",
+        lambda *a, **kw: SimpleNamespace(x=start_px[0], y=start_px[1], yaw_deg=0.0, yaw_known=True, confidence=0.95),
+    )
+    monkeypatch.setattr(mg_mod, "pitch_to_top_down", lambda *a, **kw: None)
+
+    px_per_m = 32.0 / 0.6
+    cur_pos = [start_px[0], start_px[1]]
+    executed_world_segs: list[tuple[tuple[float, float], tuple[float, float]]] = []
+
+    def _exec_and_trace(_rt, _drv, *, rel_yaw_deg: float, distance_m: float, **_kw) -> _ChordExecOutcome:
+        p0_px = (cur_pos[0], cur_pos[1])
+        rad = float(np.deg2rad(rel_yaw_deg))
+        # yaw_deg=0（正北 -y，正东 +x）
+        dx_px = float(np.sin(rad)) * distance_m * px_per_m
+        dy_px = -float(np.cos(rad)) * distance_m * px_per_m
+        p1_px = (p0_px[0] + dx_px, p0_px[1] + dy_px)
+        cur_pos[0], cur_pos[1] = p1_px
+        a_xz = mapper.cell_to_world_xy(*mapper.pano_to_cell(*p0_px))
+        b_xz = mapper.cell_to_world_xy(*mapper.pano_to_cell(*p1_px))
+        executed_world_segs.append((a_xz, b_xz))
+        return _ChordExecOutcome(executed_m=distance_m, effective_move_s=distance_m / 2.9, elapsed_s=0.4)
+
+    monkeypatch.setattr(mg_mod, "_execute_modulated_chord", _exec_and_trace)
+    fake_frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    rt = SimpleNamespace(stopped=False, log=lambda *a, **kw: None, sleep=lambda _s: None, capture=lambda: fake_frame)
+    res = run_minimap_goto(
+        rt,
+        island_id="fin_approach_island",
+        target_x=goal_px[0],
+        target_y=goal_px[1],
+        standby_sec=0.0,
+        cache_root=cache_root / "islands",
+        motion_driver=_make_driver(),
+        checkpoint_density="low",
+        fixed_camera=True,
+        prefer_navmesh=False,
+        precision_final_approach=False,
+    )
+    assert res.succeeded
+    assert res.reached_targets == 1
+    assert len(executed_world_segs) >= 2
+    for a_xz, b_xz in executed_world_segs:
+        assert not barrier.intersects_segment(a_xz, b_xz, margin_m=0.0), (
+            f"executor chord {a_xz} -> {b_xz} cut through dynamic air wall"
+        )
