@@ -40,9 +40,10 @@ _QUOTED_ABS_PATH_RE = re.compile(
     r"""(?P<q>['"])(?P<path>(?:[A-Za-z]:[\\/]|\\\\[^\\/\r\n]+[\\/]|/(?:Users|home|var|tmp|mnt|opt|root)/)[^'"<>|\r\n]+)(?P=q)"""
 )
 _UNQUOTED_ABS_PATH_RE = re.compile(
-    r"""(?:[A-Za-z]:[\\/]|\\\\[^\\/\s\r\n]+[\\/]|/(?:Users|home|var|tmp|mnt|opt|root)/)(?:[^'"<>|;,\r\n()（）\[\]{}：:]|:(?=[\\/]))+"""
+    r"""(?:[A-Za-z]:[\\/]|\\\\[^\\/\s\r\n]+[\\/]|/(?:Users|home|var|tmp|mnt|opt|root)/)(?:[^'"<>|;,\r\n（）\[\]{}：:]|:(?=[\\/]))+"""
 )
 _SAFE_FILE_EXT_RE = re.compile(r"\.[A-Za-z0-9]{1,8}$")
+_USER_HOME_PARENT_DIRS = frozenset({"users", "home"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,19 +59,46 @@ class AmbiguousGameCacheAccountError(ValueError):
     """本地存在多个游戏账号缓存目录且未能确定当前活跃账号 UID 时抛出（消息严禁包含原始 UID）。"""
 
 
+def _split_unbalanced_closing_paren(raw_path: str) -> tuple[str, str]:
+    depth = 0
+    for idx, ch in enumerate(raw_path):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            if depth > 0:
+                depth -= 1
+            else:
+                return raw_path[:idx], raw_path[idx:]
+    return raw_path, ""
+
+
 def _mask_single_path(raw_path: str, *, allow_trailing_prose: bool = False) -> str:
+    trailing_paren = ""
+    if allow_trailing_prose:
+        raw_path, trailing_paren = _split_unbalanced_closing_paren(raw_path)
     cleaned = raw_path.rstrip("\\/")
     parts = [p for p in re.split(r"[\\/]+", cleaned) if p]
     if not parts:
-        return "<path>"
+        return f"<path>{trailing_paren}"
     last = parts[-1]
+    if len(parts) >= 2 and parts[-2].strip().lower() in _USER_HOME_PARENT_DIRS:
+        return f"<path>{trailing_paren}"
     suffix = ""
-    if allow_trailing_prose and " " in last and not _SAFE_FILE_EXT_RE.search(last.strip()):
-        head, tail_rest = last.split(" ", 1)
-        last = head
-        suffix = f" {tail_rest}"
+    if allow_trailing_prose and " " in last:
+        stripped = last.strip()
+        head, tail_rest = stripped.split(" ", 1)
+        if _SAFE_FILE_EXT_RE.search(head):
+            last = head
+            suffix = f" {tail_rest}"
+        elif _SAFE_FILE_EXT_RE.search(stripped):
+            last = stripped
+        else:
+            non_ascii_idx = next((i for i, ch in enumerate(stripped) if ord(ch) > 127), -1)
+            if non_ascii_idx > 0:
+                suffix = stripped[non_ascii_idx:]
+            return f"<path>{suffix}{trailing_paren}"
     last = _UID_SEGMENT_RE.sub("Uid_<redacted>", last.strip())
-    return (f"<path>/{last}{suffix}" if last else f"<path>{suffix}")
+    return (f"<path>/{last}{suffix}{trailing_paren}" if last else f"<path>{suffix}{trailing_paren}")
 
 
 def redact_sensitive_path_text(value: object) -> str:
@@ -137,6 +165,26 @@ def extract_cache_account_tag(meta: Mapping[str, Any] | None, *, island_id: str 
     return ""
 
 
+def _discover_distinct_cache_uids(
+    probe_root: Path | str | None,
+    *,
+    fallback_default: bool,
+) -> set[str]:
+    """扫描缓存目录内的有效账号 UID 集合；若旧记录目录已失效且未显式指定根目录，则回退探测默认游戏缓存目录。"""
+    def _scan(root_path: Path | str) -> set[str]:
+        sets = discover_game_cache(root_path)
+        return {s.uid for s in sets if s.uid and s.nav_path is not None and s.btid_paths}
+
+    if probe_root is None:
+        return _scan(default_game_cache_root())
+    uids = _scan(probe_root)
+    if not uids and fallback_default:
+        default_root = default_game_cache_root()
+        if str(default_root) != str(probe_root):
+            uids = _scan(default_root)
+    return uids
+
+
 def check_existing_cache_account(
     meta: Mapping[str, Any] | None,
     *,
@@ -155,11 +203,11 @@ def check_existing_cache_account(
         if active_tag:
             return "ok" if cached_tag == active_tag else "account_cache_mismatch"
         probe_root: Path | str | None = cache_root
+        fallback_default = cache_root is None
         if probe_root is None and isinstance(gc, Mapping) and gc.get("root"):
             probe_root = str(gc.get("root"))
         try:
-            sets = discover_game_cache(default_game_cache_root() if probe_root is None else probe_root)
-            distinct_uids = {s.uid for s in sets if s.uid and s.nav_path is not None and s.btid_paths}
+            distinct_uids = _discover_distinct_cache_uids(probe_root, fallback_default=fallback_default)
             if len(distinct_uids) > 1:
                 return "ambiguous_account_cache"
             if len(distinct_uids) == 1:
@@ -173,11 +221,11 @@ def check_existing_cache_account(
         return "ok"
     if has_game_cache_ref and not active_tag:
         probe_root = cache_root
+        fallback_default = cache_root is None
         if probe_root is None and isinstance(gc, Mapping) and gc.get("root"):
             probe_root = str(gc.get("root"))
         try:
-            sets = discover_game_cache(default_game_cache_root() if probe_root is None else probe_root)
-            distinct_uids = {s.uid for s in sets if s.uid and s.nav_path is not None and s.btid_paths}
+            distinct_uids = _discover_distinct_cache_uids(probe_root, fallback_default=fallback_default)
             if len(distinct_uids) > 1:
                 return "ambiguous_account_cache"
         except (TaskStopped, GameWindowClosed):

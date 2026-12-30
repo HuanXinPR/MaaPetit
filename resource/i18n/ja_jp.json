@@ -637,7 +637,7 @@
   "option.ShopBuy_CustomLoops.input.custom_loops.pattern_msg": "1〜999 の正の整数を入力してください。",
   "option.GameDisplayProfile.case.Ultrawide": "21:9 ウルトラワイド",
   "option.PlayerPositionCalibration.label": "リアルタイム位置校正方式",
-  "option.PlayerPositionCalibration.description": "M 大マップから座標 (x, y, z) を算出する方式。標準推奨の「画像認識」は高速にキャッシュ照合します。「二線交差校正（実験的）」は最大ズームで 2 辺へスライドしてグリッド測距します（未確認時は自動で画像認識へフォールバック）。",
+  "option.PlayerPositionCalibration.description": "M 大マップから座標 (x, y, z) を算出する方式。標準の「画像認識」は高速にキャッシュ照合します。「16×16 負荷グリッド差分（高精度）」は緑の負荷グリッド切替差分と 27° 高台視差補正で高精度に測位します。「二線交差校正（実験的）」は最大ズームで 2 辺へスライドしてグリッド測距します（未確認時は自動で画像認識へフォールバック）。",
   "option.PlayerPositionCalibration.case.ImageRecognition": "画像認識",
   "option.PlayerPositionCalibration.case.AxisIntersection": "二線交差校正（実験的）",
   "option.PlayerPositionCalibration.case.GridDiff": "16×16 負荷グリッド差分（高精度）",

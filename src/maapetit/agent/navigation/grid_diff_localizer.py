@@ -26,6 +26,7 @@ from maapetit.agent.img_types import Frame
 from maapetit.agent.task_control import TaskStopped
 
 from .coordinates import IslandCoordinateMapper
+from .game_cache_map import check_existing_cache_account, resolve_active_cache_uid
 from .island_cache import IslandCacheStore, load_player_name
 from .map_player_locator import (
     MapPlayerLocateState,
@@ -2368,8 +2369,10 @@ class GridDiffCalibrator:
             tc_chk = getattr(phase_mapper.elevation_provider, "terrain_code", None)
             if tc_chk is not None and tc_chk.ndim == 2:
                 th_c, tw_c = int(tc_chk.shape[0]), int(tc_chk.shape[1])
-                ci_c = int(math.floor(pl_res.point.col))
-                ri_c = int(math.floor(pl_res.point.row))
+                wg_w = max(1, int(phase_mapper.world_grid.width))
+                wg_h = max(1, int(phase_mapper.world_grid.height))
+                ci_c = int(math.floor(pl_res.point.col * float(tw_c) / float(wg_w)))
+                ri_c = int(math.floor(pl_res.point.row * float(th_c) / float(wg_h)))
                 if 0 <= ri_c < th_c and 0 <= ci_c < tw_c:
                     patch_tc = tc_chk[max(0, ri_c - 1) : min(th_c, ri_c + 2), max(0, ci_c - 1) : min(tw_c, ci_c + 2)]
                     if patch_tc.size > 0 and bool(np.all(patch_tc == TERRAIN_WATER_DEEP)):
@@ -2577,10 +2580,14 @@ class GridDiffCalibrator:
             if grid_obj is not None and grid_obj.terrain_code is not None:
                 tc = grid_obj.terrain_code
                 th, tw = tc.shape[:2]
+                wg_w = max(1, int(wg.width))
+                wg_h = max(1, int(wg.height))
 
                 def _check_land(col: int, row: int) -> bool:
-                    if 0 <= row < th and 0 <= col < tw:
-                        return int(tc[row, col]) != TERRAIN_WATER_DEEP
+                    sc_col = int(math.floor((float(col) + 0.5) * float(tw) / float(wg_w)))
+                    sc_row = int(math.floor((float(row) + 0.5) * float(th) / float(wg_h)))
+                    if 0 <= sc_row < th and 0 <= sc_col < tw:
+                        return int(tc[sc_row, sc_col]) != TERRAIN_WATER_DEEP
                     return True
 
                 is_plausible = _check_land
@@ -2667,6 +2674,23 @@ class GridDiffCalibrator:
             coord_mapper=coord_mapper,
             target_name=target_name,
         )
+        active_uid = resolve_active_cache_uid(runtime)
+        if store is not None and cids:
+            cids = [
+                cid
+                for cid in cids
+                if check_existing_cache_account(store.load_meta(cid), island_id=cid, active_uid=active_uid) == "ok"
+            ]
+        if coord_mapper is not None and store is not None and coord_mapper.island_id:
+            if (
+                check_existing_cache_account(
+                    store.load_meta(coord_mapper.island_id),
+                    island_id=coord_mapper.island_id,
+                    active_uid=active_uid,
+                )
+                != "ok"
+            ):
+                coord_mapper = None
         if (store is None and coord_mapper is None) or (not cids and coord_mapper is None):
             return None
 
@@ -2685,7 +2709,9 @@ class GridDiffCalibrator:
                 return None
 
             frame: Frame = cap["frame"]
-            zoom_reading = self.zoom_reader.read(frame)
+            eff_hs = float(horizontal_scale_of(runtime))
+            eff_vs = float(vertical_scale_of(runtime))
+            zoom_reading = self.zoom_reader.read(frame, horizontal_scale=eff_hs, vertical_scale=eff_vs)
             eff_grid_frame = grid_frame
             if eff_grid_frame is None and toggle_load_grid and plain_frame is None:
                 eff_grid_frame = self._capture_grid_toggle_pair(runtime, frame)
@@ -2695,8 +2721,6 @@ class GridDiffCalibrator:
                 if isinstance(prior_cell, GridPoint)
                 else (GridPoint(float(prior_cell[0]), float(prior_cell[1])) if prior_cell is not None else None)
             )
-            eff_hs = float(horizontal_scale_of(runtime))
-            eff_vs = float(vertical_scale_of(runtime))
 
             phase_mapper = coord_mapper
             if phase_mapper is None and store is not None and cids:

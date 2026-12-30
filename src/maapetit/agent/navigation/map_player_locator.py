@@ -965,7 +965,9 @@ def _refine_orange_heading_with_householder(
     try:
         from .player_locator import detect_map_player_poses
 
-        poses = detect_map_player_poses(frame_bgr, apply_ui_mask=True)
+        # 调用方已用 21:9/16:10 感知的 valid_mask 筛过候选并去压扁为自然比例帧，
+        # 这里关闭 16:9 固定 UI 掩码，避免裁掉 21:9 右侧 ~440px 与 16:10 底部区域。
+        poses = detect_map_player_poses(frame_bgr, apply_ui_mask=False)
     except Exception:
         return orange
     if not poses:
@@ -1840,6 +1842,8 @@ def _zoom_map_to_max(runtime: Any, *, clicks: int = 8) -> Frame | None:
     same_streak = 0
     last_fr: Frame | None = None
     # 与 _flat_wasd._ZOOM_PLUS_CLICK = (0.036, 0.312) 对齐的 1280x720 归一化坐标 (46, 225)。
+    hs_z = clamp_hs(horizontal_scale_of(runtime))
+    vs_z = vertical_scale_of(runtime)
     for _ in range(max(1, int(clicks))):
         if getattr(runtime, "stopped", False):
             return None
@@ -1848,7 +1852,7 @@ def _zoom_map_to_max(runtime: Any, *, clicks: int = 8) -> Frame | None:
             fr = runtime.capture()
             last_fr = fr
             if _is_valid_bgr(fr):
-                zr = zoom_reader.read(fr)
+                zr = zoom_reader.read(fr, horizontal_scale=hs_z, vertical_scale=vs_z)
                 frac = float(zr.fraction) if zr.fraction is not None else None
                 if frac is not None:
                     if frac >= 0.94:
@@ -1944,13 +1948,13 @@ def locate_player_on_map_closed_loop(
 
             frame = runtime.capture()
             last_frame = frame
-            if not zoomed_to_max and live_zoom_reader is not None and _is_valid_bgr(frame):
-                # 游戏重开 M 图会保留上次 zoom=max：同步真实滑块状态，避免误用 zoom=0.0 大步长把屏内角色踢出视口！
-                zr_live = live_zoom_reader.read(frame)
-                if zr_live.fraction is not None and zr_live.fraction >= 0.90:
-                    zoomed_to_max = True
             hs = clamp_hs(horizontal_scale_of(runtime))
             vs = vertical_scale_of(runtime)
+            if not zoomed_to_max and live_zoom_reader is not None and _is_valid_bgr(frame):
+                # 游戏重开 M 图会保留上次 zoom=max：同步真实滑块状态，避免误用 zoom=0.0 大步长把屏内角色踢出视口！
+                zr_live = live_zoom_reader.read(frame, horizontal_scale=hs, vertical_scale=vs)
+                if zr_live.fraction is not None and zr_live.fraction >= 0.90:
+                    zoomed_to_max = True
             result = locate_map_player(
                 frame,
                 target_name=target_name,

@@ -674,7 +674,7 @@
   "option.ShopBuy_CustomLoops.input.custom_loops.pattern_msg": "Vui lòng nhập số nguyên dương từ 1 đến 999.",
   "option.GameDisplayProfile.case.Ultrawide": "21:9 Siêu rộng",
   "option.PlayerPositionCalibration.label": "Hiệu chuẩn vị trí trực tiếp",
-  "option.PlayerPositionCalibration.description": "Chọn thuật toán dùng khi mở bản đồ M trực tiếp để tính vị trí (x, y, z) của người chơi. Nhận dạng hình ảnh (mặc định khuyến nghị) so khớp khung nhìn bản đồ với ảnh toàn cảnh đảo đã lưu để cho kết quả nhanh hơn; Giao điểm hai đường (Thử nghiệm) đưa người chơi vào giữa ở mức phóng to tối đa và trượt tới hai cạnh bản đồ kề nhau dựa trên chu kỳ lưới khối màu xanh lá — vẫn đang chờ kiểm chứng thực tế trên nhiều tỉ lệ khung hình và tự động quay về nhận dạng hình ảnh nếu không xác nhận được cả hai cạnh.",
+  "option.PlayerPositionCalibration.description": "Chọn thuật toán dùng khi mở bản đồ M trực tiếp để tính vị trí (x, y, z) của người chơi. Nhận dạng hình ảnh (mặc định) so khớp khung nhìn bản đồ với ảnh toàn cảnh đảo đã lưu để cho kết quả nhanh hơn; Sai phân lưới tải 16×16 (Độ chính xác cao) bật/tắt lưới tải màu xanh lá để khóa pha dưới mức ô kèm bù thị sai độ cao 27°; Giao điểm hai đường (Thử nghiệm) đưa người chơi vào giữa ở mức phóng to tối đa và trượt tới hai cạnh bản đồ kề nhau dựa trên chu kỳ lưới khối màu xanh lá — vẫn đang chờ kiểm chứng thực tế trên nhiều tỉ lệ khung hình và tự động quay về nhận dạng hình ảnh nếu không xác nhận được cả hai cạnh.",
   "option.PlayerPositionCalibration.case.ImageRecognition": "Nhận dạng hình ảnh",
   "option.PlayerPositionCalibration.case.AxisIntersection": "Giao điểm hai đường (Thử nghiệm)",
   "option.PlayerPositionCalibration.case.GridDiff": "Sai phân lưới tải 16×16 (Độ chính xác cao)",

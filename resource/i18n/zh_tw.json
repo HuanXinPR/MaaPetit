@@ -665,7 +665,7 @@
   "option.ShopBuy_CustomLoops.input.custom_loops.pattern_msg": "請輸入 1 到 999 之間的正整數。",
   "option.GameDisplayProfile.case.Ultrawide": "21:9 超寬螢幕",
   "option.PlayerPositionCalibration.label": "即時位置校準方式",
-  "option.PlayerPositionCalibration.description": "選擇即時開啟 M 大地圖計算角色 (x, y, z) 座標的演算法。預設推薦「影像辨識」：將地圖視野與全島快取比對定位，速度較快；「兩線相交校準（實驗功能）」：將角色拖至畫面中央放大至最大後滑向相鄰地圖邊界以綠色區塊網格測距求交，尚未完成全解析度實機驗收，未確認雙軸觸邊時自動回退至影像辨識。",
+  "option.PlayerPositionCalibration.description": "選擇即時開啟 M 大地圖計算角色 (x, y, z) 座標的演算法。預設「影像辨識」：將地圖視野與全島快取比對定位，速度較快；「16×16 網格差分定位（高精度推薦）」：透過切換 16×16 載入網格差分鎖相並套用 27° 高台視差補償達成次格級高精度定位；「兩線相交校準（實驗功能）」：將角色拖至畫面中央放大至最大後滑向相鄰地圖邊界以綠色區塊網格測距求交，尚未完成全解析度實機驗收，未確認雙軸觸邊時自動回退至影像辨識。",
   "option.PlayerPositionCalibration.case.ImageRecognition": "影像辨識",
   "option.PlayerPositionCalibration.case.AxisIntersection": "兩線相交校準（實驗功能）",
   "option.PlayerPositionCalibration.case.GridDiff": "16×16 網格差分定位（高精度推薦）",

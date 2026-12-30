@@ -227,7 +227,8 @@ def detect_account_key(
 ) -> str | None:
     """Best-effort bottom-right HUD UID detection returning `CN:<uid>`, or `None` if unavailable.
 
-    Never raises and never logs the raw UID to preserve telemetry/diagnostic privacy boundaries.
+    Control-flow interruption exceptions (`TaskStopped`, `GameWindowClosed`) propagate directly;
+    other errors degrade to `None`. Never logs the raw UID to preserve telemetry/diagnostic privacy.
     """
     try:
         img = runtime.capture() if frame is None else frame

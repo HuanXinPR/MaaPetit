@@ -637,7 +637,7 @@
   "option.ShopBuy_CustomLoops.input.custom_loops.pattern_msg": "1에서 999 사이의 양의 정수를 입력하세요.",
   "option.GameDisplayProfile.case.Ultrawide": "21:9 울트라와이드",
   "option.PlayerPositionCalibration.label": "실시간 위치 보정 방식",
-  "option.PlayerPositionCalibration.description": "M 전체 지도에서 캐릭터 (x, y, z) 좌표를 계산할 알고리즘을 선택합니다. 기본 권장 '이미지 인식'은 캐시와 빠르게 매칭하며, '두 직선 교차 보정(실험)'은 최대 확대 후 인접 지도 경계로 이동해 격자 주기로 교점을 구합니다(미확인 시 이미지 인식으로 자동 폴백).",
+  "option.PlayerPositionCalibration.description": "M 전체 지도에서 캐릭터 (x, y, z) 좌표를 계산할 알고리즘을 선택합니다. 기본 '이미지 인식'은 캐시와 빠르게 매칭하고, '16×16 격자 차분 측위(고정밀)'는 녹색 로드 격자 토글 차분과 27° 고도 시차 보정으로 정밀 측위하며, '두 직선 교차 보정(실험)'은 최대 확대 후 인접 지도 경계로 이동해 격자 주기로 교점을 구합니다(미확인 시 이미지 인식으로 자동 폴백).",
   "option.PlayerPositionCalibration.case.ImageRecognition": "이미지 인식",
   "option.PlayerPositionCalibration.case.AxisIntersection": "두 직선 교차 보정(실험)",
   "option.PlayerPositionCalibration.case.GridDiff": "16×16 격자 차분 측위(고정밀)",

@@ -588,6 +588,7 @@ def _probe_game_cache_world(
         from maapetit.agent.navigation.game_cache import WorldGrid
         from maapetit.agent.navigation.game_cache_map import (
             account_cache_tag,
+            check_existing_cache_account,
             redact_sensitive_path_text,
             resolve_active_cache_uid,
             select_cache_set,
@@ -595,11 +596,17 @@ def _probe_game_cache_world(
         )
         info = meta["game_cache"] if isinstance(meta.get("game_cache"), dict) else {}
         eff_root = root if root is not None else info.get("root")
-        meta_uid = str(info.get("uid") or "").strip()
         active_uid = resolve_active_cache_uid(runtime)
-        if active_uid and meta_uid and account_cache_tag(active_uid) != account_cache_tag(meta_uid):
-            runtime.log("[警告] 既有岛屿缓存归属与当前活跃账号不匹配，已跳过跨账号游戏缓存高程加载。")
+        acct_status = check_existing_cache_account(
+            meta,
+            island_id=str(meta.get("island_id") or ""),
+            active_uid=active_uid,
+            cache_root=eff_root,
+        )
+        if acct_status != "ok":
+            runtime.log(f"[警告] 既有岛屿缓存归属校验未通过（{acct_status}），已跳过跨账号游戏缓存高程加载。")
             return None, None
+        meta_uid = str(info.get("uid") or "").strip()
         eff_uid = active_uid or meta_uid
         chosen = select_cache_set(
             eff_root,
@@ -825,12 +832,36 @@ def run_island_map_init(
         "unwarp": (pano_cache.meta or {}).get("unwarp"),
         **({"valid_mask": valid_mask} if valid_mask is not None else {}),
     }
+    from maapetit.agent.navigation.game_cache_map import (
+        account_cache_tag,
+        check_existing_cache_account,
+        extract_cache_account_tag,
+        resolve_active_cache_uid,
+    )
+    active_uid = resolve_active_cache_uid(runtime)
+    cur_acct_tag = extract_cache_account_tag(pano_cache.meta) or account_cache_tag(active_uid)
     existing_id = match_existing_island_id(store.root, planet_name, center_rect)
-    # 双保险：匹配层已按星球名硬过滤，这里再校验目录前缀，防止历史脏目录被继续覆盖。
+    # 双保险：匹配层已按星球名硬过滤，这里再校验目录前缀与账号归属，防止跨账号/历史脏目录被覆盖。
     if existing_id is not None and not _same_planet_dir(existing_id, planet_name):
         runtime.log(f"[警告] 复用的岛屿目录 {existing_id} 与当前星球「{planet_name}」不符，改为新建目录。")
         existing_id = None
-    island_id = existing_id or build_island_id(planet_name, center_rect)
+    if existing_id is not None:
+        existing_meta = store.load_meta(existing_id) or {}
+        existing_acct_status = check_existing_cache_account(
+            existing_meta,
+            island_id=existing_id,
+            active_uid=active_uid,
+            cache_root=game_cache_root,
+        )
+        existing_tag = extract_cache_account_tag(existing_meta, island_id=existing_id)
+        if existing_acct_status != "ok" or (cur_acct_tag and existing_tag != cur_acct_tag):
+            runtime.log(f"[警告] 复用的岛屿目录 {existing_id} 与当前账号归属不一致，改为新建隔离目录。")
+            existing_id = None
+    if existing_id:
+        island_id = existing_id
+    else:
+        base_id = build_island_id(planet_name, center_rect)
+        island_id = f"{base_id}_{cur_acct_tag}" if cur_acct_tag else base_id
     obj_result = det.detect(clean_pano, meta=det_meta)
     if exact_cache_cells:
         obj_result = filter_buildings_by_nav_world(obj_result, cache_world, int(resolution_px))
@@ -904,6 +935,8 @@ def run_island_map_init(
         "west_x": 0.0, "east_x": float(pw), "north_y": 0.0, "south_y": float(ph),
         "built_at": _dt.datetime.now().isoformat(timespec="seconds"),
     })
+    if cur_acct_tag:
+        meta["account_tag"] = cur_acct_tag
     diag_path = _save_island_artifacts(
         store, island_id, clean_pano, center_rect, meta, grid, obj_result, overrides,
         calibration=calibration, export_diagnostic=export_diagnostic,
@@ -979,6 +1012,23 @@ def run_island_map_update(
             if island_id is None:
                 runtime.log(f"未找到星球「{planet_name}」的既有地图缓存，请先执行「岛屿地图初始化」。")
                 return IslandMapTaskResult(succeeded=False, planet_name=planet_name, reason="cache_not_found")
+            from maapetit.agent.navigation.game_cache_map import (
+                check_existing_cache_account,
+                resolve_active_cache_uid,
+            )
+            upd_active_uid = resolve_active_cache_uid(runtime)
+            upd_existing_meta = store.load_meta(island_id) or {}
+            upd_acct_status = check_existing_cache_account(
+                upd_existing_meta,
+                island_id=island_id,
+                active_uid=upd_active_uid,
+                cache_root=game_cache_root,
+            )
+            if upd_acct_status != "ok":
+                runtime.log(f"[警告] 既有岛屿缓存 {island_id} 与当前账号归属不符（{upd_acct_status}），已拒绝增量覆写。")
+                return IslandMapTaskResult(
+                    succeeded=False, island_id=island_id, planet_name=planet_name, reason=upd_acct_status,
+                )
             if rigid_mode:
                 h_rect = np.eye(3, dtype=np.float64)
                 center_rect = strip
@@ -998,9 +1048,10 @@ def run_island_map_update(
     assert island_id is not None and center_rect is not None and h_rect is not None and pano_cache.pano_bgr is not None
     clean_pano = _clean_residual_player(pano_cache.pano_bgr)
     existing = store.load_meta(island_id) or {}
-    for key in ("game_cache", "world_grid"):
+    for key in ("account_tag", "game_cache", "world_grid"):
         if key in existing and key not in pano_cache.meta:
             pano_cache.meta[key] = existing[key]
+    pano_cache.meta.setdefault("island_id", island_id)
     chosen_cache, cache_world = _probe_game_cache_world(runtime, pano_cache.meta, game_cache_root)
     _wasd_cropped = bool((pano_cache.meta or {}).get('already_cropped_valid') or (pano_cache.meta or {}).get('stitch_mode') == 'flat_wasd_rows')
     clean_pano, chunk_valid, chunk_info = _rectify_pano_by_chunk_grid(

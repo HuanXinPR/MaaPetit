@@ -347,3 +347,289 @@ def test_redact_sensitive_path_text_masks_spaced_and_quoted_paths() -> None:
 
     p_out = redact_sensitive_path_text(Path(r"C:\Users\John Doe\AppData\Uid_77889900\island.nav"))
     assert p_out == "<path>/island.nav"
+
+    # 额外边界：括号目录名（Program Files (x86) / copy / backup）、裸用户名目录与分号双路径
+    extra_cases = [
+        (r"C:\Program Files (x86)\Game\Alice\Uid_12345678\secret.dat", "<path>/secret.dat"),
+        (r"D:\foo (copy)\bar\baz.bin", "<path>/baz.bin"),
+        (r"Reading (C:\Users\Alice\cache (backup)\nav.nvdb) failed", "Reading (<path>/nav.nvdb) failed"),
+        (r"C:\Users\Alice Smith", "<path>"),
+        (r"C:\Users\Alice\a.nav; D:\Users\Bob\b.btid", "<path>/a.nav; <path>/b.btid"),
+        (
+            r"Failed on C:\Users\Alice\data\nav.bytes permission denied",
+            "Failed on <path>/nav.bytes permission denied",
+        ),
+    ]
+    for raw, expected in extra_cases:
+        out = redact_sensitive_path_text(raw)
+        assert out == expected, f"raw={raw!r} -> {out!r} != {expected!r}"
+        for secret in ("Alice", "Bob", "Smith", "12345678", "Program Files"):
+            assert secret not in out
+
+
+def test_check_existing_cache_account_falls_back_to_default_root_when_recorded_root_deleted(
+    tmp_path: Path,
+) -> None:
+    """meta['game_cache']['root'] 失效或被删除时，必须回退探测 default_game_cache_root 防止绕过拦截。"""
+    default_root = tmp_path / "default_game_cache"
+    _touch_uid_cache_dir(default_root, "200000002")
+    stale_deleted_root = tmp_path / "removed_drive" / "game_cache"
+    tag_a = account_cache_tag("100000001")
+    meta_a = {
+        "island_id": make_cache_island_id("2_10000040", "100000001"),
+        "account_tag": tag_a,
+        "map_source": "game_cache",
+        "game_cache": {"root": str(stale_deleted_root), "uid": "100000001", "account_tag": tag_a},
+    }
+    with patch(
+        "maapetit.agent.navigation.game_cache_map.default_game_cache_root",
+        return_value=default_root,
+    ):
+        assert check_existing_cache_account(meta_a, island_id=meta_a["island_id"], active_uid="") == "account_cache_mismatch"
+
+
+def test_attach_terrain_and_navmesh_reject_tag_mismatch_and_multi_account_unknown_uid(
+    tmp_path: Path,
+) -> None:
+    """无 game_cache.uid 但有 account_tag，或活跃 UID 未知且本地有双账号时，高程/NavMesh 均须拒绝挂接。"""
+    from maapetit.agent.action._island_flat import attach_terrain_from_meta, try_flat_map_source
+    from maapetit.agent.action.island_map import _probe_game_cache_world
+    from maapetit.agent.action.minimap_goto import _try_load_navmesh_graph
+    from maapetit.agent.navigation.weighted_grid import WeightedTraversableGrid
+
+    game_root = tmp_path / "game_cache"
+    _touch_uid_cache_dir(game_root, "100000001")
+    _touch_uid_cache_dir(game_root, "200000002")
+
+    tag_a = account_cache_tag("100000001")
+    wg_meta = {"gx_min": 320, "gz_min": 128, "width": 32, "height": 32, "meters_per_cell": 0.6}
+    meta_tag_only = {
+        "island_id": make_cache_island_id("2_10000040", "100000001"),
+        "account_tag": tag_a,
+        "game_cache": {"root": str(game_root), "scene": 2, "map_id": 10000040},
+        "world_grid": wg_meta,
+    }
+    logs: list[str] = []
+    rt_b = SimpleNamespace(stopped=False, log=logs.append)
+    grid = WeightedTraversableGrid(
+        cost=np.ones((32, 32), dtype=np.float32),
+        jump_mask=np.zeros((32, 32), dtype=np.uint8),
+        terrain_code=np.zeros((32, 32), dtype=np.uint8),
+        resolution_px=6,
+    )
+
+    with patch("maapetit.agent.navigation.game_cache_map.resolve_active_cache_uid", return_value="200000002"):
+        assert attach_terrain_from_meta(rt_b, grid, meta_tag_only) is False
+        assert _probe_game_cache_world(rt_b, dict(meta_tag_only), game_root) == (None, None)
+    assert _try_load_navmesh_graph(meta_tag_only, active_uid="200000002") is None
+
+    # 活跃 UID 未知 + 磁盘存在双账号，即使 meta 带旧 uid 也绝不能绕过 strict_multi_account
+    meta_with_uid = dict(meta_tag_only)
+    meta_with_uid["game_cache"] = {**meta_tag_only["game_cache"], "uid": "100000001"}
+    with patch("maapetit.agent.navigation.game_cache_map.resolve_active_cache_uid", return_value=""):
+        assert attach_terrain_from_meta(rt_b, grid, meta_with_uid) is False
+        assert _probe_game_cache_world(rt_b, dict(meta_with_uid), game_root) == (None, None)
+    assert _try_load_navmesh_graph(meta_with_uid, active_uid="") is None
+
+    # flat_cache 多账号歧义必须返回 ambiguous_account_cache，禁止降级覆盖他人目录
+    flat_dir = tmp_path / "flat_in"
+    flat_dir.mkdir(parents=True, exist_ok=True)
+    xs = tuple(float(i * 16 * 16) for i in range(3))
+    ys = tuple(float(i * 16 * 16) for i in range(3))
+    FlatMapBundle(
+        image=np.full((512, 512, 3), 90, dtype=np.uint8),
+        grid=ChunkGrid(xs, ys, 256.0, 256.0, 16),
+        registration={"planet_name": "home"},
+    ).save(flat_dir)
+    store = IslandCacheStore(tmp_path / "islands_flat")
+    with patch("maapetit.agent.navigation.game_cache_map.resolve_active_cache_uid", return_value=""):
+        res = try_flat_map_source(
+            rt_b,
+            store=store,
+            detector=SimpleNamespace(detect=lambda img, meta=None: MapObjectResult()),
+            map_source="flat_cache",
+            flat_map_dir=flat_dir,
+            resolution_px=6,
+            export_diagnostic=False,
+            refresh_approach=lambda obj, g: obj,
+            save_artifacts=lambda *a, **kw: "",
+            result_cls=lambda succeeded=False, reason="": SimpleNamespace(succeeded=succeeded, reason=reason),
+            game_cache_root=game_root,
+        )
+    assert res is not None and res.succeeded is False and res.reason == "ambiguous_account_cache"
+
+
+def test_calibrators_skip_mismatched_account_islands(tmp_path: Path) -> None:
+    """GridDiffCalibrator 与 ImageRecognitionCalibrator 必须跳过非当前账号的本地缓存岛屿。"""
+    from maapetit.agent.navigation.grid_diff_localizer import GridDiffCalibrator
+    from maapetit.agent.navigation.positioning import ImageRecognitionCalibrator
+
+    store = IslandCacheStore(tmp_path / "islands")
+    cid_a = make_cache_island_id("2_10000040", "100000001")
+    tag_a = account_cache_tag("100000001")
+    store.save_pano(cid_a, np.full((64, 64, 3), 80, dtype=np.uint8))
+    store.save_meta(
+        cid_a,
+        {
+            "island_id": cid_a,
+            "account_tag": tag_a,
+            "map_source": "game_cache",
+            "game_cache": {"uid": "100000001", "account_tag": tag_a},
+            "world_grid": {"gx_min": 320, "gz_min": 128, "width": 32, "height": 32, "meters_per_cell": 0.6},
+        },
+    )
+    rt = SimpleNamespace(stopped=False, capture=lambda: np.zeros((720, 1280, 3), dtype=np.uint8))
+    with patch("maapetit.agent.navigation.grid_diff_localizer.resolve_active_cache_uid", return_value="200000002"):
+        gd_cal = GridDiffCalibrator()
+        pos = gd_cal.calibrate(
+            rt,
+            cache_root=store.root,
+            plain_frame=np.zeros((720, 1280, 3), dtype=np.uint8),
+            grid_frame=np.zeros((720, 1280, 3), dtype=np.uint8),
+            toggle_load_grid=False,
+        )
+        assert pos is None
+
+    fake_summary = SimpleNamespace(
+        succeeded=True,
+        final_state=SimpleNamespace(value="in_view"),
+        pan_steps=0,
+        zoomed_to_max=True,
+        reached_boundary=False,
+        elapsed_seconds=0.1,
+        message="ok",
+        frame=np.zeros((720, 1280, 3), dtype=np.uint8),
+        detection=None,
+    )
+    with (
+        patch("maapetit.agent.navigation.positioning.resolve_active_cache_uid", return_value="200000002"),
+        patch("maapetit.agent.navigation.positioning.locate_player_on_map_closed_loop", return_value=fake_summary),
+        patch("maapetit.agent.navigation.positioning.close_map_safe"),
+    ):
+        img_cal = ImageRecognitionCalibrator()
+        assert img_cal.calibrate(rt, cache_root=store.root) is None
+
+
+def test_grid_diff_terrain_code_scaling_with_default_16px_world_and_6px_nav_grid() -> None:
+    """默认 cell_px=16 / grid.resolution_px=6 下，热锁相深水拒绝必须按世界格比例索引 terrain_code。"""
+    from maapetit.agent.navigation.grid_diff_localizer import (
+        GridDiffCalibrator,
+        GridPoint,
+        MapZoomEndpoint,
+        MapZoomReading,
+        RegistrationResult,
+    )
+    from maapetit.agent.navigation.terrain_cost import TERRAIN_WATER_DEEP
+
+    wg = WorldGrid(gx_min=320, gz_min=128, width=32, height=32, meters_per_cell=0.6)
+    # 512x512 pano @ 6px/cell -> nav grid shape (85, 85); 东半陆地仅在世界格 col >= 16 -> nav col >= 42
+    tc = np.full((85, 85), TERRAIN_WATER_DEEP, dtype=np.uint8)
+    tc[40:80, 40:80] = 0  # 世界格 (20, 20) 映射到 nav (53, 53) 是陆地，但未缩放索引 (20, 20) 是深水！
+
+    class _ElevProv:
+        terrain_code = tc
+
+        def sample_elevation(self, col: float, row: float) -> tuple[float, float, int]:
+            return (0.0, 1.0, 0)
+
+    mapper = IslandCoordinateMapper(
+        world_grid=wg,
+        cell_px=16.0,
+        island_id="scale_test",
+        elevation_provider=_ElevProv(),  # type: ignore[arg-type]
+    )
+    cal = GridDiffCalibrator()
+    fake_reg = RegistrationResult(
+        point=GridPoint(20.0, 20.0),
+        score=0.92,
+        second_peak_margin=0.25,
+        stage="phase_lock",
+        error_cells=0.05,
+        used_perspective_grid=True,
+    )
+    fr = np.zeros((720, 1280, 3), dtype=np.uint8)
+    cap = {
+        "eff_phase_anchor": (0.5, 0.5),
+        "eff_phase_row_offset": 0.0,
+        "yaw_deg": 0.0,
+        "pan_steps": 0,
+        "opened_here": False,
+        "cardinal8": "N",
+    }
+    zr = MapZoomReading(fraction=1.0, endpoint=MapZoomEndpoint.MAX, bottom_bar_detected=True)
+    with (
+        patch("maapetit.agent.navigation.grid_diff_localizer.resolve_phase_lock_without_atlas", return_value=fake_reg),
+        patch("maapetit.agent.navigation.grid_diff_localizer.resolve_cold_start_phase_lock_without_atlas", return_value=None),
+    ):
+        pos = cal._try_hot_phase_lock(
+            frame=fr,
+            eff_grid_frame=fr,
+            cap=cap,
+            phase_mapper=mapper,
+            direct_prior=GridPoint(20.0, 20.0),
+            eff_hs=1.0,
+            eff_vs=1.0,
+            zoom_reading=zr,
+        )
+    assert pos is not None
+    assert math.isclose(pos.grid_cell[0], 20.0, abs_tol=1e-6)
+
+
+def test_map_zoom_reader_supports_ultrawide_21_9_and_16_10_scales() -> None:
+    """21:9 (horizontal_scale=0.744) 与 16:10 (vertical_scale=0.90) 下左侧缩放滑块必须准确读数。"""
+    from maapetit.agent.navigation.map_zoom import MapZoomReader
+
+    # 21:9 归一化 1280x720 帧：左边缘滑块向左侧收缩至 x * hs
+    hs = 0.744
+    fr_uw = np.zeros((720, 1280, 3), dtype=np.uint8)
+    # 滑块中点 frac=0.5 -> ny = (0.3514 + 0.5202)/2 = 0.4358 -> y=314; x 位于 [0.025*hs, 0.048*hs]*1280 = [24, 46]
+    x0 = int(round(0.026 * hs * 1280))
+    x1 = int(round(0.046 * hs * 1280))
+    y_mid = int(round(0.5 * (MapZoomReader.TRACK_TOP_NORM_Y + MapZoomReader.TRACK_BOTTOM_NORM_Y) * 720))
+    fr_uw[y_mid : y_mid + 8, x0:x1] = (20, 210, 240)  # BGR 黄色
+    frac_uw = MapZoomReader.estimate_zoom_fraction(fr_uw, horizontal_scale=hs, vertical_scale=1.0)
+    assert frac_uw is not None and abs(frac_uw - 0.5) <= 0.04
+
+    # 16:10 归一化 1280x720 帧：轨道纵向按 0.5 + (y - 0.5) * vs 缩放
+    vs = 0.90
+    fr_1610 = np.zeros((720, 1280, 3), dtype=np.uint8)
+    y_max_1610 = int(round((0.5 + (MapZoomReader.TRACK_TOP_NORM_Y - 0.5) * vs) * 720))
+    fr_1610[y_max_1610 : y_max_1610 + 8, 34:58] = (20, 210, 240)
+    frac_1610 = MapZoomReader.estimate_zoom_fraction(fr_1610, horizontal_scale=1.0, vertical_scale=vs)
+    assert frac_1610 is not None and frac_1610 >= 0.95
+
+
+def test_householder_heading_refinement_does_not_clip_right_side_of_21_9_desquashed_frame() -> None:
+    """21:9 去压扁自然宽帧 (1720x720) 右侧区域 (x=1500) 箭头复核时不得被 16:9 UI 掩码截断。"""
+    import cv2
+    from maapetit.agent.navigation.map_player_locator import (
+        MapOrangeArrowInfo,
+        _refine_orange_heading_with_householder,
+    )
+
+    frame = np.full((720, 1720, 3), (80, 130, 80), dtype=np.uint8)
+    # 在右侧 x=1500, y=360 画一个朝东 (compass=90°) 的亮橙色等腰三角形
+    tri = np.array([[1516, 360], [1488, 346], [1488, 374]], dtype=np.int32)
+    cv2.fillConvexPoly(frame, tri, (20, 125, 245))
+    # 故意给错的初始朝向 (0° 北)，验证 Householder 能检出并修正到 ~90° 东
+    wrong_orange = MapOrangeArrowInfo(
+        bbox=(1488, 346, 28, 28),
+        centroid=(1497.0, 360.0),
+        tip=(1497.0, 346.0),
+        facing_vec=(0.0, -1.0),
+        facing_angle_deg=-90.0,
+        compass_heading_deg=0.0,
+        area=390,
+        base_len=28.0,
+        height_len=28.0,
+        solidity=0.95,
+        mean_h=15.0,
+        mean_s=220.0,
+        mean_v=245.0,
+        mean_lab_a=165.0,
+        edge_sharpness=20.0,
+        is_blurred=False,
+        confidence=0.90,
+    )
+    refined = _refine_orange_heading_with_householder(frame, wrong_orange, scale=1.0)
+    assert abs(((refined.compass_heading_deg - 90.0 + 180.0) % 360.0) - 180.0) <= 12.0

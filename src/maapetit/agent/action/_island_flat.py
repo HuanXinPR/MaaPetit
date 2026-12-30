@@ -343,7 +343,7 @@ def attach_terrain_from_meta(runtime: Any, grid: Any, meta: dict[str, Any] | Non
     try:
         from maapetit.agent.navigation.game_cache import WorldGrid
         from maapetit.agent.navigation.game_cache_map import (
-            account_cache_tag,
+            check_existing_cache_account,
             resolve_active_cache_uid,
             select_cache_set,
         )
@@ -358,11 +358,17 @@ def attach_terrain_from_meta(runtime: Any, grid: Any, meta: dict[str, Any] | Non
                 f"本次不挂接高程；请在 M 图里关闭「区域加载网格」后重新建图。{DEGRADE_NOTE}"
             )
             return False
-        meta_uid = str(info.get("uid") or "").strip()
         active_uid = resolve_active_cache_uid(runtime)
-        if active_uid and meta_uid and account_cache_tag(active_uid) != account_cache_tag(meta_uid):
-            runtime.log(f"[警告] 缓存高程归属与当前活跃账号不匹配，已跳过跨账号高程挂接。{DEGRADE_NOTE}")
+        acct_status = check_existing_cache_account(
+            meta,
+            island_id=str((meta or {}).get("island_id") or ""),
+            active_uid=active_uid,
+            cache_root=info.get("root"),
+        )
+        if acct_status != "ok":
+            runtime.log(f"[警告] 缓存高程归属校验未通过（{acct_status}），已跳过跨账号高程挂接。{DEGRADE_NOTE}")
             return False
+        meta_uid = str(info.get("uid") or "").strip()
         eff_uid = active_uid or meta_uid
         chosen = select_cache_set(
             info.get("root"),
@@ -553,6 +559,7 @@ def try_flat_map_source[T](
     if source == "flat_cache":
         try:
             from maapetit.agent.navigation.game_cache_map import (
+                AmbiguousGameCacheAccountError,
                 attach_game_cache,
                 resolve_active_cache_uid,
             )
@@ -571,6 +578,9 @@ def try_flat_map_source[T](
             )
         except (TaskStopped, GameWindowClosed):
             raise
+        except AmbiguousGameCacheAccountError as exc:
+            runtime.log(f"游戏缓存 B 账号不明确：{redact_sensitive_path_text(exc)}")
+            return result_cls(succeeded=False, reason="ambiguous_account_cache")
         except (OSError, ValueError) as exc:
             runtime.log(f"缓存 B 附加失败，继续使用平面图 A：{redact_sensitive_path_text(exc)}")
     planet_name = str(bundle.registration.get("planet_name") or "home")

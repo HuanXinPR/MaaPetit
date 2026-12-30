@@ -115,14 +115,29 @@ def _bearing_deg(x0: float, y0: float, x1: float, y1: float) -> float:
     return math.degrees(math.atan2(float(x1) - float(x0), -(float(y1) - float(y0)))) % 360.0
 
 
+def _nav_cell_to_world_cell(
+    col: int, row: int, grid: WeightedTraversableGrid, wg: WorldGrid,
+) -> tuple[int, int]:
+    """将导航栅格坐标 `(col, row)` 映射为 `WorldGrid` 格坐标，兼容 `grid.shape != (wg.height, wg.width)`。"""
+    gh, gw = grid.shape
+    if gh == wg.height and gw == wg.width:
+        return (col, row)
+    wcol = int(math.floor((float(col) + 0.5) * float(wg.width) / float(max(1, gw))))
+    wrow = int(math.floor((float(row) + 0.5) * float(wg.height) / float(max(1, gh))))
+    wcol = max(0, min(wg.width - 1, wcol))
+    wrow = max(0, min(wg.height - 1, wrow))
+    return (wcol, wrow)
+
+
 def _cell_desc(
     grid: WeightedTraversableGrid, wg: WorldGrid | None, x: float, y: float,
 ) -> str:
     col, row = grid.world_to_cell(x, y)
     parts = [f"格({col},{row})"]
     if wg is not None:
-        gx = wg.gx_min + col
-        gz = wg.gz_min + wg.height - 1 - row
+        wcol, wrow = _nav_cell_to_world_cell(col, row, grid, wg)
+        gx = wg.gx_min + wcol
+        gz = wg.gz_min + wg.height - 1 - wrow
         parts.append(f"区块({gx},{gz})")
     if grid.terrain is not None:
         th, tw = grid.terrain.height.shape
@@ -575,7 +590,11 @@ def _format_waypoints_detail(
             continue
         wp = wps[idx]
         col, row = grid.world_to_cell(wp.x, wp.y)
-        coord_tag = f"{wg.gx_min + col},{wg.gz_min + wg.height - 1 - row}" if wg is not None else f"{col},{row}"
+        if wg is not None:
+            wcol, wrow = _nav_cell_to_world_cell(col, row, grid, wg)
+            coord_tag = f"{wg.gx_min + wcol},{wg.gz_min + wg.height - 1 - wrow}"
+        else:
+            coord_tag = f"{col},{row}"
         htag = ""
         if grid.terrain is not None and 0 <= row < grid.terrain.height.shape[0] and 0 <= col < grid.terrain.height.shape[1]:
             hv = float(grid.terrain.height[row, col])
@@ -660,7 +679,11 @@ def _build_pose_config(
     return apply_checkpoint_density_to_pose_config(cfg, checkpoint_density, tile_px=float(res_px))
 
 
-def _render_preview_from_grid(grid: WeightedTraversableGrid) -> Frame:
+def _render_preview_from_grid(
+    grid: WeightedTraversableGrid,
+    *,
+    world_cell_px: float | None = None,
+) -> Frame:
     """无 60 步拼接底图时，仅用本地缓存栅格合成轻量预览画布供实时小地图观察位置与轨迹。"""
     gh, gw = grid.shape
     res = max(1, int(grid.resolution_px))
@@ -676,14 +699,21 @@ def _render_preview_from_grid(grid: WeightedTraversableGrid) -> Frame:
             h_fin = np.isfinite(grid.terrain.height)
             color_map[~h_fin & (tc == TERRAIN_WATER_DEEP)] = (58, 76, 94)
         img = cv2.resize(color_map, (gw * res, gh * res), interpolation=cv2.INTER_NEAREST)
-    for x in range(0, gw * res, 16 * res):
+    cell_step_px = float(world_cell_px) if (world_cell_px is not None and float(world_cell_px) > 0.0) else float(res)
+    chunk_step = max(1, int(round(16.0 * cell_step_px)))
+    for x in range(0, gw * res, chunk_step):
         cv2.line(img, (x, 0), (x, gh * res - 1), (45, 165, 60), 1)
-    for y in range(0, gh * res, 16 * res):
+    for y in range(0, gh * res, chunk_step):
         cv2.line(img, (0, y), (gw * res - 1, y), (45, 165, 60), 1)
     return img
 
 
-def _try_load_navmesh_graph(meta: dict[str, Any], *, active_uid: str = "") -> NavMeshGraph | None:
+def _try_load_navmesh_graph(
+    meta: dict[str, Any],
+    *,
+    active_uid: str = "",
+    island_id: str = "",
+) -> NavMeshGraph | None:
     """按缓存元数据与当前活跃账号 UID 定位本地只读 NVDB 文件并构建 3D 连续多边形对偶图。"""
     gc = meta.get("game_cache")
     if not isinstance(gc, dict):
@@ -691,9 +721,18 @@ def _try_load_navmesh_graph(meta: dict[str, Any], *, active_uid: str = "") -> Na
     raw_root = gc.get("root")
     scene = gc.get("scene")
     map_id = gc.get("map_id")
-    meta_uid = str(gc.get("uid") or "").strip()
-    if active_uid and meta_uid and account_cache_tag(active_uid) != account_cache_tag(meta_uid):
+    eff_island_id = str(island_id or meta.get("island_id") or "")
+    if (
+        check_existing_cache_account(
+            meta,
+            island_id=eff_island_id,
+            active_uid=active_uid,
+            cache_root=Path(raw_root) if raw_root else None,
+        )
+        != "ok"
+    ):
         return None
+    meta_uid = str(gc.get("uid") or "").strip()
     eff_uid = active_uid or meta_uid
     try:
         best = select_cache_set(
@@ -1135,7 +1174,9 @@ def _load_verified_island_cache(
             return _CacheLoadFailure(reason="incomplete_cache", island_id=cid)
         grid = grid_opt
         if pano_opt is None:
-            pano = _render_preview_from_grid(grid)
+            wg_prev = WorldGrid.from_meta(meta.get("world_grid")) if isinstance(meta.get("world_grid"), dict) else None
+            wcell_px = resolve_world_cell_px(meta, grid=grid, world_grid=wg_prev)
+            pano = _render_preview_from_grid(grid, world_cell_px=wcell_px)
             meta = dict(meta)
             meta["map_source"] = "game_cache"
             is_cache_only = True
@@ -1143,7 +1184,7 @@ def _load_verified_island_cache(
         else:
             pano = pano_opt
         if prefer_navmesh:
-            nav_graph = _try_load_navmesh_graph(meta, active_uid=active_uid)
+            nav_graph = _try_load_navmesh_graph(meta, active_uid=active_uid, island_id=cid)
 
     return _LoadedIslandCache(
         cid=cid,
