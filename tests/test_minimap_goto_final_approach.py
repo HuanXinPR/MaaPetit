@@ -536,11 +536,13 @@ def test_short_chord_under_750ms_still_polls_retarget_without_capture(tmp_path: 
     nav_target_path.parent.mkdir(parents=True, exist_ok=True)
     capture_calls = [0]
     sleep_calls = [0]
+    clock_t = [0.0]
 
     class _ShortRt:
         stopped = False
 
-        def sleep(self, _s: float) -> None:
+        def sleep(self, s: float) -> None:
+            clock_t[0] += float(s)
             sleep_calls[0] += 1
             if sleep_calls[0] == 2:
                 write_json(
@@ -567,6 +569,7 @@ def test_short_chord_under_750ms_still_polls_retarget_without_capture(tmp_path: 
         active_seq=0,
         cid="fin_approach_island",
         watch_jump_prompt=False,
+        clock_fn=lambda: clock_t[0],
     )
     assert out.retarget_cmd is not None
     assert int(out.retarget_cmd["seq"]) == 42
@@ -845,3 +848,348 @@ def test_planner_output_into_executor_detours_air_wall_with_zero_barrier_crossin
         assert not barrier.intersects_segment(a_xz, b_xz, margin_m=0.0), (
             f"executor chord {a_xz} -> {b_xz} cut through dynamic air wall"
         )
+
+
+def test_real_chord_static_scene_never_reports_false_arrival_in_final_approach(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """回归（项 1）：保留真实 _execute_modulated_chord，角色实际未移动（有纹理静止或低纹理静止）绝不得凭计时推算误报抵达。"""
+    cache_root, grid = _setup_flat_island(tmp_path)
+    start_px = grid.cell_to_world(4, 10)
+    goal_px = grid.cell_to_world(10, 10)
+    near_px = (goal_px[0] - 64.0, goal_px[1])  # 实测距目标 1.2 m（短弦 < 0.75 s！）
+
+    import cv2
+
+    rng = np.random.default_rng(101)
+    coarse = rng.integers(50, 210, size=(36, 64, 3), dtype=np.uint8)
+    static_textured = cv2.resize(coarse, (1280, 720), interpolation=cv2.INTER_CUBIC)
+    for _ in range(180):
+        cx = int(rng.integers(20, 1260))
+        cy = int(rng.integers(20, 700))
+        rad = int(rng.integers(6, 16))
+        col = tuple(int(c) for c in rng.integers(30, 240, size=3))
+        cv2.circle(static_textured, (cx, cy), rad, col, -1)
+    static_blank = np.full((720, 1280, 3), 180, dtype=np.uint8)
+    orig_astar = mg_mod.weighted_astar_plan
+
+    for label, frame_img in (("textured_static", static_textured), ("low_texture_static", static_blank)):
+        clock_t = [0.0]
+        locate_n = [0]
+
+        def _locate_stuck(*_a, **_kw):
+            locate_n[0] += 1
+            if locate_n[0] == 1:
+                return SimpleNamespace(x=start_px[0], y=start_px[1], yaw_deg=90.0, yaw_known=True, confidence=0.95)
+            # 角色始终卡在 near_px 未向 goal_px 移动
+            return SimpleNamespace(x=near_px[0], y=near_px[1], yaw_deg=90.0, yaw_known=True, confidence=0.95)
+
+        monkeypatch.setattr(mg_mod, "_locate_player_anchor", _locate_stuck)
+        monkeypatch.setattr(mg_mod, "pitch_to_top_down", lambda *a, **kw: None)
+        monkeypatch.setattr(mg_mod, "has_jump_prompt", lambda *a, **kw: False)
+
+        plan_n = [0]
+
+        def _astar_replan_unreachable(*a, **kw) -> WeightedPath:
+            plan_n[0] += 1
+            if plan_n[0] == 1:
+                return orig_astar(*a, **kw)
+            return WeightedPath(waypoints=(), total_cost=float("inf"), reachable=False)
+
+        monkeypatch.setattr(mg_mod, "weighted_astar_plan", _astar_replan_unreachable)
+
+        class _StuckRt:
+            stopped = False
+
+            def log(self, _m: str, **_: object) -> None:
+                pass
+
+            def sleep(self, s: float) -> None:
+                clock_t[0] += float(s)
+
+            def capture(self) -> np.ndarray:
+                # 初段按真实前向光流速率平稳滚动到达终点附近；一旦进入精近阶段（locate_n >= 2）角色完全卡死、画面静止！
+                if locate_n[0] <= 1:
+                    shift = int(round(clock_t[0] * 1.6 * 65.0))
+                    return np.roll(static_textured, shift, axis=0)
+                return frame_img
+
+        res = run_minimap_goto(
+            _StuckRt(),
+            island_id="fin_approach_island",
+            target_x=goal_px[0],
+            target_y=goal_px[1],
+            standby_sec=0.0,
+            cache_root=cache_root / "islands",
+            motion_driver=_make_driver(),
+            checkpoint_density="low",
+            fixed_camera=True,
+            prefer_navmesh=False,
+            precision_final_approach=True,
+            clock_fn=lambda: clock_t[0],
+        )
+        assert not res.succeeded, f"{label}: static character must never report arrived"
+        assert res.reached_targets == 0
+        assert res.reason in ("unreachable", "air_wall_unreachable", "final_reprobe_failed")
+
+
+def test_chord_pause_clock_excludes_foreground_pause_wall_time(tmp_path: Path) -> None:
+    """回归（项 3）：使用有效任务时钟计时，前台暂停跳过墙钟时不计入有效移动时长，绝不高估位移。"""
+    from maapetit.agent.navigation.odometry import SparseLkMotionMonitor, StallDetector
+
+    runtime_base = tmp_path / "rt"
+    runtime_base.mkdir(parents=True, exist_ok=True)
+    active_clock = [0.0]
+    wall_clock = [0.0]
+    sleep_steps: list[float] = []
+    rng = np.random.default_rng(77)
+    base_tex = rng.integers(35, 220, size=(720, 1280, 3), dtype=np.uint8)
+
+    class _PauseRt:
+        stopped = False
+
+        def sleep(self, s: float) -> None:
+            dt = float(s)
+            sleep_steps.append(dt)
+            if len(sleep_steps) == 3:
+                # 模拟第 3 拍发生 15 秒前台暂停（墙钟跳走 15s，有效任务时钟仅推进 dt）
+                wall_clock[0] += 15.0 + dt
+                active_clock[0] += dt
+            else:
+                wall_clock[0] += dt
+                active_clock[0] += dt
+
+        def capture(self) -> np.ndarray:
+            shift = int(round(active_clock[0] * 180.0))
+            return np.roll(base_tex, shift, axis=0)
+
+    out = mg_mod._execute_modulated_chord(
+        _PauseRt(),
+        _make_driver(),
+        rel_yaw_deg=0.0,
+        distance_m=1.2,
+        speed_mps=3.0,
+        turn_angle_deg=0.0,
+        continuous=False,
+        release_on_finish=True,
+        lk_monitor=SparseLkMotionMonitor(),
+        stall_det=StallDetector(),
+        runtime_base=runtime_base,
+        active_seq=0,
+        cid="fin_approach_island",
+        watch_jump_prompt=False,
+        clock_fn=lambda: active_clock[0],
+        initial_frame=base_tex,
+    )
+    assert wall_clock[0] > 15.0
+    assert 0.44 <= out.elapsed_s <= 0.56
+    assert abs(out.executed_m - 1.2) < 0.05
+    assert out.motion_verified
+    assert len(sleep_steps) >= 10
+
+
+def test_jump_lookahead_and_post_jump_skip_respect_corner_and_dynamic_barriers(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """回归（项 2）：非共线起跳前瞻不得绕过规划起跳点，落地后跳点同样受跳跃保护与动态空气墙约束。"""
+    from maapetit.agent.navigation.air_wall import BarrierKind, DynamicBarrierSegment
+    from maapetit.agent.navigation.coordinates import IslandCoordinateMapper
+    from maapetit.agent.navigation.game_cache import WorldGrid
+    from maapetit.agent.navigation.motion import JumpThrottler
+    from maapetit.agent.navigation.motion_kinematics import MotionProfile
+    from maapetit.agent.navigation.models import MapCheckpointDensity
+    from maapetit.agent.navigation.odometry import OnlineSpeedEstimator, SparseLkMotionMonitor, StallDetector
+    from maapetit.agent.navigation.pose_fusion import PoseConfig, PoseEstimator2D
+    from maapetit.agent.navigation.weighted_grid import WeightedWaypoint
+
+    cache_root, grid = _setup_flat_island(tmp_path)
+    wg = WorldGrid(gx_min=320, gz_min=128, width=20, height=20, meters_per_cell=0.6)
+    mapper = IslandCoordinateMapper(world_grid=wg, cell_px=32.0)
+
+    # 1. L 型非共线起跳：A(100,100) -> B(100,136, 起跳拐点) -> C(136,136, 落点 jump=True) -> D(200,136)
+    pt_a = (100.0, 100.0)
+    pt_b = (100.0, 136.0)
+    pt_c = (136.0, 136.0)
+    pt_d = (200.0, 136.0)
+    clock_t = [0.0]
+
+    monkeypatch.setattr(
+        mg_mod,
+        "_locate_player_anchor",
+        lambda *a, **kw: SimpleNamespace(x=pt_a[0], y=pt_a[1], yaw_deg=0.0, yaw_known=True, confidence=0.95),
+    )
+    monkeypatch.setattr(mg_mod, "pitch_to_top_down", lambda *a, **kw: None)
+    monkeypatch.setattr(mg_mod, "has_jump_prompt", lambda *a, **kw: True)
+    monkeypatch.setattr(
+        mg_mod,
+        "weighted_astar_plan",
+        lambda *a, **kw: WeightedPath(
+            waypoints=(
+                WeightedWaypoint(*pt_a, jump=False),
+                WeightedWaypoint(*pt_b, jump=False),
+                WeightedWaypoint(*pt_c, jump=True),
+                WeightedWaypoint(*pt_d, jump=False),
+            ),
+            total_cost=5.0,
+            reachable=True,
+        ),
+    )
+
+    events: list[tuple[str, float]] = []
+    orig_jump_phase = mg_mod._execute_planned_step_jump_phase
+
+    def _trace_chord(_rt, _drv, *, rel_yaw_deg: float, distance_m: float, **_kw) -> _ChordExecOutcome:
+        events.append(("chord", float(rel_yaw_deg)))
+        return _ChordExecOutcome(
+            executed_m=distance_m,
+            effective_move_s=distance_m / 2.9,
+            elapsed_s=0.3,
+            motion_verified=True,
+        )
+
+    def _trace_jump(ctx, st, **kw):
+        events.append(("jump", float(ctx.pose.y)))
+        return orig_jump_phase(ctx, st, **kw)
+
+    monkeypatch.setattr(mg_mod, "_execute_modulated_chord", _trace_chord)
+    monkeypatch.setattr(mg_mod, "_execute_planned_step_jump_phase", _trace_jump)
+
+    class _Adapter:
+        bindings = {"jump": "space"}
+
+        def _down(self, _k: object) -> None:
+            pass
+
+        def _up(self, _k: object) -> None:
+            pass
+
+    class _Drv:
+        adapter = _Adapter()
+        sprint_controller = SimpleNamespace(is_active=lambda _f: False)
+
+        def move(self, _f: float, _s: float) -> None:
+            pass
+
+        def turn(self, _dx: int, _dy: int = 0) -> None:
+            pass
+
+        def set_sprint(self, _w: bool, **_: object) -> None:
+            pass
+
+        def release_all(self) -> None:
+            pass
+
+    fake_frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    rt = SimpleNamespace(
+        stopped=False,
+        log=lambda *a, **kw: None,
+        sleep=lambda s: clock_t.__setitem__(0, clock_t[0] + float(s)),
+        capture=lambda: fake_frame,
+    )
+    res = run_minimap_goto(
+        rt,
+        island_id="fin_approach_island",
+        target_x=pt_d[0],
+        target_y=pt_d[1],
+        standby_sec=0.0,
+        cache_root=cache_root / "islands",
+        motion_driver=_Drv(),
+        checkpoint_density="low",
+        fixed_camera=True,
+        prefer_navmesh=False,
+        precision_final_approach=False,
+        clock_fn=lambda: clock_t[0],
+    )
+    assert res.succeeded
+    assert len(events) >= 2
+    assert events[0][0] == "chord" and abs(abs(events[0][1]) - 180.0) < 15.0, f"expected chord to takeoff B first, got {events}"
+    assert events[1][0] == "jump" and events[1][1] >= 120.0, f"expected jump only after reaching takeoff B, got {events}"
+
+    # 2. 落地后复用 _advance_safe_waypoints：8px 内的后续跳跃点或穿墙后继路点均不得被误跳过
+    pose = PoseEstimator2D(x=136.0, y=136.0, yaw_deg=0.0, config=PoseConfig(tile_px=32.0))
+    ctx = mg_mod._GotoSession(
+        runtime=rt,
+        driver=_Drv(),
+        store=IslandCacheStore(cache_root / "islands"),
+        runtime_base=tmp_path / "rt",
+        pub=SimpleNamespace(publish=lambda **_: None),
+        cid="fin_approach_island",
+        planet_name="测试星",
+        grid=grid,
+        nav_graph=None,
+        wg=wg,
+        eff_wg=wg,
+        coord_mapper=mapper,
+        pano_cache=None,
+        h_rect=None,
+        session=SimpleNamespace(),
+        self_name="",
+        active_trees=[],
+        ov_rev=0,
+        pw=640,
+        ph=640,
+        res_px=32,
+        cell_m=0.6,
+        px_per_m=32.0 / 0.6,
+        clearance_map=np.ones((20, 20), dtype=np.float32),
+        pose=pose,
+        resolved_density=MapCheckpointDensity.LOW,
+        fixed_camera=True,
+        prefer_navmesh=False,
+        standby_sec=0.0,
+        anc0_yaw_known=True,
+        precision_final_approach=False,
+        max_leg_sec=45.0,
+        cal={},
+        clock_fn=lambda: clock_t[0],
+    )
+    wall_xz = mapper.cell_to_world_xy(*mapper.pano_to_cell(165.0, 136.0))
+    wall = DynamicBarrierSegment(
+        center_xz=wall_xz,
+        normal_xz=(1.0, 0.0),
+        tangent_xz=(0.0, 1.0),
+        half_width_m=0.5,
+        thickness_m=0.3,
+        kind=BarrierKind.CONFIRMED_AIR_WALL,
+        hits=2,
+    )
+    st = mg_mod._GotoLegState(
+        active_seq=0,
+        tx=200.0,
+        ty=136.0,
+        cur_path=WeightedPath(
+            waypoints=(
+                WeightedWaypoint(136.0, 136.0, jump=True),
+                WeightedWaypoint(139.0, 136.0, jump=False),  # 距落点 3px <= 8px
+                WeightedWaypoint(195.0, 136.0, jump=False),  # 穿墙后继点
+            ),
+            total_cost=2.0,
+            reachable=True,
+        ),
+        goal_xy=(195.0, 136.0),
+        wp_idx=1,
+        reached_count=0,
+        leg_start_t=0.0,
+        last_tick_t=0.0,
+        last_poll_t=0.0,
+        last_progress_log_t=0.0,
+        sprint_since=None,
+        jumper=JumpThrottler(),
+        step_timing=MotionProfile().step_execution_timing(),
+        jump_prompt_latched=False,
+        stall_det=StallDetector(),
+        lk_monitor=SparseLkMotionMonitor(),
+        speed_est=OnlineSpeedEstimator(),
+        anchor_ref_xy=(136.0, 136.0),
+        yaw_vector_calibrated=True,
+        last_body_yaw_deg=90.0,
+        prev_elev_m=None,
+        prev_frame=fake_frame,
+        standby_until=None,
+    )
+    st.air_wall_tracker._barriers.append(wall)
+    blocked = mg_mod._advance_safe_waypoints(ctx, st, tol_px=8.0, ref_xy=(136.0, 136.0))
+    assert blocked is True
+    assert st.wp_idx == 1

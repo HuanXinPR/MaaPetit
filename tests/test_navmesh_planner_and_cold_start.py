@@ -288,13 +288,18 @@ def test_minimap_goto_cache_only_without_pano_and_fixed_camera(tmp_path: Path, m
     assert store.load_pano(island_id) is None
 
     # 初始相机朝北 (0°)，目标在正东 (300, 80) —— 固定视角应直接发右移 (right > 0.8) 且 0 次 turn()！
-    monkeypatch.setattr(
-        "maapetit.agent.action.minimap_goto._locate_player_anchor",
-        lambda *a, **kw: SimpleNamespace(x=80.0, y=80.0, yaw_deg=0.0, yaw_known=True, confidence=0.95),
-    )
+    def _locate_track(*_a: object, **kw: object) -> SimpleNamespace:
+        pred = kw.get("predicted_xy")
+        if isinstance(pred, tuple):
+            return SimpleNamespace(x=float(pred[0]), y=float(pred[1]), yaw_deg=0.0, yaw_known=True, confidence=0.95)
+        return SimpleNamespace(x=80.0, y=80.0, yaw_deg=0.0, yaw_known=True, confidence=0.95)
+
+    monkeypatch.setattr("maapetit.agent.action.minimap_goto._locate_player_anchor", _locate_track)
     monkeypatch.setattr("maapetit.agent.action.minimap_goto.pitch_to_top_down", lambda *a, **kw: None)
 
-    fake_frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    rng = np.random.default_rng(7)
+    base_tex = rng.integers(40, 215, size=(720, 1280, 3), dtype=np.uint8)
+    clock_t = [0.0]
     turns: list[tuple[int, int]] = []
     moves: list[tuple[float, float]] = []
 
@@ -304,11 +309,12 @@ def test_minimap_goto_cache_only_without_pano_and_fixed_camera(tmp_path: Path, m
         def log(self, _m: str, **_: object) -> None:
             pass
 
-        def sleep(self, _s: float) -> None:
-            pass
+        def sleep(self, s: float) -> None:
+            clock_t[0] += float(s)
 
         def capture(self) -> np.ndarray:
-            return fake_frame
+            shift = int(round(clock_t[0] * 180.0))
+            return np.roll(base_tex, -shift, axis=1)
 
     class _FakeDriver:
         adapter = SimpleNamespace(bindings={})
@@ -335,6 +341,7 @@ def test_minimap_goto_cache_only_without_pano_and_fixed_camera(tmp_path: Path, m
         cache_root=cache_root / "islands",
         motion_driver=_FakeDriver(),
         fixed_camera=True,
+        clock_fn=lambda: clock_t[0],
     )
     assert res.succeeded
     assert res.reached_targets == 1
@@ -519,11 +526,13 @@ def test_minimap_goto_cache_only_skips_pano_cache_and_waits_for_jump_prompt(
         raise AssertionError("cache-only mode must not instantiate IslandPanoramaCache")
 
     monkeypatch.setattr(mg_mod, "_build_in_memory_pano_cache", _forbid_pano_cache)
-    monkeypatch.setattr(
-        mg_mod,
-        "_locate_player_anchor",
-        lambda *a, **kw: SimpleNamespace(x=80.0, y=80.0, yaw_deg=90.0, yaw_known=True, confidence=0.95),
-    )
+    def _locate_step(*_a: object, **kw: object) -> SimpleNamespace:
+        pred = kw.get("predicted_xy")
+        if isinstance(pred, tuple):
+            return SimpleNamespace(x=float(pred[0]), y=float(pred[1]), yaw_deg=90.0, yaw_known=True, confidence=0.95)
+        return SimpleNamespace(x=80.0, y=80.0, yaw_deg=90.0, yaw_known=True, confidence=0.95)
+
+    monkeypatch.setattr(mg_mod, "_locate_player_anchor", _locate_step)
     monkeypatch.setattr(mg_mod, "pitch_to_top_down", lambda *a, **kw: None)
     # 规划一条包含显式跳跃路点的短路径
     monkeypatch.setattr(
@@ -546,7 +555,9 @@ def test_minimap_goto_cache_only_skips_pano_cache_and_waits_for_jump_prompt(
 
     jump_taps: list[str] = []
     releases: list[int] = []
-    fake_frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    rng = np.random.default_rng(11)
+    base_tex = rng.integers(40, 215, size=(720, 1280, 3), dtype=np.uint8)
+    clock_t = [0.0]
 
     class _FakeAdapter:
         bindings = {"jump": "space"}
@@ -579,11 +590,12 @@ def test_minimap_goto_cache_only_skips_pano_cache_and_waits_for_jump_prompt(
         def log(self, _m: str, **_: object) -> None:
             pass
 
-        def sleep(self, _s: float) -> None:
-            pass
+        def sleep(self, s: float) -> None:
+            clock_t[0] += float(s)
 
         def capture(self) -> np.ndarray:
-            return fake_frame
+            shift = int(round(clock_t[0] * 180.0))
+            return np.roll(base_tex, shift, axis=0)
 
     res = run_minimap_goto(
         _FakeRuntime(),
@@ -595,6 +607,7 @@ def test_minimap_goto_cache_only_skips_pano_cache_and_waits_for_jump_prompt(
         motion_driver=_FakeDriver(),
         fixed_camera=True,
         prefer_navmesh=False,
+        clock_fn=lambda: clock_t[0],
     )
     assert res.succeeded
     # 必须恰好触发 1 次定时跳跃（down+up space），绝不在提示亮前盲按、也不在亮起两帧内连按
@@ -887,7 +900,19 @@ def test_minimap_goto_low_density_long_multiturn_zero_midwalk_map_opens(tmp_path
     monkeypatch.setattr(mg_mod, "_locate_player_anchor", _fake_locate)
     monkeypatch.setattr(mg_mod, "pitch_to_top_down", lambda *_a, **_kw: None)
 
-    fake_frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    rng = np.random.default_rng(19)
+    # 构造非周期平滑合成地形（无周期方格混叠），并按 SparseLk 默认 (px_per_m_x=175, px_per_m_z=65) 比例滚动
+    coarse = rng.integers(50, 210, size=(36, 64, 3), dtype=np.uint8)
+    base_tex = cv2.resize(coarse, (1280, 720), interpolation=cv2.INTER_CUBIC)
+    for _ in range(180):
+        cx = int(rng.integers(20, 1260))
+        cy = int(rng.integers(20, 700))
+        rad = int(rng.integers(6, 16))
+        col = tuple(int(c) for c in rng.integers(30, 240, size=3))
+        cv2.circle(base_tex, (cx, cy), rad, col, -1)
+    clock_t = [0.0]
+    world_shift = [0.0, 0.0]
+    active_cmd = [0.0, 0.0]
 
     class _FakeRuntime:
         stopped = False
@@ -895,18 +920,27 @@ def test_minimap_goto_low_density_long_multiturn_zero_midwalk_map_opens(tmp_path
         def log(self, _m: str, **_: object) -> None:
             pass
 
-        def sleep(self, _s: float) -> None:
-            pass
+        def sleep(self, s: float) -> None:
+            dt = float(s)
+            clock_t[0] += dt
+            n = math.hypot(active_cmd[0], active_cmd[1])
+            if n > 0.1:
+                uf, ur = active_cmd[0] / n, active_cmd[1] / n
+                # 模拟 1.6 m/s 有效观测速率（eta_fwd≈0.55 >= 0.25，且 0.55s 帧间位移处于 LK 3 层金字塔精准跟踪窗内）
+                world_shift[0] -= ur * 1.6 * 175.0 * dt
+                world_shift[1] += uf * 1.6 * 65.0 * dt
 
         def capture(self) -> np.ndarray:
-            return fake_frame
+            sx = int(round(world_shift[0]))
+            sy = int(round(world_shift[1]))
+            return np.roll(np.roll(base_tex, sx, axis=1), sy, axis=0)
 
     class _FakeDriver:
         adapter = SimpleNamespace(bindings={})
         sprint_controller = SimpleNamespace(is_active=lambda _f: False)
 
-        def move(self, _f: float, _s: float) -> None:
-            pass
+        def move(self, fwd: float, strafe: float) -> None:
+            active_cmd[0], active_cmd[1] = float(fwd), float(strafe)
 
         def turn(self, _dx: int, _dy: int = 0) -> None:
             pass
@@ -915,7 +949,7 @@ def test_minimap_goto_low_density_long_multiturn_zero_midwalk_map_opens(tmp_path
             pass
 
         def release_all(self) -> None:
-            pass
+            active_cmd[0], active_cmd[1] = 0.0, 0.0
 
     # 1. 纯开环（precision_final_approach=False）：全长 >20m 绕墙路线仅开图 1 次（起点），0 次中途开图！
     res_blind = run_minimap_goto(
@@ -930,6 +964,7 @@ def test_minimap_goto_low_density_long_multiturn_zero_midwalk_map_opens(tmp_path
         fixed_camera=True,
         prefer_navmesh=False,
         precision_final_approach=False,
+        clock_fn=lambda: clock_t[0],
     )
     assert res_blind.succeeded
     assert len(locate_calls) == 1, f"Expected 1 total map open (0 mid-walk), got {len(locate_calls)}"
@@ -948,6 +983,7 @@ def test_minimap_goto_low_density_long_multiturn_zero_midwalk_map_opens(tmp_path
         fixed_camera=True,
         prefer_navmesh=False,
         precision_final_approach=True,
+        clock_fn=lambda: clock_t[0],
     )
     assert res_trim.succeeded
     assert len(locate_calls) == 2, f"Expected 2 total map opens (start + 1 final trim), got {len(locate_calls)}"
@@ -1010,7 +1046,9 @@ def test_minimap_goto_never_skips_lookahead_cliff_lip_jump(tmp_path: Path, monke
     prompt_seq = iter([False, False, True, False, False])
     monkeypatch.setattr(mg_mod, "has_jump_prompt", lambda *_a, **_kw: next(prompt_seq, False))
     space_events: list[str] = []
-    fake_frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    rng = np.random.default_rng(23)
+    base_tex = rng.integers(35, 220, size=(720, 1280, 3), dtype=np.uint8)
+    clock_t = [0.0]
 
     class _FakeAdapter:
         bindings = {"jump": "space"}
@@ -1043,11 +1081,12 @@ def test_minimap_goto_never_skips_lookahead_cliff_lip_jump(tmp_path: Path, monke
         def log(self, _m: str, **_: object) -> None:
             pass
 
-        def sleep(self, _s: float) -> None:
-            pass
+        def sleep(self, s: float) -> None:
+            clock_t[0] += float(s)
 
         def capture(self) -> np.ndarray:
-            return fake_frame
+            shift = int(round(clock_t[0] * 180.0))
+            return np.roll(base_tex, shift, axis=0)
 
     res = run_minimap_goto(
         _FakeRuntime(),
@@ -1061,6 +1100,7 @@ def test_minimap_goto_never_skips_lookahead_cliff_lip_jump(tmp_path: Path, monke
         fixed_camera=True,
         prefer_navmesh=False,
         precision_final_approach=False,
+        clock_fn=lambda: clock_t[0],
     )
     assert res.succeeded
     assert space_events.count("down:space") == 1, f"Expected exactly 1 timed jump at cliff lip, got {space_events}"
