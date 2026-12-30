@@ -2120,9 +2120,12 @@ def test_fixed_camera_false_with_precision_final_approach_still_verifies_on_map(
     assert res.succeeded is False
     assert anchor_calls[0] >= 2
 
-    # 扩展回归（第5轮项3）：一格短程（0.6m，(4,8)->(5,8)）在「完全静止」与「低纹理亮度逐帧漂移」下均不得误报抵达
+    # 扩展回归（第5轮项3 + 宽限期防误判）：一格短程（0.6m，(4,8)->(5,8)）在「纯静止」「低纹理亮度漂移」与
+    # 「高纹理静止帧（触发 SparseLk 宽限期 FREE 且 d_fwd_m=0）」下均不得误报抵达
     one_cell_goal = grid.cell_to_world(5, 8)
-    for mode in ("static", "brightness_drift"):
+    rng = np.random.default_rng(42)
+    textured_static_fr = rng.integers(30, 225, size=(720, 1280, 3), dtype=np.uint8)
+    for mode in ("static", "brightness_drift", "textured_static"):
         clock_t[0] = 0.0
         anchor_calls[0] = 0
         frame_tick = [0]
@@ -2131,6 +2134,8 @@ def test_fixed_camera_false_with_precision_final_approach_still_verifies_on_map(
             frame_tick[0] += 1
             if _mode == "static":
                 return fake_fr
+            if _mode == "textured_static":
+                return textured_static_fr
             val = int(70 + (frame_tick[0] % 15) * 4)
             return np.full((720, 1280, 3), val, dtype=np.uint8)
 

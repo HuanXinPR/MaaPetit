@@ -1835,6 +1835,7 @@ def _finalize_air_wall_probe_result(
             st.cur_path = WeightedPath(waypoints=(), total_cost=float("inf"), reachable=False)
             st.wp_idx = 0
             st.final_refined_leg = False
+            st.last_tick_t = ctx.clock_fn()
             if float(ctx.standby_sec) <= 0.0:
                 return (
                     True,
@@ -2886,7 +2887,20 @@ def _execute_continuous_step_phase(
             elif lk_sample.verdict == MotionVerdict.FREE:
                 st.lk_blocked_streak = 0
                 st.stall_det.reset(frame=cur_frame, now=now, reset_ticks=True)
-                step_motion_verified = True
+                # 宽限期与停滞首帧中 SparseLkMotionMonitor 也会返回 FREE(d_fwd_m=0, eta_fwd=0)；
+                # 必须与弦段执行器共用同一真实光流位移判据，避免带纹理静止短程误报已验证移动。
+                lk_wall_slide_like = (
+                    int(lk_sample.inliers) >= 6
+                    and float(lk_sample.eta_lat) >= 0.28
+                    and float(lk_sample.eta_fwd) < 0.65
+                )
+                if (
+                    (not lk_wall_slide_like)
+                    and int(lk_sample.inliers) >= 4
+                    and float(lk_sample.eta_fwd) >= 0.25
+                    and math.hypot(float(lk_sample.d_fwd_m), float(lk_sample.d_right_m)) >= 0.06
+                ):
+                    step_motion_verified = True
             elif lk_sample.verdict == MotionVerdict.LOW_TEXTURE:
                 st.lk_blocked_streak = 0
                 has_struct_mot = st.prev_frame is not None and _has_structural_frame_motion(

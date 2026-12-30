@@ -694,10 +694,40 @@ def test_untagged_flat_import_never_overwrites_account_tagged_directory(tmp_path
         assert res_u.island_id != res_a.island_id, f"untagged import overwrote account A dir under active_uid={active_uid!r}"
         assert store.load_calibration(res_a.island_id).get("v_walk_px_s") == 88.88
         assert (store.load_meta(res_a.island_id) or {}).get("account_tag") == tag_a
+        if active_uid == "200000002":
+            tag_b = account_cache_tag("200000002")
+            assert res_u.island_id.endswith(f"_{tag_b}")
+            assert (store.load_meta(res_u.island_id) or {}).get("account_tag") == tag_b
+
+    # 3. 即使导入 bundle 显式携带了旧账号 A 的 island_id，在账号 B 或未知 UID 下也严禁覆写账号 A 目录
+    stale_id_bundle = FlatMapBundle(
+        img.copy(),
+        cgrid,
+        cell_meters=0.6,
+        registration={"island_id": res_a.island_id, "map_source": "flat"},
+    )
+    for active_uid in ("", "200000002"):
+        with patch("maapetit.agent.action._island_flat.resolve_active_cache_uid", return_value=active_uid):
+            res_s = run_flat_map_import(
+                rt,
+                store=store,
+                detector=det,
+                bundle=stale_id_bundle,
+                planet_name="home",
+                resolution_px=6,
+                export_diagnostic=False,
+                refresh_approach=_refresh_approach_points,
+                save_artifacts=_save_island_artifacts,
+                result_cls=lambda ok, iid, *a, **kw: SimpleNamespace(succeeded=ok, island_id=iid),
+                detect_objects=False,
+            )
+        assert res_s.succeeded
+        assert res_s.island_id != res_a.island_id
+        assert store.load_calibration(res_a.island_id).get("v_walk_px_s") == 88.88
 
 
 def test_redact_sensitive_path_text_handles_brackets_commas_trailing_spaces_and_never_raises() -> None:
-    """回归（第5轮项7）：合法特殊字符（[] , ;）完整脱敏，尾随空格与异常对象绝不抛错。"""
+    """回归（第5轮项7）：合法特殊字符（[] {} （） , ;）及未配对括号目录完整脱敏，尾随空格与异常对象绝不抛错。"""
     cases = [
         (r"C:\Users\Example [Work]\AppData\Uid_123456\nav.bin", "<path>/nav.bin"),
         (r"Error [C:\Users\Example [Work]\nav.bin] failed", "Error [<path>/nav.bin] failed"),
@@ -705,6 +735,16 @@ def test_redact_sensitive_path_text_handles_brackets_commas_trailing_spaces_and_
         (r"C:\Users\Alice\dir;v2\secret.dat", "<path>/secret.dat"),
         (r"C:\Users\Alice\a.nav, D:\Users\Bob\b.btid", "<path>/a.nav, <path>/b.btid"),
         (r"failed: C:\Users\Alice\foo.bin, retry later", "failed: <path>/foo.bin, retry later"),
+        (r"C:\Users\Alice{1}\secret.nav", "<path>/secret.nav"),
+        (r"C:\Users\Alice（1）\secret.nav", "<path>/secret.nav"),
+        (r"C:\Users\Alice\dir\{guid-123}\secret.nav", "<path>/secret.nav"),
+        (r"C:\Users\Alice]b\secret.nav", "<path>/secret.nav"),
+        (r"C:\Users\Alice)b\secret.nav", "<path>/secret.nav"),
+        (r"C:\Users\Alice\My (bad] path\secret.nav", "<path>/secret.nav"),
+        (r"C:\Users\Alice\My [bad) path\secret.nav", "<path>/secret.nav"),
+        (r"C:\Users\Alice\sub)next\secret.nav", "<path>/secret.nav"),
+        (r"C:\Users\Alice\sub]next\secret.nav", "<path>/secret.nav"),
+        (r"C:\Users\Alice\My Folder (v1]\sub)extra", "<path>/sub)extra"),
         ("C:\\Users\\Alice\\foo.bin ", "<path>/foo.bin "),
         ("C:\\Users\\Alice ", "<path> "),
         ("C:\\Users\\Alice\\Uid_99887766   ", "<path>/Uid_<redacted>   "),
@@ -712,7 +752,7 @@ def test_redact_sensitive_path_text_handles_brackets_commas_trailing_spaces_and_
     for raw, expected in cases:
         out = redact_sensitive_path_text(raw)
         assert out == expected, f"raw={raw!r} -> {out!r} != {expected!r}"
-        for secret in ("Example", "Alice", "Bob", "123456", "99887766", "AppData"):
+        for secret in ("Example", "Alice", "Bob", "123456", "99887766", "AppData", "guid-123", "My Folder"):
             assert secret not in out
 
     class _BadStr:
@@ -755,7 +795,7 @@ def test_synthetic_game_cache_pano_stays_cache_only_and_uses_cold_phase_lock(tmp
     assert is_synthetic_cache_pano(meta) is True
     assert is_synthetic_cache_pano({"map_source": "pano"}) is False
 
-    rt = SimpleNamespace(stopped=False, log=lambda *a, **kw: None)
+    rt = SimpleNamespace(stopped=False, log=lambda *a, **kw: None, capture=lambda: np.zeros((720, 1280, 3), dtype=np.uint8))
     with patch("maapetit.agent.action.minimap_goto.resolve_active_cache_uid", return_value="300000003"):
         loaded = _load_verified_island_cache(
             rt,
@@ -813,3 +853,25 @@ def test_synthetic_game_cache_pano_stays_cache_only_and_uses_cold_phase_lock(tmp
         zoom_reading=gd_cal.zoom_reader.read(fr),
     )
     assert res_atlas is None
+
+    # ImageRecognitionCalibrator / match_existing_island_id / run_calibrate_motion 同样绝不把合成预览图当真实全景底图
+    from maapetit.agent.action.motion_calibrate_action import run_calibrate_motion
+    from maapetit.agent.navigation.map_rectify import match_existing_island_id
+    from maapetit.agent.navigation.positioning import ImageRecognitionCalibrator
+
+    store.save_center_thumb(cid, pano_preview)
+    store.save_objects(cid, MapObjectResult())
+    assert match_existing_island_id(store.root, "home", pano_preview) is None
+    cal_res = run_calibrate_motion(rt, island_id=cid, cache_root=store.root)
+    assert cal_res.succeeded is False and cal_res.reason == "synthetic_cache_pano_unsupported"
+
+    fake_summary = SimpleNamespace(
+        succeeded=True, final_state=SimpleNamespace(value="in_view"), pan_steps=0, zoomed_to_max=True,
+        reached_boundary=False, elapsed_seconds=0.1, message="ok", frame=fr, detection=None,
+    )
+    with (
+        patch("maapetit.agent.navigation.positioning.resolve_active_cache_uid", return_value="300000003"),
+        patch("maapetit.agent.navigation.positioning.locate_player_on_map_closed_loop", return_value=fake_summary),
+        patch("maapetit.agent.navigation.positioning.close_map_safe"),
+    ):
+        assert ImageRecognitionCalibrator().calibrate(rt, cache_root=store.root, island_id=cid) is None

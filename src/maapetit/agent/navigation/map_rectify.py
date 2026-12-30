@@ -483,6 +483,8 @@ def match_existing_island_id(
             continue
         if not isinstance(meta, dict):
             continue
+        if str(meta.get("map_source") or "").strip().lower() == "game_cache":
+            continue
         same_name = slugify_planet_name(meta.get("planet_name")) == target_slug
         # 星球名有效时它是硬约束（按前缀 2 字比，容忍 OCR 抖动）：
         # 软化成 +0.02 权重会把星海星的数据直接写进梨子星目录

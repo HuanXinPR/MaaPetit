@@ -41,7 +41,7 @@ _QUOTED_ABS_PATH_RE = re.compile(
     r"""(?P<q>['"])(?P<path>(?:[A-Za-z]:[\\/]|\\\\[^\\/\r\n]+[\\/]|/(?:Users|home|var|tmp|mnt|opt|root)/)[^'"<>|\r\n]+)(?P=q)"""
 )
 _UNQUOTED_ABS_PATH_RE = re.compile(
-    rf"""{_ABS_PATH_PREFIX_PAT}(?:[^'"<>|;,\r\n（）{{}}：:]|:(?=[\\/])|[;,](?!\s*{_ABS_PATH_PREFIX_PAT}))+"""
+    rf"""{_ABS_PATH_PREFIX_PAT}(?:[^'"<>|;,\r\n：:]|:(?=[\\/])|[;,](?!\s*{_ABS_PATH_PREFIX_PAT}))+"""
 )
 _SAFE_FILE_EXT_RE = re.compile(r"\.[A-Za-z0-9]{1,8}$")
 _USER_HOME_PARENT_DIRS = frozenset({"users", "home"})
@@ -61,16 +61,25 @@ class AmbiguousGameCacheAccountError(ValueError):
 
 
 def _split_unbalanced_closing_brackets(raw_path: str) -> tuple[str, str]:
-    """在首次出现未配对的 `)` 或 `]` 处截断路径，完整保留路径内合法括号（如 `(x86)` / `[Work]`）。"""
+    """仅当末尾括号位于最终文件名之后（后续无路径分隔符且紧跟结尾或空白/标点）时截断外围说明括号。
+
+    路径内部合法字符（如 `(x86)`、`[Work]`、`{guid}`、`（1）` 乃至未配对 `]`/`)` 目录名）全部保留参与脱敏，
+    杜绝中途截断导致后段路径泄露。
+    """
     stack: list[str] = []
-    pairs = {")": "(", "]": "["}
+    pairs = {")": "(", "]": "[", "）": "（"}
     for idx, ch in enumerate(raw_path):
-        if ch in ("(", "["):
+        rest = raw_path[idx + 1 :]
+        has_later_sep = ("\\" in rest) or ("/" in rest)
+        if ch == "（" and not has_later_sep:
+            # 路径末段之后出现全角中文说明（如 `Uid_123（权限不足）`），在 `（` 处截断保留中文说明。
+            return raw_path[:idx], raw_path[idx:]
+        if ch in ("(", "[", "（"):
             stack.append(ch)
         elif ch in pairs:
             if stack and stack[-1] == pairs[ch]:
                 stack.pop()
-            else:
+            elif not has_later_sep and (not rest or (not rest[0].isalnum())):
                 return raw_path[:idx], raw_path[idx:]
     return raw_path, ""
 

@@ -22,7 +22,7 @@ from maapetit.paths import app_root
 
 from .axis_intersection_calibrator import AxisIntersectionCalibrator
 from .coordinates import IslandCoordinateMapper
-from .game_cache_map import check_existing_cache_account, resolve_active_cache_uid
+from .game_cache_map import check_existing_cache_account, is_synthetic_cache_pano, resolve_active_cache_uid
 from .grid_diff_localizer import GridDiffCalibrator
 from .island_cache import IslandCacheStore, load_player_name
 from .map_player_locator import (
@@ -295,7 +295,7 @@ class ImageRecognitionCalibrator:
             for cid in cids:
                 pano_bgr = store.load_pano(cid)
                 meta = store.load_meta(cid)
-                if pano_bgr is None or not meta:
+                if pano_bgr is None or not meta or is_synthetic_cache_pano(meta):
                     continue
                 if check_existing_cache_account(meta, island_id=cid, active_uid=active_uid) != "ok":
                     continue

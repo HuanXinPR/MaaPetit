@@ -110,6 +110,11 @@ def run_calibrate_motion(
     if pano is None or grid is None or objs is None:
         runtime.log(f"岛屿缓存「{found_id}」缺失底图、栅格或对象文件，无法执行校准。")
         return CalibrateMotionResult(False, "cache_corrupted", island_id=found_id, planet_name=planet_name)
+    from maapetit.agent.navigation.game_cache_map import is_synthetic_cache_pano
+
+    if is_synthetic_cache_pano(meta):
+        runtime.log(f"岛屿缓存「{found_id}」仅包含纯缓存合成预览图，无法执行全景图像移速标定，请先完成 M 图建图。")
+        return CalibrateMotionResult(False, "synthetic_cache_pano_unsupported", island_id=found_id, planet_name=planet_name)
 
     planet_name = str(meta.get("planet_name") or planet_name or found_id)
     pano_cache = IslandPanoramaCache(config=ISLAND_2D_CONFIG, scale=float(meta.get("scale", 1.0) or 1.0))

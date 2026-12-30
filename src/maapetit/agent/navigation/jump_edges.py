@@ -349,14 +349,37 @@ def load_or_build_jump_edges(cache_path: Path | str | None, key: str, builder: C
 
 
 def rebuild_terrain_jumps(terrain: HeightTerrain, walkable: MaskBool) -> HeightTerrain:
-    """当旧版缓存 `HeightTerrain` 规则版本过期时，基于已持久化高程与可走掩码自动重建新版跳边表。"""
+    """当旧版缓存 `HeightTerrain` 规则版本过期时，基于已持久化高程与可走掩码自动重建新版跳边表。
+
+    对非 1:1 细粒度栅格（如默认 `16 px` 世界格 / `6 px` 导航格，`cell_meters ≈ 0.225 m < 0.6 m`），
+    先降采样回 `0.6 m` 世界格空间生成跳边再经 `remap_jump_edges` 吸附映射回导航栅格，
+    保证台阶跨 1 细格缝隙不断连且跳跃代价与 `build_grid_terrain` 一致。
+    """
     walk = np.asarray(walkable, dtype=bool)
     h = np.asarray(terrain.height, dtype=np.float32)
-    if walk.shape != h.shape or not np.isfinite(h).any():
-        return HeightTerrain(h, float(terrain.cell_meters), None, rules_version=JUMP_RULES_VERSION)
-    edges = build_jump_edges(h, walk)
-    jumps = remap_jump_edges(edges, (h.shape[0], h.shape[1]), (h.shape[0], h.shape[1]), walk, h, float(terrain.cell_meters))
-    return HeightTerrain(h, float(terrain.cell_meters), jumps, rules_version=JUMP_RULES_VERSION)
+    cell_m = float(terrain.cell_meters)
+    if walk.shape != h.shape or not np.isfinite(h).any() or not (np.isfinite(cell_m) and cell_m > 0.0):
+        return HeightTerrain(h, cell_m, None, rules_version=JUMP_RULES_VERSION)
+    gh, gw = int(h.shape[0]), int(h.shape[1])
+    if cell_m < LEVEL_M * 0.85:
+        src_h = max(1, int(round(gh * cell_m / LEVEL_M)))
+        src_w = max(1, int(round(gw * cell_m / LEVEL_M)))
+        world_h = resample_height(h, (src_h, src_w))
+        world_walk = np.zeros((src_h, src_w), dtype=bool)
+        for wr in range(src_h):
+            r0 = int(np.floor(wr * gh / float(src_h)))
+            r1 = max(r0 + 1, int(np.ceil((wr + 1) * gh / float(src_h))))
+            for wc in range(src_w):
+                c0 = int(np.floor(wc * gw / float(src_w)))
+                c1 = max(c0 + 1, int(np.ceil((wc + 1) * gw / float(src_w))))
+                if np.isfinite(world_h[wr, wc]) and bool(np.any(walk[r0:r1, c0:c1])):
+                    world_walk[wr, wc] = True
+        edges = build_jump_edges(world_h, world_walk)
+        jumps = remap_jump_edges(edges, (src_h, src_w), (gh, gw), walk, h, cell_m)
+    else:
+        edges = build_jump_edges(h, walk)
+        jumps = remap_jump_edges(edges, (gh, gw), (gh, gw), walk, h, cell_m)
+    return HeightTerrain(h, cell_m, jumps, rules_version=JUMP_RULES_VERSION)
 
 
 def height_cover(height: Frame, walkable: MaskBool) -> float:

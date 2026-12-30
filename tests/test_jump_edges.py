@@ -325,6 +325,50 @@ class JumpEdgeTests(unittest.TestCase):
             self.assertEqual(rebuilt_calls[0], 1)
             self.assertEqual(len(cached_again), 2)
 
+            # 非 1:1 (16px 世界格 / 6px 导航格, cell_m=0.225m) 旧版 grid.npz 且台阶沿夹 1 导航格不可走缝隙：
+            # rebuild_terrain_jumps 须先降采样回 0.6m 世界格再映射，完整恢复上下跳边且双向可达！
+            from maapetit.agent.navigation.jump_edges import build_grid_terrain
+
+            world_h = np.zeros((24, 24), dtype=np.float32)
+            world_h[:, 12:] = 0.60
+            nav_gh, nav_gw = 64, 64
+            cell_m_fine = 0.6 * (24.0 / 64.0)  # 0.225 m
+            fine_cost = np.ones((nav_gh, nav_gw), dtype=np.float32)
+            fine_cost[:, 32] = np.inf  # 台阶沿 1 导航格宽不可走缝隙
+            fine_terrain = build_grid_terrain(
+                world_h, walkable=np.isfinite(fine_cost), grid_shape=(nav_gh, nav_gw), cell_meters=cell_m_fine,
+            )
+            assert fine_terrain is not None and fine_terrain.jumps is not None
+            fine_grid = WeightedTraversableGrid(
+                cost=fine_cost,
+                jump_mask=np.zeros((nav_gh, nav_gw), dtype=np.uint8),
+                terrain_code=np.zeros((nav_gh, nav_gw), dtype=np.uint8),
+                resolution_px=6,
+                pano_w=nav_gw * 6,
+                pano_h=nav_gh * 6,
+                terrain=fine_terrain,
+            )
+            fine_npz = Path(tmp) / "legacy_fine_grid.npz"
+            fine_grid.save(fine_npz)
+            with np.load(fine_npz, allow_pickle=False) as raw_f:
+                fine_payload = {k: raw_f[k] for k in raw_f.files if k != "jump_rules_version"}
+            keep_up_f = fine_payload["jump_kind"] == 0
+            for k in ("jump_u", "jump_v", "jump_cost", "jump_kind"):
+                fine_payload[k] = fine_payload[k][keep_up_f]
+            np.savez_compressed(fine_npz, **fine_payload)
+
+            reloaded_fine = WeightedTraversableGrid.load(fine_npz)
+            self.assertIsNotNone(reloaded_fine.terrain)
+            assert reloaded_fine.terrain is not None and reloaded_fine.terrain.jumps is not None
+            self.assertGreater(reloaded_fine.terrain.jumps.kinds.get("up", 0), 0)
+            self.assertGreater(reloaded_fine.terrain.jumps.kinds.get("down", 0), 0)
+            self.assertTrue(
+                weighted_astar_plan(reloaded_fine, reloaded_fine.cell_to_world(10, 32), reloaded_fine.cell_to_world(50, 32)).reachable
+            )
+            self.assertTrue(
+                weighted_astar_plan(reloaded_fine, reloaded_fine.cell_to_world(50, 32), reloaded_fine.cell_to_world(10, 32)).reachable
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

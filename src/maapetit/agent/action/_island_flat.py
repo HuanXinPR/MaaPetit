@@ -26,7 +26,7 @@ from maapetit.agent.navigation.game_cache_map import (
 from maapetit.agent.navigation.island_cache import (
     IslandCacheStore, default_calibration, default_overrides,
 )
-from maapetit.agent.navigation.jump_edges import DEGRADE_NOTE, JUMP_RULES_VERSION, build_grid_terrain, resample_height
+from maapetit.agent.navigation.jump_edges import DEGRADE_NOTE, build_grid_terrain, resample_height
 from maapetit.agent.navigation.map_objects import MapObjectDetector, MapObjectResult
 from maapetit.agent.navigation.map_rectify import build_island_id, compute_center_dhash, match_existing_island_id
 from maapetit.agent.navigation.models import GameWindowClosed
@@ -310,11 +310,11 @@ def attach_terrain(
     walkable = np.isfinite(grid.cost)
     walk_crc = zlib.crc32(np.packbits(np.ascontiguousarray(walkable).reshape(-1)).tobytes()) & 0xFFFFFFFF
     cell_m = float(cell_meters)
-    key = f"jv{JUMP_RULES_VERSION}:{getattr(world, 'prefix', '')}:{grid.shape}:{cell_m:.4f}:{walk_crc:08x}"
+    key = f"{getattr(world, 'prefix', '')}:{grid.shape}:{cell_m:.4f}:{walk_crc:08x}"
     if nav_path is not None:
         try:
             st = Path(nav_path).stat()
-            key = f"jv{JUMP_RULES_VERSION}:{nav_path}:{int(st.st_mtime)}:{st.st_size}:{grid.shape}:{cell_m:.4f}:{walk_crc:08x}"
+            key = f"{nav_path}:{int(st.st_mtime)}:{st.st_size}:{grid.shape}:{cell_m:.4f}:{walk_crc:08x}"
         except OSError:
             pass
     try:
@@ -445,11 +445,39 @@ def run_flat_map_import[T](
     reg_acct_tag = extract_cache_account_tag(reg, island_id="")
     id_acct_tag = extract_cache_account_tag(None, island_id=bundle_cache_id)
     acct_tag = reg_acct_tag or id_acct_tag
-    if bundle_cache_id and (not reg_acct_tag or id_acct_tag == reg_acct_tag):
-        # 纯缓存 bundle 已携带与当前账号一致的隔离标识（如 cache_<8hex>_...），严禁被基于图像的 dHash 匹配覆盖成他账号目录。
+    active_uid = resolve_active_cache_uid(runtime)
+    active_tag = account_cache_tag(active_uid)
+    use_bundle_id = bool(bundle_cache_id and (not reg_acct_tag or id_acct_tag == reg_acct_tag))
+    if use_bundle_id:
+        existing_meta_by_id = store.load_meta(bundle_cache_id)
+        existing_tag_by_id = (
+            extract_cache_account_tag(existing_meta_by_id, island_id=bundle_cache_id)
+            if existing_meta_by_id is not None
+            else ""
+        )
+        # 校验 bundle 显式 island_id 是否与当前活跃账号及磁盘既有目录归属一致，防止旧/伪造 island_id 跨账号覆写。
+        if acct_tag and active_tag and acct_tag != active_tag:
+            use_bundle_id = False
+            acct_tag = active_tag
+        elif existing_meta_by_id is not None:
+            if acct_tag:
+                if existing_tag_by_id != acct_tag:
+                    use_bundle_id = False
+            else:
+                if existing_tag_by_id:
+                    if not (active_tag and existing_tag_by_id == active_tag):
+                        use_bundle_id = False
+                elif check_existing_cache_account(existing_meta_by_id, island_id=bundle_cache_id, active_uid=active_uid) != "ok":
+                    use_bundle_id = False
+    if use_bundle_id:
+        # 纯缓存 bundle 已通过账号归属核验，保留其隔离标识，严禁被基于图像的 dHash 匹配覆盖成他账号目录。
         island_id = bundle_cache_id
         existing_id: str | None = island_id if store.load_meta(island_id) is not None else None
+        if not acct_tag and active_tag:
+            acct_tag = active_tag
     else:
+        if not acct_tag and active_tag:
+            acct_tag = active_tag
         matched_id = match_existing_island_id(store.root, planet_name, center_rect)
         if matched_id:
             matched_meta = store.load_meta(matched_id) or {}
@@ -458,14 +486,9 @@ def run_flat_map_import[T](
                 if matched_tag != acct_tag:
                     matched_id = None
             else:
-                # 当前导入未携带账号标签：严禁覆写已归属特定账号的目录，且同步校验目录当前归属一致性。
-                active_uid = resolve_active_cache_uid(runtime)
-                active_tag = account_cache_tag(active_uid)
+                # 当前导入未携带账号标签且无法识别活跃 UID：严禁覆写已归属特定账号的目录。
                 if matched_tag:
-                    if active_tag and matched_tag == active_tag:
-                        acct_tag = active_tag
-                    else:
-                        matched_id = None
+                    matched_id = None
                 elif check_existing_cache_account(matched_meta, island_id=matched_id, active_uid=active_uid) != "ok":
                     matched_id = None
         existing_id = matched_id
