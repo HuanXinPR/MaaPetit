@@ -228,28 +228,81 @@ def _is_near_edge(pos: tuple[float, float], w: int, h: int) -> bool:
     return nx < 0.22 or nx > 0.78 or ny < 0.20 or ny > 0.60
 
 
-def _map_hud_rect_norm(rect: tuple[float, float, float, float], horizontal_scale: float) -> tuple[float, float, float, float]:
-    """把参考 HUD 排除区映射到去压缩自然帧的归一化坐标（宽度 = 1280/hs）。"""
+def _clamp_vs(vertical_scale: Any) -> float:
+    """Normalize a 16:10 vertical squeeze factor to [0.5, 1.0] (1.0 when invalid)."""
+    try:
+        value = float(vertical_scale)
+    except (TypeError, ValueError):
+        return 1.0
+    if not math.isfinite(value):
+        return 1.0
+    return min(1.0, max(0.5, value))
+
+
+def vertical_scale_of(runtime: Any) -> float:
+    """Vertical squeeze of the runtime's current capture (1.0 on 16:9 and 21:9)."""
+    vp = getattr(runtime, "frame_viewport", None)
+    if vp is not None:
+        val = getattr(vp, "vertical_scale", None)
+        if val is not None:
+            return _clamp_vs(val)
+    return _clamp_vs(getattr(runtime, "capture_vertical_scale", 1.0))
+
+
+def _desquash_frame_vertical(frame: Frame, vertical_scale: float) -> Frame:
+    vs = _clamp_vs(vertical_scale)
+    if vs >= 0.999 or frame is None or getattr(frame, "size", 0) == 0:
+        return frame
+    h, w = frame.shape[:2]
+    return cv2.resize(frame, (w, max(1, int(round(h / vs)))), interpolation=cv2.INTER_LINEAR)
+
+
+def _map_hud_rect_norm(
+    rect: tuple[float, float, float, float],
+    horizontal_scale: float,
+    vertical_scale: float = 1.0,
+) -> tuple[float, float, float, float]:
+    """把参考 HUD 排除区映射到去压缩自然帧的归一化坐标（宽度=1280/hs，高度=720/vs）。"""
     hs = clamp_hs(horizontal_scale)
-    if hs >= 0.999:
-        return rect
+    vs = _clamp_vs(vertical_scale)
     rx0, ry0, rx1, ry1 = rect
-    if rx0 <= 0.0 and rx1 >= 1.0:
-        return rect
-    if rx0 <= 0.0:
-        return (rx0, ry0, min(1.0, rx1 * hs), ry1)
-    if rx1 >= 1.0:
-        return (max(0.0, 1.0 - (1.0 - rx0) * hs), ry0, rx1, ry1)
-    # 非贴边条目（如左下页签条）同样占固定参考像素宽度；不缩放会在自然帧上多屏蔽 ~170px 地图。
-    return (rx0 * hs, ry0, min(1.0, rx1 * hs), ry1)
+    if hs < 0.999:
+        if not (rx0 <= 0.0 and rx1 >= 1.0):
+            if rx0 <= 0.0:
+                rx1 = min(1.0, rx1 * hs)
+            elif rx1 >= 1.0:
+                rx0 = max(0.0, 1.0 - (1.0 - rx0) * hs)
+            else:
+                # 非贴边条目（如左下页签条）同样占固定参考像素宽度；不缩放会在自然帧上多屏蔽 ~170px 地图。
+                rx0 = rx0 * hs
+                rx1 = min(1.0, rx1 * hs)
+    if vs < 0.999:
+        if not (ry0 <= 0.0 and ry1 >= 1.0):
+            if ry0 <= 0.0:
+                ry1 = min(1.0, ry1 * vs)
+            elif ry1 >= 1.0:
+                ry0 = max(0.0, 1.0 - (1.0 - ry0) * vs)
+            elif ry0 >= 0.5:
+                ry0 = max(0.0, 1.0 - (1.0 - ry0) * vs)
+                ry1 = min(1.0, 1.0 - (1.0 - ry1) * vs)
+            else:
+                ry0 = max(0.0, 0.5 + (ry0 - 0.5) * vs)
+                ry1 = min(1.0, 0.5 + (ry1 - 0.5) * vs)
+    return (rx0, ry0, rx1, ry1)
 
 
-def _build_valid_mask(h: int, w: int, apply_hud_mask: bool, horizontal_scale: float = 1.0) -> Frame:
+def _build_valid_mask(
+    h: int,
+    w: int,
+    apply_hud_mask: bool,
+    horizontal_scale: float = 1.0,
+    vertical_scale: float = 1.0,
+) -> Frame:
     mask = np.full((h, w), 255, dtype=np.uint8)
     if not apply_hud_mask:
         return mask
     for rect in HUD_EXCLUDE_RECTS:
-        rx0, ry0, rx1, ry1 = _map_hud_rect_norm(rect, horizontal_scale)
+        rx0, ry0, rx1, ry1 = _map_hud_rect_norm(rect, horizontal_scale, vertical_scale)
         x0 = max(0, min(w, int(round(rx0 * w))))
         y0 = max(0, min(h, int(round(ry0 * h))))
         x1 = max(x0, min(w, int(round(rx1 * w))))
@@ -1280,6 +1333,47 @@ def _squash_detection(det: MapPlayerDetection, hs: float) -> MapPlayerDetection:
     )
 
 
+def _squash_xy_vertical(xy: tuple[float, float], vs: float) -> tuple[float, float]:
+    return (xy[0], round(xy[1] * vs, 2))
+
+
+def _squash_box_vertical(
+    box: tuple[int, int, int, int] | None, vs: float,
+) -> tuple[int, int, int, int] | None:
+    if box is None:
+        return None
+    x, y, w, h = box
+    return (x, int(round(y * vs)), w, max(1, int(round(h * vs))))
+
+
+def _squash_detection_vertical(det: MapPlayerDetection, vs: float) -> MapPlayerDetection:
+    return replace(
+        det,
+        player_pos=_squash_xy_vertical(det.player_pos, vs),
+        nameplate_bbox=_squash_box_vertical(det.nameplate_bbox, vs),
+        orange_arrow=(
+            replace(
+                det.orange_arrow,
+                bbox=_squash_box_vertical(det.orange_arrow.bbox, vs) or det.orange_arrow.bbox,
+                centroid=_squash_xy_vertical(det.orange_arrow.centroid, vs),
+                tip=_squash_xy_vertical(det.orange_arrow.tip, vs),
+            )
+            if det.orange_arrow is not None
+            else None
+        ),
+        white_arrow=(
+            replace(
+                det.white_arrow,
+                bbox=_squash_box_vertical(det.white_arrow.bbox, vs) or det.white_arrow.bbox,
+                centroid=_squash_xy_vertical(det.white_arrow.centroid, vs),
+            )
+            if det.white_arrow is not None
+            else None
+        ),
+        foot_pos=_squash_xy_vertical(det.foot_pos, vs) if det.foot_pos is not None else None,
+    )
+
+
 def locate_map_player(
     frame_bgr: Frame,
     *,
@@ -1287,14 +1381,15 @@ def locate_map_player(
     ocr_reader: Callable[[Frame, tuple[int, int, int, int]], str | None] | None = None,
     enable_global_fallback: bool = True,
     horizontal_scale: float = 1.0,
+    vertical_scale: float = 1.0,
 ) -> MapPlayerLocateFrameResult:
     """Locate the player marker on a single M-map BGR screenshot.
 
     Pure OpenCV/NumPy by default. Pass ``ocr_reader(frame_bgr, roi_xywh) -> str | None``
     when crop-only nameplate OCR disambiguation is desired (for example in multiplayer).
 
-    21:9 归一化帧横向压扁会破坏箭头 PCA 航向与铭牌字形阈值，此时先还原到自然比例帧检测，
-    再把坐标映射回输入帧（压缩归一化帧）。
+    21:9 横向压扁（`horizontal_scale < 1`）或 16:10 纵向压扁（`vertical_scale < 1`）都会破坏
+    箭头 PCA 航向与铭牌字形阈值；此处先还原到 1:1 自然比例帧检测，再把坐标映射回输入归一化帧。
     """
     if not _is_valid_bgr(frame_bgr):
         return MapPlayerLocateFrameResult(
@@ -1307,23 +1402,34 @@ def locate_map_player(
         )
 
     hs = clamp_hs(horizontal_scale)
+    vs = _clamp_vs(vertical_scale)
     orig_h, orig_w = frame_bgr.shape[:2]
     reader = ocr_reader
-    if hs < 0.999:
+    if hs < 0.999 or vs < 0.999:
         orig_frame = frame_bgr
-        frame_bgr = desquash_frame(frame_bgr, hs)
+        if hs < 0.999:
+            frame_bgr = desquash_frame(frame_bgr, hs)
+        if vs < 0.999:
+            frame_bgr = _desquash_frame_vertical(frame_bgr, vs)
         if ocr_reader is not None:
             def _reader_squeezed(_frame: Frame, roi_xywh: tuple[int, int, int, int]) -> str | None:
                 rx, ry, rw, rh = roi_xywh
-                sq_roi = (int(round(rx * hs)), ry, max(1, int(round(rw * hs))), rh)
+                sq_roi = (
+                    int(round(rx * hs)),
+                    int(round(ry * vs)),
+                    max(1, int(round(rw * hs))),
+                    max(1, int(round(rh * vs))),
+                )
                 # 底层二参 reader 内部已用 ocr_roi(world) 指定锚点，这里保持二参契约。
                 return ocr_reader(orig_frame, sq_roi)
             reader = _reader_squeezed
 
     h_img, w_img = frame_bgr.shape[:2]
-    scale = float(h_img) / REF_HEIGHT
+    # 16:10 MatchWidth 下 UI 按宽度缩放，去纵向压扁后像素尺度与原始 720p 高度（orig_h/1080）一致；
+    # 16:9 与 21:9 下 orig_h == h_img，保持原有比例不变。
+    scale = float(orig_h) / REF_HEIGHT
     hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
-    valid_mask = _build_valid_mask(h_img, w_img, apply_hud_mask=True, horizontal_scale=hs)
+    valid_mask = _build_valid_mask(h_img, w_img, apply_hud_mask=True, horizontal_scale=hs, vertical_scale=vs)
 
     plates, _stroke_mask, _blobs = _detect_nameplate_candidates(frame_bgr, valid_mask, scale)
     detections: list[MapPlayerDetection] = []
@@ -1431,6 +1537,8 @@ def locate_map_player(
 
     if hs < 0.999:
         detections = [_squash_detection(det, hs) for det in detections]
+    if vs < 0.999:
+        detections = [_squash_detection_vertical(det, vs) for det in detections]
     primary = _select_primary(detections, target_name)
     if (orig_w, orig_h) == (1280, 720) and video_annotations.listening():
         boxes, details = [], []
@@ -1842,11 +1950,13 @@ def locate_player_on_map_closed_loop(
                 if zr_live.fraction is not None and zr_live.fraction >= 0.90:
                     zoomed_to_max = True
             hs = clamp_hs(horizontal_scale_of(runtime))
+            vs = vertical_scale_of(runtime)
             result = locate_map_player(
                 frame,
                 target_name=target_name,
                 ocr_reader=ocr_reader,
                 horizontal_scale=hs,
+                vertical_scale=vs,
             )
             # 防误抓 NPC / 友邻铭牌（无橙色箭头）：
             # 1) 处于最大倍率（或无需放大）时，必须检出真实橙色箭头或显式 OCR 匹配本人姓名，绝不把无箭头铭牌当成最终定位；
@@ -2138,4 +2248,5 @@ __all__ = [
     "locate_player_on_map_closed_loop",
     "plan_pan_direction",
     "to_normalized_1280x720",
+    "vertical_scale_of",
 ]

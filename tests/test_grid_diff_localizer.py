@@ -1153,3 +1153,123 @@ def test_grid_diff_calibrator_returns_none_when_live_player_not_found(monkeypatc
         toggle_load_grid=False,
     )
     assert res is None
+
+
+def test_16x10_normalized_frame_projection_phase_lock_and_calibrator() -> None:
+    """16:10 归一化帧（vertical_scale=0.90）下默认投影、绿线相位锁、单尺度底图配准与按钮点击坐标均保持高精度。"""
+    from maapetit.agent.game_view import DisplayProfile, parse_game_frame
+    from maapetit.agent.navigation.grid_diff_localizer import (
+        extract_green_grid_perspective_fit,
+        resolve_phase_lock_without_atlas,
+    )
+
+    atlas = _make_rich_atlas(128, 96, ppc=16, seed=91610)
+    atlas_meta = AtlasMeta(pixels_per_cell=16.0, width_cells=128.0, height_cells=96.0)
+    wg = WorldGrid(gx_min=320, gz_min=128, width=128, height=96, meters_per_cell=0.6)
+    mapper = IslandCoordinateMapper(world_grid=wg, cell_px=16.0, island_id="isl_16x10")
+
+    # 1. 真实 1920x1200 (16:10) 帧通过 parse_game_frame 归一化到 1280x720，得到 vs=0.90, hs=1.0
+    raw_probe = np.full((1200, 1920, 3), 80, dtype=np.uint8)
+    vp, _ = parse_game_frame(raw_probe, DisplayProfile.FULLSCREEN)
+    assert vp.horizontal_scale == pytest.approx(1.0, abs=1e-6)
+    assert vp.vertical_scale == pytest.approx(0.90, abs=1e-6)
+
+    # 2. 16:10 归一化默认投影必须与原始 1920x1200 视口覆盖完全相同的底图世界宽/高（aspect=1.60）
+    raw_proj = AtlasRegistration.build_aspect_normalized_default_projection(1920, 1200, atlas_meta)
+    norm_proj = AtlasRegistration.build_aspect_normalized_default_projection(
+        1280,
+        720,
+        atlas_meta,
+        horizontal_scale=vp.horizontal_scale,
+        vertical_scale=vp.vertical_scale,
+    )
+    assert norm_proj.atlas_pixels_per_screen_width == pytest.approx(raw_proj.atlas_pixels_per_screen_width, rel=1e-6)
+    assert norm_proj.atlas_pixels_per_screen_height == pytest.approx(raw_proj.atlas_pixels_per_screen_height, rel=1e-6)
+    # 若忽略 vertical_scale 会错误按 16:9 计算，产生 ~11.1% 横向尺度偏差
+    wrong_proj = AtlasRegistration.build_aspect_normalized_default_projection(1280, 720, atlas_meta)
+    assert wrong_proj.atlas_pixels_per_screen_width / norm_proj.atlas_pixels_per_screen_width == pytest.approx(
+        1.0 / 0.90, rel=1e-4
+    )
+
+    # 3. 渲染真实 1920x1200 (plain, grid) 对并经 vp.normalize 压缩为 1280x720 归一化帧
+    true_cell = GridPoint(col=58.35, row=44.65)
+    anchor_uv = (0.50, 0.43)
+    raw_plain = _render_max_zoom_frame(atlas, atlas_meta, raw_proj, true_cell, anchor_uv, draw_grid=False)
+    raw_grid = _render_max_zoom_frame(atlas, atlas_meta, raw_proj, true_cell, anchor_uv, draw_grid=True)
+    norm_plain = vp.normalize(raw_plain)
+    norm_grid = vp.normalize(raw_grid)
+
+    # 4. 16x16 绿线透视提取与零底图相位锁在 16:10 归一化帧上精准收敛
+    fit = extract_green_grid_perspective_fit(
+        norm_plain,
+        norm_grid,
+        horizontal_scale=vp.horizontal_scale,
+        vertical_scale=vp.vertical_scale,
+        anchor_uv=anchor_uv,
+    )
+    assert fit is not None
+
+    pl = resolve_phase_lock_without_atlas(
+        norm_plain,
+        norm_grid,
+        anchor_uv,
+        prior_cell=GridPoint(true_cell.col + 2.2, true_cell.row - 1.8),
+        world_grid=wg,
+        row_offset_cells=0.0,
+        horizontal_scale=vp.horizontal_scale,
+        vertical_scale=vp.vertical_scale,
+    )
+    assert pl is not None
+    assert math.hypot(pl.point.col - true_cell.col, pl.point.row - true_cell.row) <= 0.35
+
+    # 5. 单尺度底图配准与 GridDiffCalibrator 端到端链路在 16:10 归一化帧上无须多尺度枚举即可一次命中
+    reg = AtlasRegistration(atlas_downsample=0.25)
+    reg_res = reg.register_with_grid_diff(
+        norm_plain,
+        atlas,
+        atlas_meta,
+        anchor_uv,
+        grid_frame_bgr=norm_grid,
+        horizontal_scale=vp.horizontal_scale,
+        vertical_scale=vp.vertical_scale,
+    )
+    assert math.hypot(reg_res.point.col - true_cell.col, reg_res.point.row - true_cell.row) <= 0.60
+
+    clicks: list[tuple[int, int]] = []
+
+    class _Rt16x10:
+        stopped = False
+        frame_viewport = vp
+
+        def click(self, x: int, y: int) -> bool:
+            clicks.append((int(x), int(y)))
+            return True
+
+        def sleep(self, _s: float) -> None:
+            pass
+
+        def capture(self) -> np.ndarray:
+            return norm_grid
+
+        def log(self, _m: str) -> None:
+            pass
+
+    cal = GridDiffCalibrator()
+    toggle_fr = cal._capture_grid_toggle_pair(_Rt16x10(), norm_plain, settle_s=0.0)
+    assert toggle_fr is not None
+    assert len(clicks) == 2
+    assert clicks[0][1] == int(round(MapZoomReader.LOAD_GRID_TOGGLE_POINT[1] * 720 * vp.vertical_scale))
+
+    pos3d = cal.calibrate(
+        _Rt16x10(),
+        cache_root=None,
+        coord_mapper=mapper,
+        prior_cell=(true_cell.col + 1.6, true_cell.row - 1.4),
+        ensure_map_open=False,
+        close_on_finish=False,
+        plain_frame=norm_plain,
+        grid_frame=norm_grid,
+        anchor_uv=anchor_uv,
+    )
+    assert pos3d is not None and pos3d.grid_cell is not None
+    assert math.hypot(pos3d.grid_cell[0] - true_cell.col, pos3d.grid_cell[1] - true_cell.row) <= 1.25

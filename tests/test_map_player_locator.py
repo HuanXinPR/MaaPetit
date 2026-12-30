@@ -685,3 +685,75 @@ def test_north_facing_on_bright_snow_detects_nameplate_without_orange_arrow() ->
     assert res.primary is not None
     assert res.primary.nameplate_bbox is not None
     assert abs(res.primary.player_pos[0] - 440.0) <= 12.0
+
+
+@pytest.mark.parametrize(
+    ("screen_deg", "expected_compass"),
+    [
+        (-45.0, 45.0),
+        (135.0, 225.0),
+    ],
+)
+def test_16x10_normalized_frame_desquashes_position_heading_ocr_and_closed_loop(
+    monkeypatch: pytest.MonkeyPatch,
+    screen_deg: float,
+    expected_compass: float,
+) -> None:
+    """16:10 全屏原始帧经 parse_game_frame 归一化（vertical_scale=0.90）后，去纵向压扁须还原精确坐标、斜向航向与 OCR ROI。"""
+    from maapetit.agent.game_view import DisplayProfile, parse_game_frame
+
+    raw_16x10 = _blank_map(1920, 1200)
+    # 16:10 MatchWidth 下 UI 与 1920x1080 同像素尺度 (scale=1.0)
+    raw_px, raw_py = 960, 540
+    _draw_in_view_player(raw_16x10, raw_px, raw_py, facing_screen_deg=screen_deg, scale=1.0)
+    # 底部 HUD 友邻栏放入干扰橙箭头（必须被纵向适配后的 HUD 排除区屏蔽）
+    _draw_in_view_player(raw_16x10, 960, 1080, facing_screen_deg=-90.0, scale=1.0, with_nameplate=False)
+
+    vp, _ = parse_game_frame(raw_16x10, DisplayProfile.FULLSCREEN)
+    assert vp.horizontal_scale == pytest.approx(1.0, abs=1e-6)
+    assert vp.vertical_scale == pytest.approx(0.90, abs=1e-6)
+    norm_720 = vp.normalize(raw_16x10)
+    assert norm_720.shape == (720, 1280, 3)
+
+    expected_nx = raw_px * (1280.0 / 1920.0)
+    expected_ny = raw_py * (720.0 / 1200.0)
+
+    seen_rois: list[tuple[int, int, int, int]] = []
+
+    def _fake_ocr(img: np.ndarray, roi: tuple[int, int, int, int]) -> str:
+        assert img.shape == (720, 1280, 3)
+        seen_rois.append(roi)
+        return "Sonder"
+
+    res = locate_map_player(
+        norm_720,
+        target_name="Sonder",
+        ocr_reader=_fake_ocr,
+        horizontal_scale=vp.horizontal_scale,
+        vertical_scale=vp.vertical_scale,
+    )
+    assert res.state == MapPlayerLocateState.IN_VIEW
+    assert res.primary is not None
+    assert res.primary.source == "nameplate_anchor"
+    assert res.primary.orange_arrow is not None
+    assert res.primary.name_text == "Sonder"
+    assert abs(res.primary.player_pos[0] - expected_nx) <= 22.0
+    assert abs(res.primary.player_pos[1] - expected_ny) <= 22.0
+    diff = abs((res.primary.orange_arrow.compass_heading_deg - expected_compass + 180.0) % 360.0 - 180.0)
+    assert diff <= 16.0
+    assert seen_rois
+    # OCR ROI 必须已映射回 1280x720 归一化坐标系
+    rx, ry, rw, rh = seen_rois[0]
+    assert 0 <= rx < 1280 and 0 <= ry < 720 and ry + rh <= 720
+    assert abs((ry + rh * 0.5) - (expected_ny - 47.0 * (720.0 / 1080.0) * vp.vertical_scale)) <= 16.0
+
+    # 闭环入口自动从 runtime.frame_viewport 读取 vertical_scale 并定位成功
+    monkeypatch.setattr(_bn, "_is_map_open", lambda _rt, _frame: True)
+    rt = _FakeRuntime([norm_720, norm_720])
+    rt.frame_viewport = vp  # type: ignore[attr-defined]
+    summary = locate_player_on_map_closed_loop(rt, max_steps=3, settle_s=0.0)
+    assert summary.succeeded
+    assert summary.final_state == MapPlayerLocateState.IN_VIEW
+    assert summary.detection is not None
+    assert abs(summary.detection.player_pos[0] - expected_nx) <= 22.0
+    assert abs(summary.detection.player_pos[1] - expected_ny) <= 22.0

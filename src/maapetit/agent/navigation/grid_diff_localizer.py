@@ -34,6 +34,7 @@ from .map_player_locator import (
     angle_to_cardinal8,
     locate_map_player,
     locate_player_on_map_closed_loop,
+    vertical_scale_of,
 )
 from .map_session import close_map_safe, is_map_visible, open_map as open_map_session
 from .map_zoom import (
@@ -471,12 +472,13 @@ def extract_green_grid_perspective_fit(
     *,
     chunk_cells: int = 16,
     horizontal_scale: float = 1.0,
+    vertical_scale: float = 1.0,
     anchor_uv: Uv | None = None,
 ) -> PerspectiveGridFit | None:
     """从同视点 `(plain, grid)` 开关帧差分中提取全分辨率亚像素 16×16 绿色加载网格透视晶格。
 
     抗昼夜光照、积雪、植被与建筑遮挡：静物背景在 `grid - plain` 中严格相消，仅保留绿色区块线。
-    `horizontal_scale` 用于兼容超宽屏/非 16:9 画面，避免横向步长门限依赖固定分辨率。
+    `horizontal_scale` / `vertical_scale` 用于兼容 21:9 超宽与 16:10 全屏归一化画面。
     """
     if plain_bgr.size == 0 or grid_bgr.size == 0 or plain_bgr.shape != grid_bgr.shape:
         return None
@@ -563,7 +565,8 @@ def extract_green_grid_perspective_fit(
         return None
 
     hs = max(0.35, min(1.5, float(horizontal_scale)))
-    ref_w = fh * (16.0 / 9.0) * hs
+    vs = max(0.5, min(1.0, float(vertical_scale))) if math.isfinite(float(vertical_scale)) else 1.0
+    ref_w = (fh / vs) * (16.0 / 9.0) * hs
     min_dx, max_dx = ref_w * 0.165, ref_w * 0.245
     ax_px = (float(anchor_uv[0]) * fw) if anchor_uv is not None else (fw * 0.50)
     ay_px = (float(anchor_uv[1]) * fh) if anchor_uv is not None else (fh * 0.43)
@@ -614,7 +617,7 @@ def extract_green_grid_perspective_fit(
         if not merged_y:
             return None
         y_main = min(merged_y, key=lambda t: abs(t[0] - ay_px))[0]
-        est_dy = (x_step_px / hs) * 0.895
+        est_dy = (x_step_px * vs / hs) * 0.895
         y_pair = (y_main, y_main + est_dy) if ay_px >= y_main else (y_main - est_dy, y_main)
 
     return PerspectiveGridFit(
@@ -642,12 +645,14 @@ def resolve_phase_lock_without_atlas(
     parallax_cells_per_layer: float = PHASE_LOCK_PARALLAX_CELLS_PER_LAYER,
     row_offset_cells: float = 1.0,
     horizontal_scale: float = 1.0,
+    vertical_scale: float = 1.0,
 ) -> RegistrationResult | None:
     """零全景底图 16×16 绿线相位锁：在先验误差 < ±8 格（±4.8 m）内直接反演连续 `WorldGrid` 坐标。"""
     fit = extract_green_grid_perspective_fit(
         plain_bgr,
         grid_bgr,
         horizontal_scale=horizontal_scale,
+        vertical_scale=vertical_scale,
         anchor_uv=anchor_uv,
     )
     if fit is None:
@@ -904,6 +909,7 @@ def _estimate_coarse_prior_from_min_zoom(
     gt_land_1x: NDArray[np.float32],
     *,
     horizontal_scale: float = 1.0,
+    vertical_scale: float = 1.0,
 ) -> tuple[GridPoint, float] | None:
     """用广角 `zoom=0.0` 中央去球缘视口与缓存 `gt_land` 做双指标（相关+一致率）及次峰门控粗配准。"""
     if min_zoom_bgr.size == 0 or gt_land_1x.size == 0:
@@ -911,6 +917,7 @@ def _estimate_coarse_prior_from_min_zoom(
     fh, fw = int(min_zoom_bgr.shape[0]), int(min_zoom_bgr.shape[1])
     gh, gw = int(gt_land_1x.shape[0]), int(gt_land_1x.shape[1])
     hs = max(0.35, min(1.5, float(horizontal_scale)))
+    vs = max(0.5, min(1.0, float(vertical_scale))) if math.isfinite(float(vertical_scale)) else 1.0
     # 避开顶部 3D 球面弯曲天海弧线（y < 0.16）与底部友邻栏（y > 0.68）
     x0, x1 = int(round(fw * 0.12)), int(round(fw * 0.90))
     y0, y1 = int(round(fh * 0.16)), int(round(fh * 0.68))
@@ -934,7 +941,7 @@ def _estimate_coarse_prior_from_min_zoom(
     ref = cv2.copyMakeBorder(gt_land_1x, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=(0.0,))
     # 覆盖国服 zoom=min 实测水平尺度（~10.56 px/cell，16.2 / 0.895 / 1.714）及宽屏/不同缩放档浮动范围。
     for px_per_cell_x720 in (8.4, 9.2, 10.0, 10.8, 11.6):
-        ppc_x = px_per_cell_x720 * scale_y_base * hs
+        ppc_x = px_per_cell_x720 * scale_y_base * hs / vs
         ppc_y = px_per_cell_x720 * scale_y_base * 0.895
         tw = max(16, int(round(crop.shape[1] / ppc_x)))
         th = max(16, int(round(crop.shape[0] / ppc_y)))
@@ -985,6 +992,7 @@ def resolve_cold_start_phase_lock_without_atlas(
     parallax_cells_per_layer: float = PHASE_LOCK_PARALLAX_CELLS_PER_LAYER,
     row_offset_cells: float = 1.0,
     horizontal_scale: float = 1.0,
+    vertical_scale: float = 1.0,
     search_bounds: MapSearchBounds | None = None,
     min_zoom_frame: Frame | None = None,
     min_zoom_player_uv: Uv | None = None,
@@ -1004,6 +1012,7 @@ def resolve_cold_start_phase_lock_without_atlas(
         grid_bgr,
         chunk_cells=chunk_cells,
         horizontal_scale=horizontal_scale,
+        vertical_scale=vertical_scale,
         anchor_uv=anchor_uv,
     )
     if fit is None:
@@ -1031,6 +1040,7 @@ def resolve_cold_start_phase_lock_without_atlas(
             min_zoom_player_uv,
             gt_solid_1x,
             horizontal_scale=horizontal_scale,
+            vertical_scale=vertical_scale,
         )
         if coarse_hit is not None:
             coarse_prior, coarse_score = coarse_hit
@@ -1240,8 +1250,9 @@ class AtlasRegistration:
         atlas_meta: AtlasMeta,
         *,
         horizontal_scale: float = 1.0,
+        vertical_scale: float = 1.0,
     ) -> MaxZoomProjection:
-        """按视口真实宽高比（含超宽屏横向压缩还原）与底图 `pixels_per_cell` 构建单尺度最大缩放投影。"""
+        """按视口真实宽高比（含 21:9 横向与 16:10 纵向压缩还原）与底图 `pixels_per_cell` 构建单尺度最大缩放投影。"""
         if (
             viewport_width <= 0
             or viewport_height <= 0
@@ -1254,7 +1265,12 @@ class AtlasRegistration:
             if math.isfinite(float(horizontal_scale))
             else 1.0
         )
-        aspect = (float(viewport_width) / eff_hs) / float(viewport_height)
+        eff_vs = (
+            min(1.0, max(0.5, float(vertical_scale)))
+            if math.isfinite(float(vertical_scale))
+            else 1.0
+        )
+        aspect = (float(viewport_width) / eff_hs) / (float(viewport_height) / eff_vs)
         atlas_px_per_w = (aspect / cls.CN_CELL_HEIGHT_FRACTION_AT_MAX_ZOOM) * atlas_meta.pixels_per_cell
         atlas_px_per_h = (
             1.0 / (cls.CN_CELL_HEIGHT_FRACTION_AT_MAX_ZOOM * cls.CN_PERSPECTIVE_ASPECT_Y_OVER_X)
@@ -2065,11 +2081,12 @@ class AtlasRegistration:
         world_size_cells: tuple[float, float] | None = None,
         is_plausible_cell: Callable[[int, int], bool] | None = None,
         horizontal_scale: float = 1.0,
+        vertical_scale: float = 1.0,
     ) -> RegistrationResult:
         """统一三级配准入口：优先单尺度 RGB/梯度融合，并利用可选 `grid_frame_bgr` 精修或 Stage 3 兜底。"""
         fh, fw = int(plain_frame_bgr.shape[0]), int(plain_frame_bgr.shape[1])
         base_proj = projection or self.build_aspect_normalized_default_projection(
-            fw, fh, atlas_meta, horizontal_scale=horizontal_scale
+            fw, fh, atlas_meta, horizontal_scale=horizontal_scale, vertical_scale=vertical_scale
         )
         active_proj = base_proj
         if grid_frame_bgr is not None:
@@ -2270,8 +2287,12 @@ class GridDiffCalibrator:
         if not callable(click_fn) or not callable(capture_fn):
             return None
         fh, fw = int(plain_frame.shape[0]), int(plain_frame.shape[1])
-        tx = int(round(MapZoomReader.LOAD_GRID_TOGGLE_POINT[0] * fw))
-        ty = int(round(MapZoomReader.LOAD_GRID_TOGGLE_POINT[1] * fh))
+        eff_hs = min(1.0, max(0.4, float(horizontal_scale_of(runtime))))
+        eff_vs = vertical_scale_of(runtime)
+        ref_x = MapZoomReader.LOAD_GRID_TOGGLE_POINT[0] * fw
+        ref_y = MapZoomReader.LOAD_GRID_TOGGLE_POINT[1] * fh
+        tx = int(round(fw - (fw - ref_x) * eff_hs)) if eff_hs < 0.999 else int(round(ref_x))
+        ty = int(round(ref_y * eff_vs)) if eff_vs < 0.999 else int(round(ref_y))
         try:
             with ReversibleActionGuard(
                 apply=lambda: click_fn(tx, ty),
@@ -2364,17 +2385,19 @@ class GridDiffCalibrator:
             det = summary.detection
             min_zoom_frame = summary.min_zoom_frame
             min_zoom_player_uv = summary.min_zoom_player_uv
+            eff_hs_cap = horizontal_scale_of(runtime)
+            eff_vs_cap = vertical_scale_of(runtime)
             if "recovered_zoomed_in_view" in str(summary.message or ""):
                 fresh = runtime.capture()
                 if fresh is not None and getattr(fresh, "size", 0) > 0:
                     frame = fresh
-                    loc_f = locate_map_player(frame, horizontal_scale=horizontal_scale_of(runtime))
+                    loc_f = locate_map_player(frame, horizontal_scale=eff_hs_cap, vertical_scale=eff_vs_cap)
                     det = loc_f.primary if loc_f.state == MapPlayerLocateState.IN_VIEW else None
             if frame is None:
                 return None
             fh, fw = int(frame.shape[0]), int(frame.shape[1])
             if det is None:
-                loc = locate_map_player(frame, horizontal_scale=horizontal_scale_of(runtime))
+                loc = locate_map_player(frame, horizontal_scale=eff_hs_cap, vertical_scale=eff_vs_cap)
                 det = loc.primary if loc.state == MapPlayerLocateState.IN_VIEW else None
             if det is None:
                 return None
@@ -2393,7 +2416,10 @@ class GridDiffCalibrator:
                 plate_cx, plate_cy = _refine_nameplate_subpixel_center(frame, det.nameplate_bbox)
                 max_x_diff = 16.0 * (float(fh) / 720.0)
                 eff_px = float(px_c) if abs(plate_cx - float(px_c)) > max_x_diff else plate_cx
-                eff_foot_py = min(float(fh - 1), plate_cy + PHASE_LOCK_NAMEPLATE_FOOT_DY_NORM * float(fh))
+                eff_foot_py = min(
+                    float(fh - 1),
+                    plate_cy + PHASE_LOCK_NAMEPLATE_FOOT_DY_NORM * eff_vs_cap * float(fh),
+                )
                 eff_phase_anchor = (eff_px / float(fw), eff_foot_py / float(fh))
                 eff_phase_row_offset = 0.0
                 if eff_plate_box is None:
@@ -2438,6 +2464,7 @@ class GridDiffCalibrator:
         phase_mapper: IslandCoordinateMapper,
         direct_prior: GridPoint,
         eff_hs: float,
+        eff_vs: float = 1.0,
         zoom_reading: MapZoomReading,
     ) -> PlayerPosition3D | None:
         elev_prior_m = 0.0
@@ -2454,6 +2481,7 @@ class GridDiffCalibrator:
             elevation_m=elev_prior_m,
             row_offset_cells=cap["eff_phase_row_offset"],
             horizontal_scale=eff_hs,
+            vertical_scale=eff_vs,
         )
         if pl_res is None:
             return None
@@ -2471,6 +2499,7 @@ class GridDiffCalibrator:
                         elevation_m=ez2_clamped,
                         row_offset_cells=cap["eff_phase_row_offset"],
                         horizontal_scale=eff_hs,
+                        vertical_scale=eff_vs,
                     )
                     if pl_res2 is not None:
                         pl_res = pl_res2
@@ -2491,6 +2520,7 @@ class GridDiffCalibrator:
                 elevation_provider=phase_mapper.elevation_provider,
                 row_offset_cells=cap["eff_phase_row_offset"],
                 horizontal_scale=eff_hs,
+                vertical_scale=eff_vs,
                 search_bounds=local_bounds,
             )
             if (
@@ -2544,6 +2574,7 @@ class GridDiffCalibrator:
         cap: dict[str, Any],
         phase_mapper: IslandCoordinateMapper,
         eff_hs: float,
+        eff_vs: float = 1.0,
         zoom_reading: MapZoomReading,
         pan_odometry: MapPanOdometry | None,
         allow_live_pan: bool,
@@ -2563,6 +2594,7 @@ class GridDiffCalibrator:
             elevation_provider=phase_mapper.elevation_provider,
             row_offset_cells=cap["eff_phase_row_offset"],
             horizontal_scale=eff_hs,
+            vertical_scale=eff_vs,
             search_bounds=cold_bounds,
             min_zoom_frame=cap["min_zoom_frame"],
             min_zoom_player_uv=cap["min_zoom_player_uv"],
@@ -2577,6 +2609,7 @@ class GridDiffCalibrator:
                 elevation_provider=phase_mapper.elevation_provider,
                 row_offset_cells=cap["eff_phase_row_offset"],
                 horizontal_scale=eff_hs,
+                vertical_scale=eff_vs,
                 search_bounds=None,
                 min_zoom_frame=cap["min_zoom_frame"],
                 min_zoom_player_uv=cap["min_zoom_player_uv"],
@@ -2589,7 +2622,11 @@ class GridDiffCalibrator:
             and not getattr(runtime, "stopped", False)
         ):
             fit0 = extract_green_grid_perspective_fit(
-                frame, eff_grid_frame, horizontal_scale=eff_hs, anchor_uv=cap["eff_phase_anchor"]
+                frame,
+                eff_grid_frame,
+                horizontal_scale=eff_hs,
+                vertical_scale=eff_vs,
+                anchor_uv=cap["eff_phase_anchor"],
             )
             if fit0 is not None:
                 fh_p, fw_p = int(frame.shape[0]), int(frame.shape[1])
@@ -2637,6 +2674,7 @@ class GridDiffCalibrator:
                         elevation_provider=phase_mapper.elevation_provider,
                         row_offset_cells=cap["eff_phase_row_offset"],
                         horizontal_scale=eff_hs,
+                        vertical_scale=eff_vs,
                         search_bounds=cold_bounds,
                         min_zoom_frame=cap["min_zoom_frame"],
                         min_zoom_player_uv=cap["min_zoom_player_uv"],
@@ -2686,6 +2724,7 @@ class GridDiffCalibrator:
         pan_odometry: MapPanOdometry | None,
         projection: MaxZoomProjection | None,
         eff_hs: float,
+        eff_vs: float = 1.0,
         zoom_reading: MapZoomReading,
     ) -> PlayerPosition3D | None:
         for cid in cids:
@@ -2755,6 +2794,7 @@ class GridDiffCalibrator:
                     world_size_cells=(float(wg.width), float(wg.height)),
                     is_plausible_cell=is_plausible,
                     horizontal_scale=eff_hs,
+                    vertical_scale=eff_vs,
                 )
             except LocalizationError:
                 continue
@@ -2851,6 +2891,7 @@ class GridDiffCalibrator:
                 else (GridPoint(float(prior_cell[0]), float(prior_cell[1])) if prior_cell is not None else None)
             )
             eff_hs = float(horizontal_scale_of(runtime))
+            eff_vs = float(vertical_scale_of(runtime))
 
             phase_mapper = coord_mapper
             if phase_mapper is None and store is not None and cids:
@@ -2874,6 +2915,7 @@ class GridDiffCalibrator:
                         phase_mapper=phase_mapper,
                         direct_prior=direct_prior,
                         eff_hs=eff_hs,
+                        eff_vs=eff_vs,
                         zoom_reading=zoom_reading,
                     )
                     if hot_pos is not None:
@@ -2889,6 +2931,7 @@ class GridDiffCalibrator:
                         cap=cap,
                         phase_mapper=phase_mapper,
                         eff_hs=eff_hs,
+                        eff_vs=eff_vs,
                         zoom_reading=zoom_reading,
                         pan_odometry=pan_odometry,
                         allow_live_pan=(plain_frame is None),
@@ -2912,6 +2955,7 @@ class GridDiffCalibrator:
                 pan_odometry=pan_odometry,
                 projection=projection,
                 eff_hs=eff_hs,
+                eff_vs=eff_vs,
                 zoom_reading=zoom_reading,
             )
         finally:
