@@ -199,6 +199,45 @@ def _estimate_corridor_clearance_cells(
     return samples[len(samples) // 4]
 
 
+def _has_structural_frame_motion(start_fr: Frame, end_fr: Frame, threshold: float) -> bool:
+    """低纹理画面运动核验：先去全局亮度均值再验证空间结构位移，拒绝纯亮度微变伪造位移证据。"""
+    if start_fr.shape != end_fr.shape or start_fr.ndim != 3:
+        return False
+    h, w = int(start_fr.shape[0]), int(start_fr.shape[1])
+    y0, y1 = int(h * 0.18), int(h * 0.80)
+    x0, x1 = int(w * 0.12), int(w * 0.88)
+    if y1 <= y0 + 16 or x1 <= x0 + 16:
+        return False
+    g1 = cv2.cvtColor(start_fr[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY).astype(np.float32)
+    g2 = cv2.cvtColor(end_fr[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY).astype(np.float32)
+    g1_zm = g1 - float(g1.mean())
+    g2_zm = g2 - float(g2.mean())
+    # 纯均匀平面或全局曝光/亮度漂移在去均值后差异趋近 0。
+    if float(np.std(g1_zm)) < 1.5 or float(np.std(g2_zm)) < 1.5:
+        return False
+    struct_mad = float(np.mean(np.abs(g1_zm - g2_zm)))
+    if struct_mad < max(1.5, float(threshold)):
+        return False
+    win = cv2.createHanningWindow((g1_zm.shape[1], g1_zm.shape[0]), cv2.CV_32F)
+    (dx, dy), resp = cv2.phaseCorrelate(g1_zm, g2_zm, win)
+    return math.hypot(float(dx), float(dy)) >= 2.0 and float(resp) >= 0.12
+
+
+def _jump_trajectory_end_px(
+    start_xy: tuple[float, float],
+    target_xy: tuple[float, float],
+    min_len_px: float,
+) -> tuple[float, float]:
+    """沿起跳方向延伸校验终点，覆盖固定物理跳距（1.228 m）避免落点前方空气墙漏检。"""
+    dx = float(target_xy[0]) - float(start_xy[0])
+    dy = float(target_xy[1]) - float(start_xy[1])
+    dist = math.hypot(dx, dy)
+    if dist < 1e-6 or dist >= float(min_len_px):
+        return (float(target_xy[0]), float(target_xy[1]))
+    scale = float(min_len_px) / dist
+    return (float(start_xy[0]) + dx * scale, float(start_xy[1]) + dy * scale)
+
+
 @dataclass(frozen=True)
 class _ChordExecOutcome:
     """单段 ΔΣ 连续角度直弦执行结果（显式区分有效计时推算位移与真实视觉运动证据）。"""
@@ -367,8 +406,10 @@ def _execute_modulated_chord(
                             observed_free_motion = True
                     elif lk_sample.verdict == MotionVerdict.LOW_TEXTURE:
                         lk_blocked_streak = 0
-                        st_low, low_motion = stall_det.update_frame(cur_fr, now_m, scene_motion)
-                        if low_motion is not None and float(low_motion) >= float(stall_det.threshold):
+                        st_low, _low_motion = stall_det.update_frame(cur_fr, now_m, scene_motion)
+                        if start_frame is not None and _has_structural_frame_motion(
+                            start_frame, cur_fr, float(stall_det.threshold)
+                        ):
                             observed_free_motion = True
                         if st_low:
                             stall_forward_m = 0.0
@@ -432,15 +473,12 @@ def _execute_modulated_chord(
             )
             if end_motion < 1.0:
                 static_scene_detected = True
-                # 画面几乎纹丝不动（平均像素差 < 1.0），无论首帧光流是否仍停留在 FREE/宽限态，均绝不视为已移动；
-                # 若具备足够可追踪特征点且无前向推进，直接实证原地受阻并拒绝计入计划位移。
-                if float(distance_m) >= 0.30 and (
-                    lk_wall_slide_or_stop
-                    or (int(lk_end.inliers) >= 6 and float(lk_end.eta_fwd) < 0.25 and float(lk_end.d_fwd_m) < 0.05)
-                ):
+                # 画面几乎纹丝不动（平均像素差 < 1.0），无论有纹理或无纹理、无论首帧光流是否仍停留在宽限态，
+                # 均绝不视为已移动；达到最小位移门槛（>=0.30m）时直接实证受阻并清零推算位移。
+                if float(distance_m) >= 0.30:
                     stalled = True
                     wall_hits += 1
-                    stall_forward_m = max(0.0, float(lk_end.d_fwd_m))
+                    stall_forward_m = max(0.0, float(lk_end.d_fwd_m)) if int(lk_end.inliers) >= 4 else 0.0
             elif lk_wall_slide_or_stop:
                 if float(distance_m) >= 0.30:
                     stalled = True
@@ -448,7 +486,7 @@ def _execute_modulated_chord(
                     stall_forward_m = max(0.0, float(lk_end.d_fwd_m))
             elif lk_has_real_motion or (
                 lk_end.verdict in (MotionVerdict.LOW_TEXTURE, MotionVerdict.IDLE)
-                and end_motion >= float(stall_det.threshold)
+                and _has_structural_frame_motion(start_frame, end_fr, float(stall_det.threshold))
             ):
                 observed_free_motion = True
 
@@ -462,7 +500,7 @@ def _execute_modulated_chord(
             continuous=continuous,
         ),
     )
-    if stalled and not observed_free_motion:
+    if (stalled or static_scene_detected) and not observed_free_motion:
         exec_m = min(float(distance_m), max(0.0, float(stall_forward_m)))
     else:
         exec_m = est_from_time_m
@@ -931,6 +969,23 @@ class _GotoLegState:
     final_reprobe_failures: int = 0
     exhausted_replan_count: int = 0
     barrier_replan_count: int = 0
+    last_chord_motion_verified: bool = True
+    has_unverified_chord_motion: bool = False
+    static_no_progress_replans: int = 0
+    last_stalled_anchor_xy: tuple[float, float] | None = None
+    last_final_rem_m: float | None = None
+    final_no_progress_count: int = 0
+
+
+@dataclass(frozen=True)
+class _AirWallProbeResult:
+    """侧向探墙结果：同步返回评估结论、探墙期间捕获的改点/停止信号及是否需重定位。"""
+
+    assessment: AirWallAssessment
+    retarget_cmd: dict[str, Any] | None = None
+    stopped: bool = False
+    probe_moved: bool = False
+    needs_relocate: bool = False
 
 
 @dataclass(frozen=True)
@@ -1291,6 +1346,12 @@ def _apply_retarget(
     st.final_reprobe_failures = 0
     st.exhausted_replan_count = 0
     st.barrier_replan_count = 0
+    st.last_chord_motion_verified = True
+    st.has_unverified_chord_motion = False
+    st.static_no_progress_replans = 0
+    st.last_stalled_anchor_xy = None
+    st.last_final_rem_m = None
+    st.final_no_progress_count = 0
     _reset_anchor_accumulators(st, ctx.pose.x, ctx.pose.y)
     st.moving_continuously = False
     st.standby_until = (now + max(2.0, float(ctx.standby_sec))) if not st.cur_path.reachable else None
@@ -1338,8 +1399,8 @@ def _assess_and_probe_air_wall(
     hold_duration_s: float,
     actual_disp_m: float,
     last_fr: Frame | None,
-) -> AirWallAssessment:
-    """结合缓存平地排他、跳跃键可见性与有界侧向探墙，区分点状障碍与线性空气墙。"""
+) -> _AirWallProbeResult:
+    """结合缓存平地排他、跳跃键可见性与有界侧向探墙，区分点状障碍与线性空气墙，并同步探墙后位姿与改点。"""
     prompt_seen_here = last_fr is not None and has_jump_prompt(
         last_fr,
         vertical_scale=getattr(ctx.runtime, "capture_vertical_scale", 1.0),
@@ -1367,6 +1428,8 @@ def _assess_and_probe_air_wall(
         ahead_coverage=1.0 if ahead_walk else 0.0,
         ahead_terrain_code=ahead_tc,
     )
+    probe_moved = False
+    needs_relocate = False
     if (
         assessment.kind == BarrierKind.SUSPECTED_AIR_WALL
         and ctx.fixed_camera
@@ -1397,8 +1460,34 @@ def _assess_and_probe_air_wall(
         )
         if lat_out.last_frame is not None:
             st.prev_frame = lat_out.last_frame
+        lat_blocked = bool(lat_out.stalled or lat_out.static_scene_detected)
+        lat_moved_m = 0.0 if lat_blocked else lat_out.executed_m
+        if lat_moved_m > 1e-4:
+            probe_moved = True
+            if lat_out.motion_verified:
+                lat_rel_rad = math.radians(lat_rel)
+                pose_v = max(1.0, float(ctx.pose.config.v_walk_px_s) / max(1.0, ctx.px_per_m))
+                ctx.pose.predict_motion(
+                    lat_moved_m / pose_v,
+                    move_forward=math.cos(lat_rel_rad),
+                    move_right=math.sin(lat_rel_rad),
+                    sprinting=False,
+                    dx_mouse=0.0,
+                )
+                ctx.pose.lock_camera(True)
+                st.last_body_yaw_deg = probe_brg
+            else:
+                needs_relocate = True
+        if lat_out.stopped or ctx.runtime.stopped:
+            return _AirWallProbeResult(assessment=assessment, stopped=True, probe_moved=probe_moved, needs_relocate=needs_relocate)
+        if lat_out.retarget_cmd is not None:
+            return _AirWallProbeResult(
+                assessment=assessment,
+                retarget_cmd=lat_out.retarget_cmd,
+                probe_moved=probe_moved,
+                needs_relocate=needs_relocate,
+            )
         lat_rad = math.radians(probe_brg)
-        lat_moved_m = 0.0 if (lat_out.stalled or lat_out.static_scene_detected) else lat_out.executed_m
         lat_wx = pos_wx + math.sin(lat_rad) * lat_moved_m
         lat_wz = pos_wz + math.cos(lat_rad) * lat_moved_m
         if not ctx.runtime.stopped and not lat_out.prompt_seen and lat_moved_m >= 0.45:
@@ -1427,8 +1516,36 @@ def _assess_and_probe_air_wall(
             if push_out.last_frame is not None:
                 st.prev_frame = push_out.last_frame
             push_blocked = bool(push_out.stalled or push_out.static_scene_detected)
-            push_wx = lat_wx + dir_xz[0] * (0.0 if push_blocked else push_out.executed_m)
-            push_wz = lat_wz + dir_xz[1] * (0.0 if push_blocked else push_out.executed_m)
+            push_moved_m = 0.0 if push_blocked else push_out.executed_m
+            if push_moved_m > 1e-4:
+                probe_moved = True
+                if push_out.motion_verified:
+                    push_rel_rad = math.radians(push_rel)
+                    pose_v = max(1.0, float(ctx.pose.config.v_walk_px_s) / max(1.0, ctx.px_per_m))
+                    ctx.pose.predict_motion(
+                        push_moved_m / pose_v,
+                        move_forward=math.cos(push_rel_rad),
+                        move_right=math.sin(push_rel_rad),
+                        sprinting=False,
+                        dx_mouse=0.0,
+                    )
+                    ctx.pose.lock_camera(True)
+                    st.last_body_yaw_deg = blocked_bearing_deg
+                else:
+                    needs_relocate = True
+            if push_out.stopped or ctx.runtime.stopped:
+                return _AirWallProbeResult(
+                    assessment=assessment, stopped=True, probe_moved=probe_moved, needs_relocate=needs_relocate
+                )
+            if push_out.retarget_cmd is not None:
+                return _AirWallProbeResult(
+                    assessment=assessment,
+                    retarget_cmd=push_out.retarget_cmd,
+                    probe_moved=probe_moved,
+                    needs_relocate=needs_relocate,
+                )
+            push_wx = lat_wx + dir_xz[0] * push_moved_m
+            push_wz = lat_wz + dir_xz[1] * push_moved_m
             assessment = st.air_wall_tracker.record_lateral_probe(
                 start_xz=(pos_wx, pos_wz),
                 after_lateral_xz=(lat_wx, lat_wz),
@@ -1439,12 +1556,16 @@ def _assess_and_probe_air_wall(
             )
             if assessment.kind == BarrierKind.CONFIRMED_AIR_WALL:
                 ctx.runtime.log(
-                    f"[空气墙确证] 侧向横移 {lat_out.executed_m:.2f}m 后沿 {blocked_bearing_deg:.0f}° 仍同线受阻且未亮跳跃键，"
+                    f"[空气墙确证] 侧向横移 {lat_moved_m:.2f}m 后沿 {blocked_bearing_deg:.0f}° 仍同线受阻且未亮跳跃键，"
                     f"已写入线性禁行封边（命中={assessment.same_wall_hits}）。"
                 )
             elif assessment.kind == BarrierKind.POINT_OBSTACLE:
                 ctx.runtime.log("[点障识别] 侧向横移绕开障碍，保留局部窄封边继续重规划。")
-    return assessment
+    return _AirWallProbeResult(
+        assessment=assessment,
+        probe_moved=probe_moved,
+        needs_relocate=needs_relocate,
+    )
 
 
 def _abort_on_air_wall(
@@ -1558,12 +1679,21 @@ def _reprobe_and_update_anchor(
         )
         aw_eval: AirWallAssessment | None = None
         if stalled:
+            if (
+                st.last_stalled_anchor_xy is not None
+                and math.hypot(anc.x - st.last_stalled_anchor_xy[0], anc.y - st.last_stalled_anchor_xy[1])
+                <= max(8.0, 0.20 * ctx.px_per_m)
+            ):
+                st.static_no_progress_replans += 1
+            else:
+                st.static_no_progress_replans = 0
+            st.last_stalled_anchor_xy = (float(anc.x), float(anc.y))
             stall_disp_m = (
                 float(stall_lk_fwd_m)
                 if pre_reset_arc_m > 1.8
                 else min(float(actual_m), float(stall_lk_fwd_m))
             )
-            aw_eval = _assess_and_probe_air_wall(
+            probe_res = _assess_and_probe_air_wall(
                 ctx,
                 st,
                 pos_px=(float(anc.x), float(anc.y)),
@@ -1572,6 +1702,41 @@ def _reprobe_and_update_anchor(
                 actual_disp_m=stall_disp_m,
                 last_fr=last_fr,
             )
+            if probe_res.stopped or ctx.runtime.stopped:
+                return None
+            if probe_res.retarget_cmd is not None:
+                _apply_retarget(ctx, st, probe_res.retarget_cmd, ctx.clock_fn())
+                return None
+            if probe_res.needs_relocate:
+                anc_post = _locate_player_anchor(
+                    ctx.runtime, ctx.pano_cache, ctx.h_rect, session=ctx.session, self_name=ctx.self_name,
+                    planet_name=ctx.planet_name, predicted_xy=(ctx.pose.x, ctx.pose.y),
+                    coord_mapper=ctx.coord_mapper, cache_root=ctx.store.root, island_id=ctx.cid,
+                )
+                if ctx.runtime.stopped:
+                    return None
+                if anc_post is not None:
+                    _reset_anchor_accumulators(st, anc_post.x, anc_post.y)
+                    ctx.pose.apply_map_anchor(
+                        anc_post.x, anc_post.y, anc_post.yaw_deg,
+                        allow_online_cal=False, now_sec=ctx.clock_fn(),
+                        yaw_known=bool(anc_post.yaw_known), preserve_camera_yaw=ctx.fixed_camera,
+                    )
+            aw_eval = probe_res.assessment
+            if st.static_no_progress_replans >= 3 and not probe_res.probe_moved:
+                ctx.runtime.log("[闭环受阻] 连续多次重定位原地无有效推进，终止重复撞墙并标记不可达。")
+                st.cur_path = WeightedPath(waypoints=(), total_cost=float("inf"), reachable=False)
+                st.wp_idx = 0
+                if float(ctx.standby_sec) <= 0.0:
+                    return MinimapGotoResult(
+                        False,
+                        island_id=ctx.cid,
+                        reached_targets=st.reached_count,
+                        final_xy=(ctx.pose.x, ctx.pose.y),
+                        reason="unreachable",
+                    )
+                st.standby_until = ctx.clock_fn() + max(2.0, float(ctx.standby_sec))
+                return None
         st.cur_path, st.goal_xy = _plan_goto_route(ctx, st, st.tx, st.ty, "纠偏重规划")
         st.wp_idx = 1 if len(st.cur_path.waypoints) >= 2 else 0
         if aw_eval is not None and (
@@ -1737,6 +1902,18 @@ def _run_precision_final_approach(
         gol_wx, gol_wz = ctx.coord_mapper.cell_to_world_xy(*ctx.coord_mapper.pano_to_cell(st.goal_xy[0], st.goal_xy[1]))
         rem_m_fin = math.hypot(gol_wx - cur_wx, gol_wz - cur_wz)
 
+        if refine_iter == 0:
+            if st.last_final_rem_m is not None and rem_m_fin >= st.last_final_rem_m - 0.15 and rem_m_fin > arrival_accept_m:
+                st.final_no_progress_count += 1
+            else:
+                st.final_no_progress_count = 0
+            st.last_final_rem_m = rem_m_fin
+            if st.final_no_progress_count >= 2:
+                ctx.runtime.log(
+                    f"[末段精近] 连续 {st.final_no_progress_count + 1} 轮实测残余无收敛（{rem_m_fin:.2f} m），拒绝循环重规划并判定不可达。"
+                )
+                return (_FinalApproachOutcome(status="unreachable", dist_goal_px=rem_m_fin * ctx.px_per_m), None)
+
         if rem_m_fin > 4.5:
             ctx.runtime.log(f"[末段精近] 实测距目标尚余 {rem_m_fin:.2f} m，自动重规划继续逼近。")
             st.cur_path, st.goal_xy = _plan_goto_route(ctx, st, st.tx, st.ty, "末段重规划")
@@ -1745,6 +1922,7 @@ def _run_precision_final_approach(
             st.lk_monitor.reset(now_s=st.last_tick_t, turn_loss_s=0.12)
             if not st.cur_path.reachable or not st.cur_path.waypoints:
                 return (_FinalApproachOutcome(status="unreachable", dist_goal_px=rem_m_fin * ctx.px_per_m), None)
+            st.final_refined_leg = False
             return (_FinalApproachOutcome(status="replanned", dist_goal_px=rem_m_fin * ctx.px_per_m), None)
 
         if rem_m_fin <= 0.16:
@@ -1759,6 +1937,7 @@ def _run_precision_final_approach(
             st.wp_idx = 1 if len(st.cur_path.waypoints) >= 2 else 0
             if not st.cur_path.reachable or not st.cur_path.waypoints:
                 return (_FinalApproachOutcome(status="unreachable", dist_goal_px=rem_m_fin * ctx.px_per_m), None)
+            st.final_refined_leg = False
             return (_FinalApproachOutcome(status="replanned", dist_goal_px=rem_m_fin * ctx.px_per_m), None)
 
         if _pano_segment_hits_dynamic_barriers(ctx, st, (ctx.pose.x, ctx.pose.y), st.goal_xy):
@@ -1771,6 +1950,7 @@ def _run_precision_final_approach(
             st.lk_monitor.reset(now_s=st.last_tick_t, turn_loss_s=0.12)
             if not st.cur_path.reachable or not st.cur_path.waypoints:
                 return (_FinalApproachOutcome(status="unreachable", dist_goal_px=rem_m_fin * ctx.px_per_m), None)
+            st.final_refined_leg = False
             return (_FinalApproachOutcome(status="replanned", dist_goal_px=rem_m_fin * ctx.px_per_m), None)
 
         brg_rem = _bearing_deg(ctx.pose.x, ctx.pose.y, st.goal_xy[0], st.goal_xy[1])
@@ -1856,6 +2036,7 @@ def _run_precision_final_approach(
                 return (_FinalApproachOutcome(status="abort_air_wall"), abort_res)
             if not st.cur_path.reachable or not st.cur_path.waypoints:
                 return (_FinalApproachOutcome(status="unreachable"), None)
+            st.final_refined_leg = False
             return (_FinalApproachOutcome(status="replanned"), None)
 
         post_rem_px = math.hypot(st.goal_xy[0] - ctx.pose.x, st.goal_xy[1] - ctx.pose.y)
@@ -1897,6 +2078,7 @@ def _run_precision_final_approach(
             st.wp_idx = 1 if len(st.cur_path.waypoints) >= 2 else 0
             if not st.cur_path.reachable or not st.cur_path.waypoints:
                 return (_FinalApproachOutcome(status="unreachable", dist_goal_px=post_rem_px), None)
+            st.final_refined_leg = False
             return (_FinalApproachOutcome(status="replanned", dist_goal_px=post_rem_px), None)
 
     final_dist_px = math.hypot(st.goal_xy[0] - ctx.pose.x, st.goal_xy[1] - ctx.pose.y)
@@ -1904,6 +2086,7 @@ def _run_precision_final_approach(
         return (_FinalApproachOutcome(status="unconfirmed", dist_goal_px=final_dist_px), None)
     if (final_dist_px / max(1.0, ctx.px_per_m)) <= arrival_accept_m:
         return (_FinalApproachOutcome(status="arrived", dist_goal_px=final_dist_px), None)
+    st.final_refined_leg = False
     return (_FinalApproachOutcome(status="replanned", dist_goal_px=final_dist_px), None)
 
 
@@ -2032,7 +2215,7 @@ def _execute_planned_step_jump_phase(
             )
             aw_jf: AirWallAssessment | None = None
             if outcome.aborted_blocked:
-                aw_jf = _assess_and_probe_air_wall(
+                probe_jf = _assess_and_probe_air_wall(
                     ctx,
                     st,
                     pos_px=(float(anc_jf.x), float(anc_jf.y)),
@@ -2041,6 +2224,27 @@ def _execute_planned_step_jump_phase(
                     actual_disp_m=jump_approach_lk_fwd_m,
                     last_fr=(jump_approach_last_frame if jump_approach_last_frame is not None else st.prev_frame),
                 )
+                if probe_jf.stopped or ctx.runtime.stopped:
+                    return None
+                if probe_jf.retarget_cmd is not None:
+                    _apply_retarget(ctx, st, probe_jf.retarget_cmd, ctx.clock_fn())
+                    return None
+                if probe_jf.needs_relocate:
+                    anc_jf_post = _locate_player_anchor(
+                        ctx.runtime, ctx.pano_cache, ctx.h_rect, session=ctx.session, self_name=ctx.self_name,
+                        planet_name=ctx.planet_name, predicted_xy=(ctx.pose.x, ctx.pose.y),
+                        coord_mapper=ctx.coord_mapper, cache_root=ctx.store.root, island_id=ctx.cid,
+                    )
+                    if ctx.runtime.stopped:
+                        return None
+                    if anc_jf_post is not None:
+                        _reset_anchor_accumulators(st, anc_jf_post.x, anc_jf_post.y)
+                        ctx.pose.apply_map_anchor(
+                            anc_jf_post.x, anc_jf_post.y, anc_jf_post.yaw_deg,
+                            allow_online_cal=False, now_sec=ctx.clock_fn(),
+                            yaw_known=bool(anc_jf_post.yaw_known), preserve_camera_yaw=True,
+                        )
+                aw_jf = probe_jf.assessment
             st.cur_path, st.goal_xy = _plan_goto_route(ctx, st, st.tx, st.ty, "跨阶重规划")
             st.wp_idx = 1 if len(st.cur_path.waypoints) >= 2 else 0
             if aw_jf is not None and (
@@ -2146,7 +2350,14 @@ def _execute_fixed_camera_chord_phase(
     )
     if chord_out.last_frame is not None:
         st.prev_frame = chord_out.last_frame
-    if chord_out.executed_m > 1e-4:
+    if chord_out.motion_verified:
+        st.last_chord_motion_verified = True
+        st.static_no_progress_replans = 0
+        st.last_stalled_anchor_xy = None
+    elif chord_out.executed_m > 1e-4 or chord_out.static_scene_detected:
+        st.last_chord_motion_verified = False
+        st.has_unverified_chord_motion = True
+    if chord_out.executed_m > 1e-4 and not (chord_out.static_scene_detected and not chord_out.motion_verified):
         rel_rad = math.radians(yaw_err)
         ctx.pose.predict_motion(
             chord_out.effective_move_s,
@@ -2203,7 +2414,7 @@ def _execute_fixed_camera_chord_phase(
         )
 
     chord_reprobe_reason = ""
-    if chord_out.stalled:
+    if chord_out.stalled or (chord_out.static_scene_detected and not chord_out.motion_verified):
         chord_reprobe_reason = "hard_stalled"
     elif want_early_yaw_cal and st.open_loop_dist_m >= 3.4 and rem_m_c > 2.2:
         chord_reprobe_reason = "yaw_cal"
@@ -2211,7 +2422,8 @@ def _execute_fixed_camera_chord_phase(
         chord_reprobe_reason = "adaptive_budget"
 
     if chord_reprobe_reason:
-        if chord_out.stalled:
+        is_chord_stalled = bool(chord_out.stalled or (chord_out.static_scene_detected and not chord_out.motion_verified))
+        if is_chord_stalled:
             u_c, v_c, did_blk = _record_blocked_edge(ctx, st, (prev_wp.x, prev_wp.y), (wp.x, wp.y), require_repeat=True)
             if did_blk:
                 ctx.runtime.log(f"[闭环避障] 边 {u_c}→{v_c} 连续受阻，已临时封边绕行。")
@@ -2219,7 +2431,7 @@ def _execute_fixed_camera_chord_phase(
             ctx,
             st,
             reason=chord_reprobe_reason,
-            stalled=bool(chord_out.stalled),
+            stalled=is_chord_stalled,
             blocked_bearing_deg=target_yaw,
             hold_duration_s=max(float(chord_out.elapsed_s), 0.75),
             stall_lk_fwd_m=chord_out.stall_forward_m,
@@ -2642,11 +2854,18 @@ def run_minimap_goto(
                 st.moving_continuously = False
                 elapsed_leg = now - st.leg_start_t
                 final_confirmed_arrived = False
+                need_final_verify = (
+                    waypoints_exhausted
+                    or elapsed_leg >= 1.2
+                    or st.anchor_arc_m >= 1.2
+                    or st.has_unverified_chord_motion
+                    or not st.last_chord_motion_verified
+                )
                 if (
                     precision_final_approach
                     and fixed_camera
                     and not st.final_refined_leg
-                    and (waypoints_exhausted or elapsed_leg >= 1.2 or st.anchor_arc_m >= 1.2)
+                    and need_final_verify
                     and not runtime.stopped
                 ):
                     fin_outcome, fin_abort = _run_precision_final_approach(ctx, st, goal_tol_px=goal_tol)
@@ -2741,21 +2960,24 @@ def run_minimap_goto(
             yaw_err = _angle_diff_deg(pose.yaw_deg, target_yaw)
 
             lookahead_jump_idx: int | None = None
+            jump_min_len_px = float(st.step_timing.expected_jump_meters) * ctx.px_per_m
             if bool(wp.jump):
                 lookahead_jump_idx = int(st.wp_idx)
             elif st.wp_idx + 1 < len(wps) and bool(wps[st.wp_idx + 1].jump):
                 cand_jump_wp = wps[st.wp_idx + 1]
                 cand_dist = math.hypot(cand_jump_wp.x - pose.x, cand_jump_wp.y - pose.y)
                 brg_takeoff_to_land = _bearing_deg(wp.x, wp.y, cand_jump_wp.x, cand_jump_wp.y)
+                at_takeoff = dist_wp <= max(4.0, res_px * 0.16)
                 aligned_takeoff = (
                     dist_wp <= res_px * 0.85
                     and abs(_angle_diff_deg(target_yaw, brg_takeoff_to_land)) <= 18.0
                 )
-                # 仅在已到位或与规划起跳方向共线且直连落点不穿越动态空气墙时才前瞻进入跨阶，避免绕过安全拐点。
+                cand_end_px = _jump_trajectory_end_px((pose.x, pose.y), (cand_jump_wp.x, cand_jump_wp.y), jump_min_len_px)
+                # 仅在已极近到位或与规划起跳方向共线且覆盖完整物理跳距的轨迹不穿越动态空气墙时才前瞻进入跨阶。
                 if (
                     cand_dist <= res_px * 2.2
-                    and (dist_wp <= wp_tol or aligned_takeoff)
-                    and not _pano_segment_hits_dynamic_barriers(ctx, st, (pose.x, pose.y), (cand_jump_wp.x, cand_jump_wp.y))
+                    and (at_takeoff or aligned_takeoff)
+                    and not _pano_segment_hits_dynamic_barriers(ctx, st, (pose.x, pose.y), cand_end_px)
                 ):
                     lookahead_jump_idx = int(st.wp_idx) + 1
             dist_to_jump_wp = (
@@ -2770,7 +2992,10 @@ def run_minimap_goto(
 
             if fixed_camera and lookahead_jump_idx is not None and dist_to_jump_wp <= res_px * 2.2:
                 jump_target_wp = wps[lookahead_jump_idx]
-                if _pano_segment_hits_dynamic_barriers(ctx, st, (pose.x, pose.y), (jump_target_wp.x, jump_target_wp.y)):
+                jump_traj_end_px = _jump_trajectory_end_px(
+                    (pose.x, pose.y), (jump_target_wp.x, jump_target_wp.y), jump_min_len_px
+                )
+                if _pano_segment_hits_dynamic_barriers(ctx, st, (pose.x, pose.y), jump_traj_end_px):
                     driver.release_all()
                     st.moving_continuously = False
                     if st.barrier_replan_count < 3:
@@ -2787,8 +3012,9 @@ def run_minimap_goto(
                         )
                     st.standby_until = now + max(2.0, float(standby_sec))
                     continue
+                jump_origin_wp = wps[max(0, lookahead_jump_idx - 1)]
                 abort_res = _execute_planned_step_jump_phase(
-                    ctx, st, prev_wp=prev_wp, lookahead_jump_idx=lookahead_jump_idx, dist_to_jump_wp=dist_to_jump_wp,
+                    ctx, st, prev_wp=jump_origin_wp, lookahead_jump_idx=lookahead_jump_idx, dist_to_jump_wp=dist_to_jump_wp,
                 )
                 if abort_res is not None:
                     return abort_res

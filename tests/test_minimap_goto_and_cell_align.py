@@ -128,14 +128,30 @@ def test_minimap_goto_plans_logs_and_arrives(tmp_path: Path, monkeypatch) -> Non
     write_json(target_file, {"seq": 101, "island_id": island_id, "x": 300.0, "y": 80.0})
     assert read_minimap_nav_target(cache_root) == {"seq": 101, "island_id": island_id, "x": 300.0, "y": 80.0}
 
+    import cv2
+
+    px_per_m = 32.0 / 0.6
+    clock_t = [0.0]
+    pos_px = [80.0, 80.0]
+    cmd = [0.0, 0.0]
+    rng = np.random.default_rng(1010)
+    base_tex = cv2.resize(rng.integers(50, 210, size=(36, 64, 3), dtype=np.uint8), (1280, 720), interpolation=cv2.INTER_CUBIC)
+    for _ in range(180):
+        cv2.circle(
+            base_tex,
+            (int(rng.integers(16, 1264)), int(rng.integers(16, 704))),
+            int(rng.integers(6, 16)),
+            tuple(int(c) for c in rng.integers(30, 235, size=3)),
+            -1,
+        )
+
     monkeypatch.setattr(
         "maapetit.agent.action.minimap_goto._locate_player_anchor",
-        lambda *a, **kw: SimpleNamespace(x=80.0, y=80.0, yaw_deg=90.0, yaw_known=True, confidence=0.95),
+        lambda *a, **kw: SimpleNamespace(x=pos_px[0], y=pos_px[1], yaw_deg=0.0, yaw_known=True, confidence=0.95),
     )
     monkeypatch.setattr("maapetit.agent.action.minimap_goto.pitch_to_top_down", lambda *a, **kw: None)
 
     logs: list[str] = []
-    fake_frame = np.zeros((720, 1280, 3), dtype=np.uint8)
 
     class FakeRuntime:
         stopped = False
@@ -143,18 +159,25 @@ def test_minimap_goto_plans_logs_and_arrives(tmp_path: Path, monkeypatch) -> Non
         def log(self, msg: str, **_: object) -> None:
             logs.append(msg)
 
-        def sleep(self, _s: float) -> None:
-            pass
+        def sleep(self, s: float) -> None:
+            dt = float(s)
+            clock_t[0] += dt
+            mag = float(np.hypot(cmd[0], cmd[1]))
+            if mag > 1e-6 and dt > 0.0:
+                pos_px[0] += (cmd[1] / mag) * 2.95 * dt * px_per_m
+                pos_px[1] += (-cmd[0] / mag) * 2.95 * dt * px_per_m
 
         def capture(self) -> np.ndarray:
-            return fake_frame
+            sx = -int(round((pos_px[0] - 80.0) / px_per_m * 95.0))
+            sy = int(round(-(pos_px[1] - 80.0) / px_per_m * 55.0))
+            return np.roll(np.roll(base_tex, sx, axis=1), sy, axis=0)
 
     class FakeDriver:
         adapter = SimpleNamespace(bindings={})
         sprint_controller = SimpleNamespace(is_active=lambda _f: False)
 
-        def move(self, _f: float, _s: float) -> None:
-            pass
+        def move(self, fwd: float, right: float) -> None:
+            cmd[0], cmd[1] = float(fwd), float(right)
 
         def turn(self, _dx: int, _dy: int = 0) -> None:
             pass
@@ -163,7 +186,7 @@ def test_minimap_goto_plans_logs_and_arrives(tmp_path: Path, monkeypatch) -> Non
             pass
 
         def release_all(self) -> None:
-            pass
+            cmd[0], cmd[1] = 0.0, 0.0
 
     pub = MinimapStatePublisher(cache_root=cache_root)
     pub.publish(active=True, task_name="minimap_goto", target_xy=(300.0, 80.0), force=True)
@@ -173,6 +196,7 @@ def test_minimap_goto_plans_logs_and_arrives(tmp_path: Path, monkeypatch) -> Non
         standby_sec=0.0,
         cache_root=cache_root / "islands",
         motion_driver=FakeDriver(),
+        clock_fn=lambda: clock_t[0],
     )
     assert res.succeeded
     assert res.reached_targets == 1
