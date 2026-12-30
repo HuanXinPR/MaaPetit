@@ -1,6 +1,6 @@
-"""二阶段 M 图定位、16×16 加载网格开关差分、27° 高台视差补偿与无箭头地形环投票。
+"""二阶段 M 图定位、16×16 加载网格开关差分与 27° 高台视差补偿。
 
-移植并整合 BetterPetitPlanet V2 定位核心：
+整合定位核心：
 1. `MapZoomReader`：左侧黄色滑块平顶边映射到 `[0, 1]`，连续 2 帧确认 Min (`<=0.05`) / Max (`>=0.95`)；
 2. `MapPanOdometry`：追踪 Min/Max 缩放居中 WASD 平移累计，构造带中轴重叠缓冲带的 `MapSearchBounds`
    物理剪除对称反象限；
@@ -8,9 +8,7 @@
    16×16 加载网格开关帧差分锁死亚块偏移并在稀疏 16 格周期候选 chunk 上枚举打分、惩罚不可站立海洋格 `-0.18`、
    先验窗口施加 `-0.08 * distRatio^2` 距离偏好）；
 4. 27° 斜视角高台视差补偿（`ELEVATION_PARALLAX_CELLS_PER_LAYER = 0.765` 格/层）；
-5. `estimate_avatar_motion_from_ring`：角色外围 `10*sx` 环采样 12 个 `5*sx` 地形块模板匹配中位数投票，
-   无箭头或被遮挡时保底反算绝对移动方向与位移；
-6. `GridDiffCalibrator`：实现 `PlayerPositionCalibrator` 协议并接入 `positioning.py` 校准器注册表。
+5. `GridDiffCalibrator`：实现 `PlayerPositionCalibrator` 协议并接入 `positioning.py` 校准器注册表。
 """
 from __future__ import annotations
 
@@ -2248,134 +2246,7 @@ class AtlasRegistration:
 
 
 # ---------------------------------------------------------------------------
-# 5. 无箭头遮挡保底：角色外围 12 块地形环投票（移植 MapAvatarMotion.cs）
-# ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True, slots=True)
-class AvatarMotionEstimate:
-    """角色外围 12 块地形环投票反算出的绝对移动位移与罗盘航向（0°=北, 90°=东）。"""
-
-    delta_col: float
-    delta_row: float
-    distance_cells: float
-    world_yaw_deg: float
-    vote_count: int
-    support_count: int
-
-
-def estimate_avatar_motion_from_ring(
-    before_bgr: Frame,
-    after_bgr: Frame,
-    from_xy: tuple[float, float],
-    to_xy: tuple[float, float],
-    *,
-    px_per_cell_x: float,
-    px_per_cell_y: float | None = None,
-    prior_delta_cells: tuple[float, float] | None = None,
-    first_px_per_cell: tuple[float, float] | None = None,
-    first_layer: int | None = None,
-    last_layer: int | None = None,
-    min_correlation: float = 0.82,
-    search_radius_cells: float | None = None,
-) -> AvatarMotionEstimate | None:
-    """在角色外围半径 `10*sx` 环采样 12 个 `5*sx` 地形块模板匹配（默认 `CCoeffNormed >= 0.82`）取中位数投票。
-
-    移植自 `MapAvatarMotion.cs`：不依赖角色橙色箭头、服装或指令方向，利用角色居中坐标系下
-    背景地形反向平移的物理不变量，反算真实 `(delta_col, delta_row)` 与罗盘世界航向 `world_yaw_deg`。
-    """
-    sx = float(px_per_cell_x)
-    sy = float(px_per_cell_y if px_per_cell_y is not None else px_per_cell_x)
-    min_corr = float(min_correlation)
-    if (
-        before_bgr.size == 0
-        or after_bgr.size == 0
-        or before_bgr.shape != after_bgr.shape
-        or not (6.0 <= sx <= 48.0 and 6.0 <= sy <= 48.0)
-        or not (math.isfinite(min_corr) and 0.30 <= min_corr <= 1.0)
-    ):
-        return None
-    if first_layer is not None and last_layer is not None and first_layer != last_layer:
-        return None
-    if first_px_per_cell is not None:
-        if abs(first_px_per_cell[0] / sx - 1.0) > 0.04 or abs(first_px_per_cell[1] / sy - 1.0) > 0.04:
-            return None
-
-    dc, dr = (float(prior_delta_cells[0]), float(prior_delta_cells[1])) if prior_delta_cells is not None else (0.0, 0.0)
-    if prior_delta_cells is not None:
-        prior_dist = math.hypot(dc, dr)
-        if not (0.75 <= prior_dist <= 8.0):
-            return None
-
-    h, w = int(before_bgr.shape[0]), int(before_bgr.shape[1])
-    half = max(2, int(round(2.5 * sx)))
-    tile_size = half * 2
-    eff_search_cells = float(search_radius_cells) if search_radius_cells is not None else (
-        1.5 if prior_delta_cells is not None else 6.0
-    )
-    search_x = int(math.ceil(eff_search_cells * sx))
-    search_y = int(math.ceil(eff_search_cells * sy))
-
-    fx, fy = float(from_xy[0]), float(from_xy[1])
-    tx, ty = float(to_xy[0]), float(to_xy[1])
-    votes: list[tuple[float, float]] = []
-
-    for i in range(12):
-        angle = i * (math.pi / 6.0)
-        x = int(round(fx + 10.0 * sx * math.cos(angle))) - half
-        y = int(round(fy + 10.0 * sy * math.sin(angle))) - half
-        if x < 0 or y < 0 or x + tile_size > w or y + tile_size > h:
-            continue
-
-        left = x + int(round(tx - fx - dc * sx)) - search_x
-        top = y + int(round(ty - fy - dr * sy)) - search_y
-        win_w = tile_size + 2 * search_x
-        win_h = tile_size + 2 * search_y
-        if left < 0 or top < 0 or left + win_w > w or top + win_h > h:
-            continue
-
-        pattern = before_bgr[y : y + tile_size, x : x + tile_size]
-        pat_gray = cv2.cvtColor(pattern, cv2.COLOR_BGR2GRAY) if pattern.ndim == 3 else pattern
-        if float(np.std(pat_gray.astype(np.float32))) < 6.0:
-            continue
-
-        region = after_bgr[top : top + win_h, left : left + win_w]
-        scores = cv2.matchTemplate(region, pattern, cv2.TM_CCOEFF_NORMED)
-        _, peak, _, match_loc = cv2.minMaxLoc(scores)
-        mx, my = int(match_loc[0]), int(match_loc[1])
-        sh, sw = scores.shape
-        if not math.isfinite(peak) or float(peak) < min_corr or mx <= 0 or my <= 0 or mx >= sw - 1 or my >= sh - 1:
-            continue
-
-        vote_col = (tx - fx - (left + mx - x)) / sx
-        vote_row = (ty - fy - (top + my - y)) / sy
-        votes.append((float(vote_col), float(vote_row)))
-
-    if len(votes) < 3:
-        return None
-    col = float(np.median([v[0] for v in votes]))
-    row = float(np.median([v[1] for v in votes]))
-    support = sum(1 for vc, vr in votes if math.hypot(vc - col, vr - row) < 0.4)
-    dist = math.hypot(col, row)
-    if support < 3 or support * 2 <= len(votes) or dist < 1.0:
-        return None
-    if prior_delta_cells is not None and math.hypot(col - dc, row - dr) > 1.2:
-        return None
-
-    # 统一罗盘世界航向：0°=正北(-row)，90°=正东(+col)，180°=正南(+row)，270°=正西(-col)。
-    world_yaw_deg = math.degrees(math.atan2(col, -row)) % 360.0
-    return AvatarMotionEstimate(
-        delta_col=col,
-        delta_row=row,
-        distance_cells=dist,
-        world_yaw_deg=world_yaw_deg,
-        vote_count=len(votes),
-        support_count=support,
-    )
-
-
-# ---------------------------------------------------------------------------
-# 6. GridDiffCalibrator：接入 positioning.py 注册表的统一校准器
+# 5. GridDiffCalibrator：接入 positioning.py 注册表的统一校准器
 # ---------------------------------------------------------------------------
 
 
@@ -3056,7 +2927,6 @@ class GridDiffCalibrator:
 __all__ = [
     "AtlasMeta",
     "AtlasRegistration",
-    "AvatarMotionEstimate",
     "ELEVATION_PARALLAX_CELLS_PER_LAYER",
     "PHASE_LOCK_PARALLAX_CELLS_PER_LAYER",
     "GridDiffCalibrator",
@@ -3074,7 +2944,6 @@ __all__ = [
     "RegistrationResult",
     "apply_elevation_parallax",
     "elevation_tier_to_parallax_layer",
-    "estimate_avatar_motion_from_ring",
     "extract_green_grid_perspective_fit",
     "remove_elevation_parallax",
     "resolve_cold_start_phase_lock_without_atlas",

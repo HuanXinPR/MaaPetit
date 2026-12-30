@@ -66,7 +66,6 @@ if TYPE_CHECKING:
         NavMeshPath,
         NavMeshPortal,
         NavMeshWaypoint,
-        decompose_vector_to_8way,
         plan_navmesh_path,
         quantize_8way_camera_cmd,
     )
@@ -109,7 +108,6 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "NavMeshWaypoint": (".navmesh_planner", "NavMeshWaypoint"),
     "OnlineSpeedEstimator": (".odometry", "OnlineSpeedEstimator"),
     "SparseLkMotionMonitor": (".odometry", "SparseLkMotionMonitor"),
-    "decompose_vector_to_8way": (".navmesh_planner", "decompose_vector_to_8way"),
     "extract_green_grid_perspective_fit": (".grid_diff_localizer", "extract_green_grid_perspective_fit"),
     "plan_navmesh_path": (".navmesh_planner", "plan_navmesh_path"),
     "quantize_8way_camera_cmd": (".navmesh_planner", "quantize_8way_camera_cmd"),

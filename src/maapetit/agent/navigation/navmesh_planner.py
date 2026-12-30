@@ -13,7 +13,7 @@
 """
 from __future__ import annotations
 
-from collections import defaultdict, deque
+from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 import heapq
@@ -669,132 +669,6 @@ class NavMeshGraph:
         frozen_portals = {k: tuple(v) for k, v in portals_acc.items()}
         return cls(geoms, frozen_portals, boundary_edges, bucket_m=2.4, surface_index=surface_index)
 
-    def reachable_polygons(
-        self,
-        start_poly: int,
-        *,
-        allow_jumps: bool = True,
-        blocked_edges: Collection[tuple[int, int]] | None = None,
-    ) -> frozenset[int]:
-        """从指定多边形出发执行 BFS，返回所有可达多边形 ID 集合（含定向台阶跳边）。"""
-        if start_poly < 0 or start_poly >= len(self._polys):
-            return frozenset()
-        blocked = set(blocked_edges) if blocked_edges else set()
-        visited: set[int] = {start_poly}
-        queue: deque[int] = deque([start_poly])
-        while queue:
-            cur = queue.popleft()
-            for portal in self._portals_by_src.get(cur, ()):
-                if portal.kind != "walk" and not allow_jumps:
-                    continue
-                nxt = portal.dst_poly
-                if (cur, nxt) in blocked or nxt in visited:
-                    continue
-                visited.add(nxt)
-                queue.append(nxt)
-        return frozenset(visited)
-
-    def reachable_from_point(
-        self,
-        x: float,
-        z: float,
-        *,
-        y_hint: float | None = None,
-        allow_jumps: bool = True,
-        max_snap_m: float = 4.5,
-        blocked_edges: Collection[tuple[int, int]] | None = None,
-    ) -> frozenset[int]:
-        """定位连续世界起点并返回其可达多边形 ID 集合。"""
-        loc = self.locate_point(x, z, y_hint=y_hint, max_snap_m=max_snap_m)
-        if loc is None:
-            return frozenset()
-        return self.reachable_polygons(loc[0], allow_jumps=allow_jumps, blocked_edges=blocked_edges)
-
-    def prune_to_reachable(
-        self,
-        start_xz: Point2D,
-        *,
-        y_hint: float | None = None,
-        allow_jumps: bool = True,
-        max_snap_m: float = 4.5,
-        blocked_edges: Collection[tuple[int, int]] | None = None,
-    ) -> "NavMeshGraph":
-        """裁剪掉与起点不连通的孤立岛屿/河对岸区域，返回仅保留可达连通域的新 `NavMeshGraph`。"""
-        keep = sorted(
-            self.reachable_from_point(
-                start_xz[0],
-                start_xz[1],
-                y_hint=y_hint,
-                allow_jumps=allow_jumps,
-                max_snap_m=max_snap_m,
-                blocked_edges=blocked_edges,
-            )
-        )
-        if not keep:
-            return NavMeshGraph([], {}, [], bucket_m=self._bucket_m, surface_index=self.surface_index)
-        if len(keep) == len(self._polys) and not blocked_edges and allow_jumps:
-            return self
-        old_to_new = {old_id: new_id for new_id, old_id in enumerate(keep)}
-        blocked = set(blocked_edges) if blocked_edges else set()
-        new_geoms: list[_PolyGeom] = []
-        for new_id, old_id in enumerate(keep):
-            old = self._polys[old_id]
-            new_geoms.append(
-                _PolyGeom(
-                    poly_id=new_id,
-                    verts_xz=old.verts_xz,
-                    verts_y=old.verts_y,
-                    centroid_xz=old.centroid_xz,
-                    mean_y=old.mean_y,
-                    bbox=old.bbox,
-                    flags=old.flags,
-                    clearance_m=old.clearance_m,
-                    walk_comp_id=old.walk_comp_id,
-                )
-            )
-        new_portals: dict[int, tuple[NavMeshPortal, ...]] = {}
-        for old_id in keep:
-            new_src = old_to_new[old_id]
-            remapped: list[NavMeshPortal] = []
-            for pt in self._portals_by_src.get(old_id, ()):
-                if pt.kind != "walk" and not allow_jumps:
-                    continue
-                if (old_id, pt.dst_poly) in blocked:
-                    continue
-                new_dst = old_to_new.get(pt.dst_poly)
-                if new_dst is None:
-                    continue
-                remapped.append(
-                    NavMeshPortal(
-                        src_poly=new_src,
-                        dst_poly=new_dst,
-                        left=pt.left,
-                        right=pt.right,
-                        mid_xz=pt.mid_xz,
-                        mid_y=pt.mid_y,
-                        width_m=pt.width_m,
-                        kind=pt.kind,
-                        takeoff_xz=pt.takeoff_xz,
-                        landing_xz=pt.landing_xz,
-                        delta_y_m=pt.delta_y_m,
-                        extra_cost_m=pt.extra_cost_m,
-                    )
-                )
-            if remapped:
-                new_portals[new_src] = tuple(remapped)
-        new_boundary_edges = [
-            (old_to_new[pid], a, b, ey)
-            for pid, a, b, ey in self._boundary_edges
-            if pid in old_to_new
-        ]
-        return NavMeshGraph(
-            new_geoms,
-            new_portals,
-            new_boundary_edges,
-            bucket_m=self._bucket_m,
-            surface_index=self.surface_index,
-        )
-
     def locate_point(
         self,
         x: float,
@@ -802,19 +676,15 @@ class NavMeshGraph:
         *,
         y_hint: float | None = None,
         max_snap_m: float = 4.5,
-        allowed_polys: Collection[int] | None = None,
     ) -> tuple[int, Point2D, float] | None:
         """将连续世界点 `(x, z)` 定位至包含多边形 `(poly_id, snapped_xz, snap_dist_m)`。"""
         if not self._polys:
             return None
-        allowed_set = set(allowed_polys) if allowed_polys is not None else None
         bm = self._bucket_m
         bx, bz = int(math.floor(x / bm)), int(math.floor(z / bm))
         hits: list[tuple[float, int]] = []
         checked: set[int] = set()
         for pid in self._poly_buckets.get((bx, bz), ()):
-            if allowed_set is not None and pid not in allowed_set:
-                continue
             checked.add(pid)
             pg = self._polys[pid]
             min_x, min_z, max_x, max_z = pg.bbox
@@ -834,8 +704,6 @@ class NavMeshGraph:
             for dz in range(-r_buckets, r_buckets + 1):
                 for pid in self._poly_buckets.get((bx + dx, bz + dz), ()):
                     if pid in checked:
-                        continue
-                    if allowed_set is not None and pid not in allowed_set:
                         continue
                     checked.add(pid)
                     pg = self._polys[pid]
@@ -1238,58 +1106,6 @@ def plan_navmesh_path(
     )
 
 
-def decompose_vector_to_8way(
-    dx_m: float,
-    dz_m: float,
-    cam_yaw_deg: float,
-    *,
-    min_sub_dist_m: float = 0.06,
-) -> list[tuple[tuple[str, ...], float, float, float]]:
-    """将任意连续世界位移 `(dx_m, dz_m)` 精确无损分解为固定视角下 1~2 段相邻 45° 8 向 WASD 运动。
-
-    返回列表元素为 `(keys, dist_m, cmd_right, cmd_fwd)`，满足精确矢量和等于 `(dx_m, dz_m)`，
-    消除固定视角 8 向扇区量化带来的最大 ±22.5°（sin 22.5° = 38%）侧偏误差！
-    """
-    dist = math.hypot(dx_m, dz_m)
-    if dist < 1e-4:
-        return []
-    # 世界方位角 (0=+z北, 90=+x东) 转相机相对角 rel ∈ [0, 360)
-    brg = math.degrees(math.atan2(dx_m, dz_m)) % 360.0
-    rel = (brg - float(cam_yaw_deg)) % 360.0
-    s0 = int(math.floor(rel / 45.0)) % 8
-    s1 = (s0 + 1) % 8
-    alpha = math.radians(rel - s0 * 45.0)
-    # 沿 45° 夹角双基向量精确分解：d0 * e_s0 + d1 * e_s1 = dist * e_rel
-    # 由正弦定理：d0 / sin(45° - α) = d1 / sin(α) = dist / sin(45°)
-    inv_sin45 = math.sqrt(2.0)
-    d0 = dist * math.sin(math.radians(45.0) - alpha) * inv_sin45
-    d1 = dist * math.sin(alpha) * inv_sin45
-
-    sector_table: tuple[tuple[tuple[str, ...], float, float], ...] = (
-        (("w",), 0.0, 1.0),
-        (("w", "d"), 0.70710678, 0.70710678),
-        (("d",), 1.0, 0.0),
-        (("s", "d"), 0.70710678, -0.70710678),
-        (("s",), 0.0, -1.0),
-        (("s", "a"), -0.70710678, -0.70710678),
-        (("a",), -1.0, 0.0),
-        (("w", "a"), -0.70710678, 0.70710678),
-    )
-    out: list[tuple[tuple[str, ...], float, float, float]] = []
-    # 先走较长分量再走较短分量，平滑轨迹且贴合直行主体
-    pairs = [(s0, d0), (s1, d1)]
-    pairs.sort(key=lambda item: item[1], reverse=True)
-    for sec, d_part in pairs:
-        if d_part >= min_sub_dist_m:
-            keys, cr, cf = sector_table[sec]
-            out.append((keys, d_part, cr, cf))
-    if not out:
-        best_s = s0 if d0 >= d1 else s1
-        keys, cr, cf = sector_table[best_s]
-        out.append((keys, dist, cr, cf))
-    return out
-
-
 def quantize_8way_camera_cmd(
     yaw_err_deg: float,
     *,
@@ -1334,7 +1150,6 @@ __all__ = [
     "NavMeshPath",
     "NavMeshPortal",
     "NavMeshWaypoint",
-    "decompose_vector_to_8way",
     "plan_navmesh_path",
     "quantize_8way_camera_cmd",
 ]

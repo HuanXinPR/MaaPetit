@@ -349,29 +349,6 @@ def test_minimap_goto_cache_only_without_pano_and_fixed_camera(tmp_path: Path, m
     assert any(st > 0.8 for _, st in moves)
 
 
-def test_decompose_vector_to_8way_is_exact_across_all_angles() -> None:
-    """任意连续 2D 方位角经 8 向双基精确分解后的重构位移误差必须 < 1e-4 m（0° 量化误差）。"""
-    from maapetit.agent.navigation.navmesh_planner import decompose_vector_to_8way
-
-    cam_yaw = 255.274
-    for deg in range(0, 360, 13):
-        rad = math.radians(deg)
-        dx = 10.0 * math.sin(rad)
-        dz = 10.0 * math.cos(rad)
-        parts = decompose_vector_to_8way(dx, dz, cam_yaw, min_sub_dist_m=0.0)
-        assert 1 <= len(parts) <= 2
-        # 把相机系 (cmd_right, cmd_fwd) 旋转回世界系 (+x东, +z北) 还原总位移
-        cy_rad = math.radians(cam_yaw)
-        rx_sum, rz_sum = 0.0, 0.0
-        for _keys, d_m, cr, cf in parts:
-            # 相机前向=(sin cy, cos cy)，相机右向=(cos cy, -sin cy)
-            wx = cf * math.sin(cy_rad) + cr * math.cos(cy_rad)
-            wz = cf * math.cos(cy_rad) - cr * math.sin(cy_rad)
-            rx_sum += wx * d_m
-            rz_sum += wz * d_m
-        assert math.hypot(rx_sum - dx, rz_sum - dz) < 1e-4
-
-
 def test_ssfa_straight_corridor_zero_zigzag_and_both_l_turns() -> None:
     """Shift-Left 回归测试：直通道必须拉直为仅 2 点（零锯齿），左/右 90° L 通道均须紧绕内角产出 3 点最优折线。"""
     # 1. 6 块拼接的宽 6m 直通道（含错位门户），SSFA 必须拉成 1 条直线（恰好 2 个路点）
@@ -1176,11 +1153,6 @@ def test_navmesh_riverbank_inland_water_blocks_step_down_and_prunes_north_shore(
     p_north = plan_navmesh_path(g_masked, south_pt, north_pt, start_y_hint=0.60, goal_y_hint=0.0)
     assert not p_north.reachable
     assert p_north.goal_snapped_m <= 0.1
-
-    # 连通域裁剪后仅保留南岸 8 个可达多边形，北岸孤岛被彻底裁掉
-    g_pruned = g_masked.prune_to_reachable(south_pt, y_hint=0.60)
-    assert g_pruned.polygon_count == 8
-    assert g_pruned.locate_point(north_pt[0], north_pt[1], max_snap_m=1.0) is None
 
 
 def test_build_grid_from_game_cache_marks_enclosed_river_and_cliff_lip(monkeypatch) -> None:

@@ -1,4 +1,4 @@
-"""离线单元测试：二阶段定位、缩放滑块、象限剪枝、三级配准（含 16×16 网格差）、高台视差与 12 块环投票。"""
+"""离线单元测试：二阶段定位、缩放滑块、象限剪枝、三级配准（含 16×16 网格差）与高台视差。"""
 from __future__ import annotations
 
 import math
@@ -26,7 +26,6 @@ from maapetit.agent.navigation.grid_diff_localizer import (
     MaxZoomProjection,
     apply_elevation_parallax,
     elevation_tier_to_parallax_layer,
-    estimate_avatar_motion_from_ring,
     remove_elevation_parallax,
     resolve_with_elevation_parallax,
 )
@@ -432,91 +431,7 @@ def test_elevation_parallax_compensation_and_cliff_rim_lift() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 5. 无箭头遮挡保底：12 块外围地形环投票 (< 6° 误差)
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    ("true_dc", "true_dr", "pan_px"),
-    [
-        (2.4, -3.2, (18.0, -12.0)),   # 东北向，含视口平移
-        (-3.5, 2.0, (-22.0, 14.0)),   # 西南向
-        (0.4, 4.1, (10.0, 24.0)),     # 偏南向
-        (-2.8, -2.5, (-15.0, -18.0)), # 西北向
-    ],
-)
-def test_estimate_avatar_motion_from_ring_without_arrow_under_6_deg(
-    true_dc: float, true_dr: float, pan_px: tuple[float, float]
-) -> None:
-    sx, sy = 16.0, 16.0
-    world = _make_rich_atlas(120, 90, ppc=16, seed=4242)
-    fw, fh = 1280, 720
-    # 角色在 before 中位于屏幕中心附近，世界坐标对应 (60, 45)
-    cam_before_x, cam_before_y = 60.0 * sx, 45.0 * sy
-    from_xy = (640.0, 360.0)
-    to_xy = (from_xy[0] + pan_px[0], from_xy[1] + pan_px[1])
-
-    # 在 before 中从 world 截取以 cam_before 为中心的视口
-    x0_b = int(round(cam_before_x - from_xy[0]))
-    y0_b = int(round(cam_before_y - from_xy[1]))
-    before = world[y0_b : y0_b + fh, x0_b : x0_b + fw].copy()
-
-    # 角色移动 (true_dc, true_dr) 且屏幕锚点从 from_xy 变到 to_xy，
-    # 则 after 画面上同一点世界像素位于 to_xy - (true_dc*sx, true_dr*sy)
-    cam_after_x = cam_before_x + true_dc * sx
-    cam_after_y = cam_before_y + true_dr * sy
-    x0_a = cam_after_x - to_xy[0]
-    y0_a = cam_after_y - to_xy[1]
-    map_x = (np.arange(fw, dtype=np.float32) + x0_a)[None, :]
-    map_y = (np.arange(fh, dtype=np.float32) + y0_a)[:, None]
-    after = cv2.remap(
-        world,
-        np.broadcast_to(map_x, (fh, fw)).copy(),
-        np.broadcast_to(map_y, (fh, fw)).copy(),
-        interpolation=cv2.INTER_LINEAR,
-    )
-
-    # 完全涂黑角色中心区域（半径 3.5*sx，彻底抹除角色精灵与橙色箭头且不侵占外围 10*sx 环）
-    # 再在 2 个外环扇区叠加遮挡物验证 12 块中位数投票的抗遮挡鲁棒性
-    cv2.circle(before, (int(from_xy[0]), int(from_xy[1])), int(3.5 * sx), (12, 12, 12), -1)
-    cv2.circle(after, (int(to_xy[0]), int(to_xy[1])), int(3.5 * sx), (240, 240, 240), -1)
-    for bad_i in (1, 7):
-        ang = bad_i * (math.pi / 6.0)
-        ox = int(round(to_xy[0] + 10.0 * sx * math.cos(ang)))
-        oy = int(round(to_xy[1] + 10.0 * sy * math.sin(ang)))
-        cv2.rectangle(after, (ox - 40, oy - 40), (ox + 40, oy + 40), (200, 30, 180), -1)
-
-    est = estimate_avatar_motion_from_ring(
-        before,
-        after,
-        from_xy,
-        to_xy,
-        px_per_cell_x=sx,
-        px_per_cell_y=sy,
-        prior_delta_cells=(true_dc + 0.35, true_dr - 0.30),
-    )
-    assert est is not None
-    assert est.vote_count >= 8 and est.support_count >= 8
-    assert math.hypot(est.delta_col - true_dc, est.delta_row - true_dr) <= 0.35
-
-    true_yaw = math.degrees(math.atan2(true_dc, -true_dr)) % 360.0
-    ang_err = abs(((est.world_yaw_deg - true_yaw + 180.0) % 360.0) - 180.0)
-    assert ang_err < 6.0
-
-
-def test_estimate_avatar_motion_from_ring_rejects_flat_or_layer_mismatch() -> None:
-    flat = np.full((720, 1280, 3), 120, dtype=np.uint8)
-    assert estimate_avatar_motion_from_ring(
-        flat, flat, (640.0, 360.0), (640.0, 360.0), px_per_cell_x=16.0, prior_delta_cells=(2.0, 0.0)
-    ) is None
-    assert estimate_avatar_motion_from_ring(
-        flat, flat, (640.0, 360.0), (640.0, 360.0),
-        px_per_cell_x=16.0, prior_delta_cells=(2.0, 0.0), first_layer=0, last_layer=1,
-    ) is None
-
-
-# ---------------------------------------------------------------------------
-# 6. positioning.py grid_diff 模式注册与端到端离线查询
+# 5. positioning.py grid_diff 模式注册与端到端离线查询
 # ---------------------------------------------------------------------------
 
 
@@ -810,28 +725,6 @@ def test_capture_grid_toggle_pair_normal_cancel_and_exception_paths() -> None:
     rt_err = _FakeRuntime(exc=RuntimeError("capture failed"))
     assert cal._capture_grid_toggle_pair(rt_err, plain, settle_s=0.0) is None
     assert len(rt_err.clicks) == 1
-
-
-def test_estimate_avatar_motion_from_ring_honors_min_correlation_parameter() -> None:
-    sx = 16.0
-    world = _make_rich_atlas(120, 90, ppc=16, seed=3131)
-    fw, fh = 1280, 720
-    from_xy = (640.0, 360.0)
-    true_dc, true_dr = 2.0, -3.0
-    x0_b, y0_b = int(60 * sx - from_xy[0]), int(45 * sx - from_xy[1])
-    before = world[y0_b : y0_b + fh, x0_b : x0_b + fw].copy()
-    x0_a, y0_a = int(60 * sx + true_dc * sx - from_xy[0]), int(45 * sx + true_dr * sx - from_xy[1])
-    after = world[y0_a : y0_a + fh, x0_a : x0_a + fw].copy()
-    # 加入适量高斯噪声使各块相关性落在 ~0.92 左右（高于 0.82 但低于 0.99）
-    rng = np.random.default_rng(99)
-    noisy_after = np.clip(after.astype(np.int16) + rng.integers(-18, 19, size=after.shape), 0, 255).astype(np.uint8)
-
-    assert estimate_avatar_motion_from_ring(
-        before, noisy_after, from_xy, from_xy, px_per_cell_x=sx, prior_delta_cells=(true_dc, true_dr), min_correlation=0.82
-    ) is not None
-    assert estimate_avatar_motion_from_ring(
-        before, noisy_after, from_xy, from_xy, px_per_cell_x=sx, prior_delta_cells=(true_dc, true_dr), min_correlation=0.99
-    ) is None
 
 
 def test_reversible_action_guard_lifo_restore() -> None:
