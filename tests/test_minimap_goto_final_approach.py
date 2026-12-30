@@ -1193,3 +1193,229 @@ def test_jump_lookahead_and_post_jump_skip_respect_corner_and_dynamic_barriers(
     blocked = mg_mod._advance_safe_waypoints(ctx, st, tol_px=8.0, ref_xy=(136.0, 136.0))
     assert blocked is True
     assert st.wp_idx == 1
+
+
+def test_production_combo_navmesh_real_chord_and_precision_final_approach(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """生产组合端到端回归（项 7）：同时保持 prefer_navmesh=True、precision_final_approach=True 与真实 _execute_modulated_chord。
+
+    验证两条闭环场景：
+    1) 真实 3D NavMesh 多边形图绕过动态空气墙 -> 真实弦调制器驱动物理位移与光流 -> 末段精近收敛至目标 <= 0.25m 且零穿墙；
+    2) 物理封堵导致角色近目标静止 -> 真实光流与精近核验绝不凭计时推算误报抵达。
+    """
+    import cv2
+
+    from maapetit.agent.navigation.air_wall import BarrierKind, DynamicBarrierSegment
+    from maapetit.agent.navigation.coordinates import IslandCoordinateMapper
+    from maapetit.agent.navigation.game_cache import NavPolygon, WorldGrid
+    from maapetit.agent.navigation.motion_kinematics import DeadReckoningKinematics, MotionProfile
+    from maapetit.agent.navigation.navmesh_planner import NavMeshGraph
+
+    cache_root, grid = _setup_flat_island(tmp_path, island_id="prod_combo_island")
+    wg = WorldGrid(gx_min=320, gz_min=128, width=20, height=20, meters_per_cell=0.6)
+    mapper = IslandCoordinateMapper(world_grid=wg, cell_px=32.0)
+    px_per_m = 32.0 / 0.6
+
+    # 用真实世界坐标构造多边形覆盖整座 20x20 格平地（带跨 tile 共享边，完整走真实 3D NavMesh A* + SSFA 漏斗）
+    wx0, wz0 = mapper.cell_to_world_xy(1.0, 19.0)
+    wx1, wz1 = mapper.cell_to_world_xy(19.0, 1.0)
+    w_min_x, w_max_x = min(wx0, wx1), max(wx0, wx1)
+    w_min_z, w_max_z = min(wz0, wz1), max(wz0, wz1)
+    w_mid_x = 0.5 * (w_min_x + w_max_x)
+    w_mid_z = 0.5 * (w_min_z + w_max_z)
+
+    def _rect_poly(x0: float, z0: float, x1: float, z1: float) -> NavPolygon:
+        return NavPolygon(((x0, 0.0, z0), (x1, 0.0, z0), (x1, 0.0, z1), (x0, 0.0, z1)), flags=1)
+
+    nav_graph = NavMeshGraph.from_polygons(
+        [
+            _rect_poly(w_min_x, w_min_z, w_mid_x, w_max_z),
+            _rect_poly(w_mid_x, w_min_z, w_max_x, w_mid_z),
+            _rect_poly(w_mid_x, w_mid_z, w_max_x, w_max_z),
+        ],
+        allow_step_portals=False,
+    )
+    assert nav_graph.polygon_count == 3
+    assert nav_graph.walk_portal_count >= 4
+
+    # 生成无周期平滑地面纹理，与真实 SparseLkMotionMonitor 金字塔光流尺度严格匹配
+    rng = np.random.default_rng(202612)
+    coarse = rng.integers(45, 215, size=(36, 64, 3), dtype=np.uint8)
+    base_tex = cv2.resize(coarse, (1280, 720), interpolation=cv2.INTER_CUBIC)
+    for _ in range(220):
+        cx = int(rng.integers(16, 1264))
+        cy = int(rng.integers(16, 704))
+        rad = int(rng.integers(7, 18))
+        col = tuple(int(c) for c in rng.integers(25, 240, size=3))
+        cv2.circle(base_tex, (cx, cy), rad, col, -1)
+
+    start_px = grid.cell_to_world(4, 10)
+    goal_px = grid.cell_to_world(14, 10)
+    wall_xz = mapper.cell_to_world_xy(*mapper.pano_to_cell(*grid.cell_to_world(9, 10)))
+    detour_barrier = DynamicBarrierSegment(
+        center_xz=wall_xz,
+        normal_xz=(1.0, 0.0),
+        tangent_xz=(0.0, 1.0),
+        half_width_m=1.1,
+        thickness_m=0.35,
+        kind=BarrierKind.CONFIRMED_AIR_WALL,
+        hits=2,
+    )
+
+    orig_plan_nav = mg_mod.plan_navmesh_path
+    orig_plan_route = mg_mod._plan_goto_route
+
+    def _run_sim(
+        *,
+        physical_walls: list[DynamicBarrierSegment],
+        seeded_barriers: list[DynamicBarrierSegment],
+    ):
+        clock_t = [0.0]
+        pos_px = [float(start_px[0]), float(start_px[1])]
+        cmd = [0.0, 0.0]
+        moving = [False]
+        body_yaw = [0.0]
+        turn_loss_rem = [0.0]
+        traj_world: list[tuple[tuple[float, float], tuple[float, float]]] = []
+        navmesh_plan_calls = [0]
+
+        def _counting_plan_nav(*a, **kw):
+            navmesh_plan_calls[0] += 1
+            return orig_plan_nav(*a, **kw)
+
+        monkeypatch.setattr(mg_mod, "plan_navmesh_path", _counting_plan_nav)
+        monkeypatch.setattr(mg_mod, "_try_load_navmesh_graph", lambda *_a, **_kw: nav_graph)
+        monkeypatch.setattr(mg_mod, "pitch_to_top_down", lambda *_a, **_kw: None)
+        monkeypatch.setattr(mg_mod, "has_jump_prompt", lambda *_a, **_kw: False)
+
+        def _seed_route(ctx, st, gx, gy, tag="路线规划"):
+            for b in seeded_barriers:
+                if b not in st.air_wall_tracker._barriers:
+                    st.air_wall_tracker._barriers.append(b)
+            return orig_plan_route(ctx, st, gx, gy, tag)
+
+        monkeypatch.setattr(mg_mod, "_plan_goto_route", _seed_route)
+        monkeypatch.setattr(
+            mg_mod,
+            "_locate_player_anchor",
+            lambda *_a, **_kw: SimpleNamespace(
+                x=pos_px[0], y=pos_px[1], yaw_deg=0.0, yaw_known=True, confidence=0.96
+            ),
+        )
+
+        class _PhysDriver:
+            adapter = SimpleNamespace(bindings={"jump": "space"})
+            sprint_controller = SimpleNamespace(is_active=lambda _f: False)
+
+            def move(self, fwd: float, right: float) -> None:
+                f_v, r_v = float(fwd), float(right)
+                if not moving[0] and (abs(f_v) > 1e-6 or abs(r_v) > 1e-6):
+                    # 复现真实客户端静止起步与原地转向延迟（与 DeadReckoningKinematics 同源物理模型）
+                    cmd_brg = float(np.degrees(np.arctan2(r_v, f_v))) % 360.0
+                    d_ang = ((cmd_brg - body_yaw[0] + 180.0) % 360.0) - 180.0
+                    turn_loss_rem[0] = DeadReckoningKinematics.cn_turn_loss_seconds(d_ang, continuous=False)
+                    body_yaw[0] = cmd_brg
+                    moving[0] = True
+                cmd[0] = f_v
+                cmd[1] = r_v
+
+            def turn(self, _dx: int, _dy: int = 0) -> None:
+                pass
+
+            def set_sprint(self, _w: bool, **_: object) -> None:
+                pass
+
+            def release_all(self) -> None:
+                cmd[0] = 0.0
+                cmd[1] = 0.0
+                moving[0] = False
+                turn_loss_rem[0] = 0.0
+
+        class _PhysRt:
+            stopped = False
+
+            def log(self, _m: str, **_: object) -> None:
+                pass
+
+            def sleep(self, s: float) -> None:
+                dt = float(s)
+                clock_t[0] += dt
+                fwd, right = cmd[0], cmd[1]
+                mag = float(np.hypot(fwd, right))
+                if mag > 1e-6 and dt > 0.0:
+                    eff_dt = dt
+                    if turn_loss_rem[0] > 0.0:
+                        used = min(turn_loss_rem[0], eff_dt)
+                        turn_loss_rem[0] -= used
+                        eff_dt -= used
+                    if eff_dt <= 0.0:
+                        return
+                    ux, uy = right / mag, -fwd / mag  # 北向固定镜头：fwd -> -y, right -> +x
+                    step_m = MotionProfile.WALK_MPS_DEFAULT * eff_dt
+                    nx = pos_px[0] + ux * step_m * px_per_m
+                    ny = pos_px[1] + uy * step_m * px_per_m
+                    a_xz = mapper.cell_to_world_xy(*mapper.pano_to_cell(pos_px[0], pos_px[1]))
+                    b_xz = mapper.cell_to_world_xy(*mapper.pano_to_cell(nx, ny))
+                    if not any(w.intersects_segment(a_xz, b_xz, margin_m=0.02) for w in physical_walls):
+                        pos_px[0], pos_px[1] = nx, ny
+                        traj_world.append((a_xz, b_xz))
+
+            def capture(self) -> np.ndarray:
+                dx_m = (pos_px[0] - start_px[0]) / px_per_m
+                dz_m = -(pos_px[1] - start_px[1]) / px_per_m
+                sx = -int(round(dx_m * 95.0))
+                sy = int(round(dz_m * 55.0))
+                return np.roll(np.roll(base_tex, sx, axis=1), sy, axis=0)
+
+        res = run_minimap_goto(
+            _PhysRt(),
+            island_id="prod_combo_island",
+            target_x=goal_px[0],
+            target_y=goal_px[1],
+            standby_sec=0.0,
+            cache_root=cache_root / "islands",
+            motion_driver=_PhysDriver(),
+            checkpoint_density="low",
+            fixed_camera=True,
+            prefer_navmesh=True,
+            precision_final_approach=True,
+            max_leg_sec=28.0,
+            clock_fn=lambda: clock_t[0],
+        )
+        return res, tuple(pos_px), traj_world, navmesh_plan_calls[0]
+
+    # 场景 1：真实 NavMesh 规划绕墙 + 真实 _execute_modulated_chord 执行 + 真实精近收口
+    res_ok, final_ok, traj_ok, nav_calls_ok = _run_sim(
+        physical_walls=[detour_barrier],
+        seeded_barriers=[detour_barrier],
+    )
+    assert nav_calls_ok >= 1
+    assert res_ok.succeeded, f"expected production combo arrival, got reason={res_ok.reason}"
+    assert res_ok.reached_targets == 1
+    assert traj_ok
+    for a_xz, b_xz in traj_ok:
+        assert not detour_barrier.intersects_segment(a_xz, b_xz, margin_m=0.0)
+    final_err_m = float(np.hypot(final_ok[0] - goal_px[0], final_ok[1] - goal_px[1])) / px_per_m
+    assert final_err_m <= 0.25, f"expected precision final error <= 0.25m, got {final_err_m:.3f}m"
+
+    # 场景 2：整条横贯物理墙彻底封死目标（未预先写入 barrier），真实光流检测到受阻且绝不误报抵达
+    full_block_wall = DynamicBarrierSegment(
+        center_xz=mapper.cell_to_world_xy(*mapper.pano_to_cell(*grid.cell_to_world(12, 10))),
+        normal_xz=(1.0, 0.0),
+        tangent_xz=(0.0, 1.0),
+        half_width_m=20.0,
+        thickness_m=0.35,
+        kind=BarrierKind.CONFIRMED_AIR_WALL,
+        hits=2,
+    )
+    res_blk, final_blk, _, nav_calls_blk = _run_sim(
+        physical_walls=[full_block_wall],
+        seeded_barriers=[],
+    )
+    assert nav_calls_blk >= 1
+    assert not res_blk.succeeded
+    assert res_blk.reached_targets == 0
+    blk_err_m = float(np.hypot(final_blk[0] - goal_px[0], final_blk[1] - goal_px[1])) / px_per_m
+    assert blk_err_m >= 0.80

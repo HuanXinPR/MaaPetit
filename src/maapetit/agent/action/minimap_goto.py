@@ -357,10 +357,11 @@ def _execute_modulated_chord(
                     elif lk_sample.verdict == MotionVerdict.FREE:
                         lk_blocked_streak = 0
                         stall_det.reset(frame=cur_fr, now=now_m, reset_ticks=True)
-                        # 仅当特征点光流实测存在有效前向推进（排除宽限期或首帧静止返回的 FREE）才计入真实运动证据。
+                        # 仅当特征点光流实测存在有效前向推进（排除宽限期、首帧静止或贴墙侧滑）才计入真实运动证据。
                         if (
                             int(lk_sample.inliers) >= 4
                             and float(lk_sample.eta_fwd) >= 0.25
+                            and not (float(lk_sample.eta_lat) >= 0.28 and float(lk_sample.eta_fwd) < 0.65)
                             and math.hypot(float(lk_sample.d_fwd_m), float(lk_sample.d_right_m)) >= 0.06
                         ):
                             observed_free_motion = True
@@ -412,8 +413,19 @@ def _execute_modulated_chord(
                 delta_elev_m=0.0,
                 expected_speed_mps=eff_v * mod.effective_speed_factor,
             )
+            lk_wall_slide_or_stop = (
+                lk_end.verdict in (MotionVerdict.WALL_STOP, MotionVerdict.WALL_SLIDE)
+                or (
+                    int(lk_end.inliers) >= 6
+                    and (
+                        (float(lk_end.eta_fwd) < 0.25 and float(lk_end.eta_lat) < 0.25)
+                        or (float(lk_end.eta_lat) >= 0.28 and float(lk_end.eta_fwd) < 0.65)
+                    )
+                )
+            )
             lk_has_real_motion = (
                 lk_end.verdict == MotionVerdict.FREE
+                and (not lk_wall_slide_or_stop)
                 and int(lk_end.inliers) >= 4
                 and float(lk_end.eta_fwd) >= 0.25
                 and math.hypot(float(lk_end.d_fwd_m), float(lk_end.d_right_m)) >= 0.06
@@ -423,13 +435,21 @@ def _execute_modulated_chord(
                 # 画面几乎纹丝不动（平均像素差 < 1.0），无论首帧光流是否仍停留在 FREE/宽限态，均绝不视为已移动；
                 # 若具备足够可追踪特征点且无前向推进，直接实证原地受阻并拒绝计入计划位移。
                 if float(distance_m) >= 0.30 and (
-                    lk_end.verdict in (MotionVerdict.WALL_STOP, MotionVerdict.WALL_SLIDE)
+                    lk_wall_slide_or_stop
                     or (int(lk_end.inliers) >= 6 and float(lk_end.eta_fwd) < 0.25 and float(lk_end.d_fwd_m) < 0.05)
                 ):
                     stalled = True
                     wall_hits += 1
                     stall_forward_m = max(0.0, float(lk_end.d_fwd_m))
-            elif lk_has_real_motion or end_motion >= float(stall_det.threshold):
+            elif lk_wall_slide_or_stop:
+                if float(distance_m) >= 0.30:
+                    stalled = True
+                    wall_hits += 1
+                    stall_forward_m = max(0.0, float(lk_end.d_fwd_m))
+            elif lk_has_real_motion or (
+                lk_end.verdict in (MotionVerdict.LOW_TEXTURE, MotionVerdict.IDLE)
+                and end_motion >= float(stall_det.threshold)
+            ):
                 observed_free_motion = True
 
     est_from_time_m = min(
@@ -1356,6 +1376,7 @@ def _assess_and_probe_air_wall(
         probe_brg = assessment.suggested_probe_bearings_deg[0]
         probe_v = max(2.2, float(ctx.pose.config.v_walk_px_s) / max(1.0, ctx.px_per_m))
         lat_rel = _angle_diff_deg(ctx.pose.yaw_deg, probe_brg)
+        pre_lat_fr = ctx.runtime.capture() if callable(getattr(ctx.runtime, "capture", None)) else st.prev_frame
         lat_out = _execute_modulated_chord(
             ctx.runtime,
             ctx.driver,
@@ -1371,12 +1392,20 @@ def _assess_and_probe_air_wall(
             active_seq=st.active_seq,
             cid=ctx.cid,
             watch_jump_prompt=True,
+            clock_fn=ctx.clock_fn,
+            initial_frame=pre_lat_fr,
         )
+        if lat_out.last_frame is not None:
+            st.prev_frame = lat_out.last_frame
         lat_rad = math.radians(probe_brg)
-        lat_wx = pos_wx + math.sin(lat_rad) * lat_out.executed_m
-        lat_wz = pos_wz + math.cos(lat_rad) * lat_out.executed_m
-        if not ctx.runtime.stopped and not lat_out.prompt_seen and lat_out.executed_m >= 0.45:
+        lat_moved_m = 0.0 if (lat_out.stalled or lat_out.static_scene_detected) else lat_out.executed_m
+        lat_wx = pos_wx + math.sin(lat_rad) * lat_moved_m
+        lat_wz = pos_wz + math.cos(lat_rad) * lat_moved_m
+        if not ctx.runtime.stopped and not lat_out.prompt_seen and lat_moved_m >= 0.45:
             push_rel = _angle_diff_deg(ctx.pose.yaw_deg, blocked_bearing_deg)
+            pre_push_fr = lat_out.last_frame if lat_out.last_frame is not None else (
+                ctx.runtime.capture() if callable(getattr(ctx.runtime, "capture", None)) else st.prev_frame
+            )
             push_out = _execute_modulated_chord(
                 ctx.runtime,
                 ctx.driver,
@@ -1392,15 +1421,20 @@ def _assess_and_probe_air_wall(
                 active_seq=st.active_seq,
                 cid=ctx.cid,
                 watch_jump_prompt=True,
+                clock_fn=ctx.clock_fn,
+                initial_frame=pre_push_fr,
             )
-            push_wx = lat_wx + dir_xz[0] * (0.0 if push_out.stalled else push_out.executed_m)
-            push_wz = lat_wz + dir_xz[1] * (0.0 if push_out.stalled else push_out.executed_m)
+            if push_out.last_frame is not None:
+                st.prev_frame = push_out.last_frame
+            push_blocked = bool(push_out.stalled or push_out.static_scene_detected)
+            push_wx = lat_wx + dir_xz[0] * (0.0 if push_blocked else push_out.executed_m)
+            push_wz = lat_wz + dir_xz[1] * (0.0 if push_blocked else push_out.executed_m)
             assessment = st.air_wall_tracker.record_lateral_probe(
                 start_xz=(pos_wx, pos_wz),
                 after_lateral_xz=(lat_wx, lat_wz),
                 after_push_xz=(push_wx, push_wz),
                 blocked_dir_xz=dir_xz,
-                push_stalled=bool(push_out.stalled),
+                push_stalled=push_blocked,
                 jump_prompt_visible=bool(lat_out.prompt_seen or push_out.prompt_seen),
             )
             if assessment.kind == BarrierKind.CONFIRMED_AIR_WALL:
