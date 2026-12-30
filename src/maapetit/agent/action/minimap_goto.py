@@ -254,12 +254,15 @@ def _execute_modulated_chord(
     sample_interval_s = 0.55
     capture_tail_guard_s = 0.36
     allow_mid_capture = hold_s >= 0.75
+    retarget_poll_interval_s = 0.12
 
     t0 = time.perf_counter()
     prev_wall = t0
     elapsed_s = 0.0
     prev_tick_elapsed = 0.0
     last_sample_elapsed = 0.0
+    last_retarget_check_elapsed = 0.0
+    checked_retarget_once = False
     lk_blocked_streak = 0
     wall_hits = 0
     stalled = False
@@ -272,6 +275,20 @@ def _execute_modulated_chord(
     try:
         while not runtime.stopped:
             rem_s = hold_s - elapsed_s
+            # 将实时改点/停止检查与截屏光流采样彻底解耦：无论短弦（<0.75s）还是弦尾保护期均实时响应改点。
+            if (
+                (not checked_retarget_once)
+                or (elapsed_s - last_retarget_check_elapsed) >= retarget_poll_interval_s
+                or rem_s <= 0.002
+            ):
+                checked_retarget_once = True
+                last_retarget_check_elapsed = elapsed_s
+                latest = read_minimap_nav_target(runtime_base)
+                if latest is not None and int(latest["seq"]) != active_seq:
+                    if not latest["island_id"] or latest["island_id"] == cid:
+                        retarget_cmd = latest
+                        aborted = True
+                        break
             if rem_s <= 0.002:
                 break
             dt_mod = max(0.0, elapsed_s - prev_tick_elapsed)
@@ -281,12 +298,6 @@ def _execute_modulated_chord(
 
             if allow_mid_capture and rem_s >= capture_tail_guard_s and (elapsed_s - last_sample_elapsed) >= sample_interval_s:
                 last_sample_elapsed = elapsed_s
-                latest = read_minimap_nav_target(runtime_base)
-                if latest is not None and int(latest["seq"]) != active_seq:
-                    if not latest["island_id"] or latest["island_id"] == cid:
-                        retarget_cmd = latest
-                        aborted = True
-                        break
                 cur_fr = runtime.capture()
                 if cur_fr is not None:
                     last_frame = cur_fr
@@ -819,6 +830,9 @@ class _GotoLegState:
     last_lk_stall_fwd_m: float = 0.0
     prev_8way_sector: int | None = None
     final_refined_leg: bool = False
+    final_reprobe_failures: int = 0
+    exhausted_replan_count: int = 0
+    barrier_replan_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -846,7 +860,7 @@ class _PreparedMapArtifacts:
 class _FinalApproachOutcome:
     """终点精近状态机返回结果。"""
 
-    status: Literal["arrived", "replanned", "retarget", "abort_air_wall", "unreachable", "stopped"]
+    status: Literal["arrived", "replanned", "retarget", "abort_air_wall", "unreachable", "unconfirmed", "stopped"]
     dist_goal_px: float = 0.0
     retarget_cmd: dict[str, Any] | None = None
 
@@ -1087,6 +1101,9 @@ def _apply_retarget(
     st.wp_idx = 1 if len(st.cur_path.waypoints) >= 2 else 0
     st.leg_start_t = now
     st.final_refined_leg = False
+    st.final_reprobe_failures = 0
+    st.exhausted_replan_count = 0
+    st.barrier_replan_count = 0
     _reset_anchor_accumulators(st, ctx.pose.x, ctx.pose.y)
     st.moving_continuously = False
     st.standby_until = (now + max(2.0, float(ctx.standby_sec))) if not st.cur_path.reachable else None
@@ -1376,13 +1393,32 @@ def _reprobe_and_update_anchor(
     return None
 
 
+def _pano_segment_hits_dynamic_barriers(
+    ctx: _GotoSession,
+    st: _GotoLegState,
+    p0_px: tuple[float, float],
+    p1_px: tuple[float, float],
+    *,
+    margin_m: float = 0.08,
+) -> bool:
+    """检查底图像素线段 `p0_px -> p1_px` 在世界米制平面上是否穿越任意活跃动态空气墙切片。"""
+    barriers = st.air_wall_tracker.barriers
+    if not barriers:
+        return False
+    u0, v0 = ctx.coord_mapper.pano_to_cell(float(p0_px[0]), float(p0_px[1]))
+    u1, v1 = ctx.coord_mapper.pano_to_cell(float(p1_px[0]), float(p1_px[1]))
+    a_xz = ctx.coord_mapper.cell_to_world_xy(u0, v0)
+    b_xz = ctx.coord_mapper.cell_to_world_xy(u1, v1)
+    return any(bar.intersects_segment(a_xz, b_xz, margin_m=margin_m) for bar in barriers)
+
+
 def _run_precision_final_approach(
     ctx: _GotoSession,
     st: _GotoLegState,
     *,
     goal_tol_px: float,
 ) -> tuple[_FinalApproachOutcome, MinimapGotoResult | None]:
-    """执行终点 M 图闭环微调精近，严格消费运动执行结果并杜绝受阻/停止/改点/距离不足时误报抵达。"""
+    """执行终点 M 图闭环微调精近，严格消费运动执行结果并杜绝受阻/停止/改点/定位失败/穿墙时误报抵达。"""
     st.final_refined_leg = True
     v_mps_fin = max(2.45, float(ctx.pose.config.v_walk_px_s) / max(1.0, ctx.px_per_m))
     prev_step_hold = 0.0
@@ -1390,6 +1426,7 @@ def _run_precision_final_approach(
     prev_rem_m: float | None = None
     second_open_thresh_m = 2.20 if ctx.resolved_density == MapCheckpointDensity.LOW else 1.25
     arrival_accept_m = max(0.35, float(goal_tol_px) / max(1.0, ctx.px_per_m))
+    had_valid_anchor = False
 
     for refine_iter in range(2):
         if ctx.runtime.stopped:
@@ -1403,7 +1440,30 @@ def _run_precision_final_approach(
             return (_FinalApproachOutcome(status="stopped"), None)
         if anc_fin is None:
             dist_now = math.hypot(st.goal_xy[0] - ctx.pose.x, st.goal_xy[1] - ctx.pose.y)
-            return (_FinalApproachOutcome(status="arrived", dist_goal_px=dist_now), None)
+            if refine_iter == 0 and not ctx.runtime.stopped:
+                ctx.runtime.log(
+                    f"[末段精近] 第 1 次 M 图定位失败（当前估计距目标 {dist_now / max(1.0, ctx.px_per_m):.2f} m），重试定位。"
+                )
+                continue
+            st.final_reprobe_failures += 1
+            if dist_now > float(goal_tol_px) and st.final_reprobe_failures <= 1:
+                ctx.runtime.log(
+                    f"[末段精近] M 图连续定位失败且估计距目标仍余 {dist_now / max(1.0, ctx.px_per_m):.2f} m，"
+                    "转入重规划而非误报抵达。"
+                )
+                st.cur_path, st.goal_xy = _plan_goto_route(ctx, st, st.tx, st.ty, "末段定位失败重规划")
+                st.wp_idx = 1 if len(st.cur_path.waypoints) >= 2 else 0
+                st.last_tick_t = time.monotonic()
+                st.lk_monitor.reset(now_s=st.last_tick_t, turn_loss_s=0.12)
+                if not st.cur_path.reachable or not st.cur_path.waypoints:
+                    return (_FinalApproachOutcome(status="unreachable", dist_goal_px=dist_now), None)
+                st.final_refined_leg = False
+                return (_FinalApproachOutcome(status="replanned", dist_goal_px=dist_now), None)
+            ctx.runtime.log(
+                f"[末段精近] M 图定位失败，无法确认抵达目标（当前估计误差={dist_now / max(1.0, ctx.px_per_m):.2f} m）。"
+            )
+            return (_FinalApproachOutcome(status="unconfirmed", dist_goal_px=dist_now), None)
+        had_valid_anchor = True
 
         if refine_iter == 0 and st.anchor_walk_sec >= 0.45:
             actual_m = math.hypot(anc_fin.x - st.anchor_ref_xy[0], anc_fin.y - st.anchor_ref_xy[1]) / max(1.0, ctx.px_per_m)
@@ -1469,6 +1529,18 @@ def _run_precision_final_approach(
                 return (_FinalApproachOutcome(status="arrived", dist_goal_px=rem_m_fin * ctx.px_per_m), None)
             st.cur_path, st.goal_xy = _plan_goto_route(ctx, st, st.tx, st.ty, "末段发散重规划")
             st.wp_idx = 1 if len(st.cur_path.waypoints) >= 2 else 0
+            if not st.cur_path.reachable or not st.cur_path.waypoints:
+                return (_FinalApproachOutcome(status="unreachable", dist_goal_px=rem_m_fin * ctx.px_per_m), None)
+            return (_FinalApproachOutcome(status="replanned", dist_goal_px=rem_m_fin * ctx.px_per_m), None)
+
+        if _pano_segment_hits_dynamic_barriers(ctx, st, (ctx.pose.x, ctx.pose.y), st.goal_xy):
+            ctx.runtime.log(
+                f"[末段精近] 当前位置直连目标（残余 {rem_m_fin:.2f} m）穿越动态空气墙，改由路径规划绕行。"
+            )
+            st.cur_path, st.goal_xy = _plan_goto_route(ctx, st, st.tx, st.ty, "末段防穿墙重规划")
+            st.wp_idx = 1 if len(st.cur_path.waypoints) >= 2 else 0
+            st.last_tick_t = time.monotonic()
+            st.lk_monitor.reset(now_s=st.last_tick_t, turn_loss_s=0.12)
             if not st.cur_path.reachable or not st.cur_path.waypoints:
                 return (_FinalApproachOutcome(status="unreachable", dist_goal_px=rem_m_fin * ctx.px_per_m), None)
             return (_FinalApproachOutcome(status="replanned", dist_goal_px=rem_m_fin * ctx.px_per_m), None)
@@ -1568,6 +1640,8 @@ def _run_precision_final_approach(
             return (_FinalApproachOutcome(status="replanned", dist_goal_px=post_rem_px), None)
 
     final_dist_px = math.hypot(st.goal_xy[0] - ctx.pose.x, st.goal_xy[1] - ctx.pose.y)
+    if not had_valid_anchor:
+        return (_FinalApproachOutcome(status="unconfirmed", dist_goal_px=final_dist_px), None)
     if (final_dist_px / max(1.0, ctx.px_per_m)) <= arrival_accept_m:
         return (_FinalApproachOutcome(status="arrived", dist_goal_px=final_dist_px), None)
     return (_FinalApproachOutcome(status="replanned", dist_goal_px=final_dist_px), None)
@@ -2296,15 +2370,17 @@ def run_minimap_goto(
 
             dist_goal = math.hypot(st.goal_xy[0] - pose.x, st.goal_xy[1] - pose.y)
             goal_tol = max(6.0, res_px * 0.25)
-            if st.wp_idx >= len(wps) or dist_goal <= goal_tol:
+            waypoints_exhausted = st.wp_idx >= len(wps)
+            if dist_goal <= goal_tol or waypoints_exhausted:
                 driver.release_all()
                 st.moving_continuously = False
                 elapsed_leg = now - st.leg_start_t
+                final_confirmed_arrived = False
                 if (
                     precision_final_approach
                     and fixed_camera
                     and not st.final_refined_leg
-                    and (elapsed_leg >= 1.2 or st.anchor_arc_m >= 1.2)
+                    and (waypoints_exhausted or elapsed_leg >= 1.2 or st.anchor_arc_m >= 1.2)
                     and not runtime.stopped
                 ):
                     fin_outcome, fin_abort = _run_precision_final_approach(ctx, st, goal_tol_px=goal_tol)
@@ -2317,7 +2393,35 @@ def run_minimap_goto(
                         continue
                     if fin_outcome.status == "replanned":
                         continue
-                    if fin_outcome.status == "unreachable":
+                    if fin_outcome.status in ("unreachable", "unconfirmed"):
+                        fail_reason = "final_reprobe_failed" if fin_outcome.status == "unconfirmed" else "unreachable"
+                        if float(standby_sec) <= 0.0:
+                            return MinimapGotoResult(
+                                False, island_id=ctx.cid, reached_targets=st.reached_count,
+                                final_xy=(pose.x, pose.y), reason=fail_reason,
+                            )
+                        st.standby_until = time.monotonic() + max(2.0, float(standby_sec))
+                        continue
+                    dist_goal = fin_outcome.dist_goal_px
+                    final_confirmed_arrived = fin_outcome.status == "arrived"
+
+                if not final_confirmed_arrived:
+                    dist_goal = math.hypot(st.goal_xy[0] - pose.x, st.goal_xy[1] - pose.y)
+                    if dist_goal > goal_tol:
+                        if st.exhausted_replan_count < 2:
+                            st.exhausted_replan_count += 1
+                            runtime.log(
+                                f"[寻路校验] 路点已耗尽但仍距目标 {dist_goal / px_per_m:.2f} m"
+                                f"（容差 {goal_tol / px_per_m:.2f} m），第 {st.exhausted_replan_count} 次重规划逼近。"
+                            )
+                            st.cur_path, st.goal_xy = _plan_goto_route(ctx, st, st.tx, st.ty, "路点耗尽重规划")
+                            st.wp_idx = 1 if len(st.cur_path.waypoints) >= 2 else 0
+                            if st.cur_path.reachable and st.cur_path.waypoints:
+                                continue
+                        runtime.log(
+                            f"[寻路未达] 路点耗尽后仍距目标 {dist_goal / px_per_m:.2f} m"
+                            f"（超容差 {goal_tol / px_per_m:.2f} m），拒绝误报抵达。"
+                        )
                         if float(standby_sec) <= 0.0:
                             return MinimapGotoResult(
                                 False, island_id=ctx.cid, reached_targets=st.reached_count,
@@ -2325,7 +2429,6 @@ def run_minimap_goto(
                             )
                         st.standby_until = time.monotonic() + max(2.0, float(standby_sec))
                         continue
-                    dist_goal = fin_outcome.dist_goal_px
 
                 st.reached_count += 1
                 elapsed_leg = time.monotonic() - st.leg_start_t
@@ -2346,8 +2449,13 @@ def run_minimap_goto(
                 continue
 
             wp_tol = max(14.0, res_px * 0.45) if fixed_camera else max(18.0, res_px * 0.92)
+            skip_blocked_by_barrier = False
             while st.wp_idx < len(wps) - 1 and math.hypot(wps[st.wp_idx].x - pose.x, wps[st.wp_idx].y - pose.y) <= wp_tol:
                 if bool(wps[st.wp_idx].jump) or (st.wp_idx + 1 < len(wps) and bool(wps[st.wp_idx + 1].jump)):
+                    break
+                nxt_wp = wps[st.wp_idx + 1]
+                if _pano_segment_hits_dynamic_barriers(ctx, st, (pose.x, pose.y), (nxt_wp.x, nxt_wp.y)):
+                    skip_blocked_by_barrier = True
                     break
                 st.wp_idx += 1
                 st.prev_8way_sector = None
@@ -2355,6 +2463,26 @@ def run_minimap_goto(
             wp = wps[st.wp_idx]
             prev_wp = wps[max(0, st.wp_idx - 1)]
             dist_wp = math.hypot(wp.x - pose.x, wp.y - pose.y)
+            if (
+                (skip_blocked_by_barrier and dist_wp <= max(4.0, res_px * 0.22))
+                or _pano_segment_hits_dynamic_barriers(ctx, st, (pose.x, pose.y), (wp.x, wp.y))
+            ):
+                driver.release_all()
+                st.moving_continuously = False
+                if st.barrier_replan_count < 3:
+                    st.barrier_replan_count += 1
+                    runtime.log("[动态防穿墙] 当前位置直连下一路点穿越动态空气墙，触发重规划绕行。")
+                    st.cur_path, st.goal_xy = _plan_goto_route(ctx, st, st.tx, st.ty, "防穿墙重规划")
+                    st.wp_idx = 1 if len(st.cur_path.waypoints) >= 2 else 0
+                    if st.cur_path.reachable and st.cur_path.waypoints:
+                        continue
+                if float(standby_sec) <= 0.0:
+                    return MinimapGotoResult(
+                        False, island_id=ctx.cid, reached_targets=st.reached_count,
+                        final_xy=(pose.x, pose.y), reason="unreachable",
+                    )
+                st.standby_until = now + max(2.0, float(standby_sec))
+                continue
             target_yaw = _bearing_deg(pose.x, pose.y, wp.x, wp.y)
             yaw_err = _angle_diff_deg(pose.yaw_deg, target_yaw)
 
