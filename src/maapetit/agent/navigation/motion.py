@@ -241,7 +241,7 @@ def execute_timed_step_jump(
     *,
     press_dir: Callable[[], None],
     release_dir: Callable[[], None],
-    tap_jump: Callable[[], bool | None],
+    tap_jump: Callable[[], bool],
     has_prompt: Callable[[], bool],
     post_space_hold_s: float = 0.20,
     landing_settle_s: float = 0.80,
@@ -294,8 +294,8 @@ def execute_timed_step_jump(
                 if has_prompt():
                     fired_t = float(monotonic_fn())
                     issued = tap_jump()
-                    # 仅当回调实际发出跳跃输入（返回 True 或兼容旧无返回回调 None）时才累计跳跃与等待落地收招。
-                    if issued is not False:
+                    # 仅当回调明确返回 True（确认实际发出跳跃输入）时才累计跳跃与等待落地收招，避免 None 被误判为成功。
+                    if issued is True:
                         triggered_times.append(fired_t - t_start)
                         if hold_after > 0.0:
                             sleep_fn(hold_after)

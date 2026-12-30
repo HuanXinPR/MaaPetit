@@ -60,10 +60,14 @@ def test_execute_timed_step_jump_aborts_early_when_blocked_without_prompt() -> N
         polls[0] += 1
         return False
 
+    def _tap_jump() -> bool:
+        jump_taps.append(t[0])
+        return True
+
     outcome = execute_timed_step_jump(
         press_dir=lambda: dir_events.append("press"),
         release_dir=lambda: dir_events.append("release"),
-        tap_jump=lambda: jump_taps.append(t[0]),
+        tap_jump=_tap_jump,
         has_prompt=_has_prompt,
         max_approach_s=2.8,
         poll_interval_s=0.05,
@@ -398,6 +402,47 @@ def test_execute_timed_step_jump_skips_count_and_settle_when_tap_jump_returns_fa
     assert outcome.triggered_at_s == ()
     assert outcome.timed_out
     assert all(dt < 0.5 for dt in sleeps)
+
+    # 即便动态回调返回 None，也不得视为成功触发跳跃
+    from typing import Any
+
+    none_cb: Any = lambda: None
+    t2 = [0.0]
+    sleeps2: list[float] = []
+    outcome_none = execute_timed_step_jump(
+        press_dir=lambda: None,
+        release_dir=lambda: None,
+        tap_jump=none_cb,
+        has_prompt=lambda: True,
+        post_space_hold_s=0.20,
+        landing_settle_s=0.80,
+        max_approach_s=0.12,
+        poll_interval_s=0.05,
+        sleep_fn=lambda dt: (sleeps2.append(dt), t2.__setitem__(0, t2[0] + dt))[0],
+        monotonic_fn=lambda: t2[0],
+    )
+    assert outcome_none.jumps_triggered == 0
+    assert outcome_none.timed_out
+    assert all(dt < 0.5 for dt in sleeps2)
+
+    # 仅明确返回 True 时计次并等待落地收招
+    t3 = [0.0]
+    sleeps3: list[float] = []
+    outcome_ok = execute_timed_step_jump(
+        press_dir=lambda: None,
+        release_dir=lambda: None,
+        tap_jump=lambda: True,
+        has_prompt=lambda: True,
+        post_space_hold_s=0.20,
+        landing_settle_s=0.80,
+        max_approach_s=0.5,
+        poll_interval_s=0.05,
+        sleep_fn=lambda dt: (sleeps3.append(dt), t3.__setitem__(0, t3[0] + dt))[0],
+        monotonic_fn=lambda: t3[0],
+    )
+    assert outcome_ok.jumps_triggered == 1
+    assert not outcome_ok.timed_out
+    assert any(abs(dt - 0.80) < 1e-6 for dt in sleeps3)
 
 
 def test_coastal_route_test_gates_all_jump_branches_on_prompt_visible(
