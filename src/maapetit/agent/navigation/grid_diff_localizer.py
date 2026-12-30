@@ -26,7 +26,7 @@ from maapetit.agent.img_types import Frame
 from maapetit.agent.task_control import TaskStopped
 
 from .coordinates import IslandCoordinateMapper
-from .game_cache_map import check_existing_cache_account, resolve_active_cache_uid
+from .game_cache_map import check_existing_cache_account, is_synthetic_cache_pano, resolve_active_cache_uid
 from .island_cache import IslandCacheStore, load_player_name
 from .map_player_locator import (
     MapPlayerLocateState,
@@ -2542,6 +2542,8 @@ class GridDiffCalibrator:
         zoom_reading: MapZoomReading,
     ) -> PlayerPosition3D | None:
         for cid in cids:
+            if is_synthetic_cache_pano(store.load_meta(cid)):
+                continue
             pano_bgr = store.load_pano(cid)
             if pano_bgr is None or pano_bgr.size == 0:
                 continue
@@ -2750,7 +2752,14 @@ class GridDiffCalibrator:
                     if hot_pos is not None:
                         return hot_pos
                 has_disk_pano = bool(
-                    store is not None and any((store.load_pano(cand_c) is not None) for cand_c in cids)
+                    store is not None
+                    and any(
+                        (
+                            store.load_pano(cand_c) is not None
+                            and not is_synthetic_cache_pano(store.load_meta(cand_c))
+                        )
+                        for cand_c in cids
+                    )
                 )
                 if not has_disk_pano:
                     cold_pos = self._try_cold_phase_lock(

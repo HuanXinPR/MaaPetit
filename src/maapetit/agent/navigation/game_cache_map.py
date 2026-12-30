@@ -36,11 +36,12 @@ _RIVERBANK_LIP_MAX_HEIGHT_M = 0.30
 _RIVERBANK_LIP_MIN_COVERAGE = 0.75
 _CACHE_TAG_ISLAND_RE = re.compile(r"^cache_([0-9a-f]{8})_")
 _UID_SEGMENT_RE = re.compile(r"Uid_\d+", re.IGNORECASE)
+_ABS_PATH_PREFIX_PAT = r"""(?:[A-Za-z]:[\\/]|\\\\[^\\/\s\r\n]+[\\/]|/(?:Users|home|var|tmp|mnt|opt|root)/)"""
 _QUOTED_ABS_PATH_RE = re.compile(
     r"""(?P<q>['"])(?P<path>(?:[A-Za-z]:[\\/]|\\\\[^\\/\r\n]+[\\/]|/(?:Users|home|var|tmp|mnt|opt|root)/)[^'"<>|\r\n]+)(?P=q)"""
 )
 _UNQUOTED_ABS_PATH_RE = re.compile(
-    r"""(?:[A-Za-z]:[\\/]|\\\\[^\\/\s\r\n]+[\\/]|/(?:Users|home|var|tmp|mnt|opt|root)/)(?:[^'"<>|;,\r\n（）\[\]{}：:]|:(?=[\\/]))+"""
+    rf"""{_ABS_PATH_PREFIX_PAT}(?:[^'"<>|;,\r\n（）{{}}：:]|:(?=[\\/])|[;,](?!\s*{_ABS_PATH_PREFIX_PAT}))+"""
 )
 _SAFE_FILE_EXT_RE = re.compile(r"\.[A-Za-z0-9]{1,8}$")
 _USER_HOME_PARENT_DIRS = frozenset({"users", "home"})
@@ -59,64 +60,85 @@ class AmbiguousGameCacheAccountError(ValueError):
     """本地存在多个游戏账号缓存目录且未能确定当前活跃账号 UID 时抛出（消息严禁包含原始 UID）。"""
 
 
-def _split_unbalanced_closing_paren(raw_path: str) -> tuple[str, str]:
-    depth = 0
+def _split_unbalanced_closing_brackets(raw_path: str) -> tuple[str, str]:
+    """在首次出现未配对的 `)` 或 `]` 处截断路径，完整保留路径内合法括号（如 `(x86)` / `[Work]`）。"""
+    stack: list[str] = []
+    pairs = {")": "(", "]": "["}
     for idx, ch in enumerate(raw_path):
-        if ch == "(":
-            depth += 1
-        elif ch == ")":
-            if depth > 0:
-                depth -= 1
+        if ch in ("(", "["):
+            stack.append(ch)
+        elif ch in pairs:
+            if stack and stack[-1] == pairs[ch]:
+                stack.pop()
             else:
                 return raw_path[:idx], raw_path[idx:]
     return raw_path, ""
 
 
 def _mask_single_path(raw_path: str, *, allow_trailing_prose: bool = False) -> str:
-    trailing_paren = ""
+    trailing_tail = ""
     if allow_trailing_prose:
-        raw_path, trailing_paren = _split_unbalanced_closing_paren(raw_path)
-    cleaned = raw_path.rstrip("\\/")
+        raw_path, trailing_tail = _split_unbalanced_closing_brackets(raw_path)
+    rstripped_ws = raw_path.rstrip(" \t")
+    trailing_ws = raw_path[len(rstripped_ws):]
+    cleaned = rstripped_ws.rstrip("\\/")
     parts = [p for p in re.split(r"[\\/]+", cleaned) if p]
     if not parts:
-        return f"<path>{trailing_paren}"
+        return f"<path>{trailing_ws}{trailing_tail}"
     last = parts[-1]
     if len(parts) >= 2 and parts[-2].strip().lower() in _USER_HOME_PARENT_DIRS:
-        return f"<path>{trailing_paren}"
+        return f"<path>{trailing_ws}{trailing_tail}"
     suffix = ""
-    if allow_trailing_prose and " " in last:
+    if allow_trailing_prose:
         stripped = last.strip()
-        head, tail_rest = stripped.split(" ", 1)
-        if _SAFE_FILE_EXT_RE.search(head):
-            last = head
-            suffix = f" {tail_rest}"
-        elif _SAFE_FILE_EXT_RE.search(stripped):
-            last = stripped
-        else:
-            non_ascii_idx = next((i for i, ch in enumerate(stripped) if ord(ch) > 127), -1)
-            if non_ascii_idx > 0:
-                suffix = stripped[non_ascii_idx:]
-            return f"<path>{suffix}{trailing_paren}"
+        if " " in stripped:
+            head, tail_rest = stripped.split(" ", 1)
+            head_core = head.rstrip(",;")
+            head_punct = head[len(head_core):]
+            if head_core and _SAFE_FILE_EXT_RE.search(head_core):
+                last = head_core
+                suffix = f"{head_punct} {tail_rest}"
+            elif _SAFE_FILE_EXT_RE.search(stripped.rstrip(",;")):
+                last = stripped
+            else:
+                non_ascii_idx = next((i for i, ch in enumerate(stripped) if ord(ch) > 127), -1)
+                if non_ascii_idx > 0:
+                    suffix = stripped[non_ascii_idx:]
+                return f"<path>{suffix}{trailing_ws}{trailing_tail}"
     last = _UID_SEGMENT_RE.sub("Uid_<redacted>", last.strip())
-    return (f"<path>/{last}{suffix}{trailing_paren}" if last else f"<path>{suffix}{trailing_paren}")
+    return (
+        f"<path>/{last}{suffix}{trailing_ws}{trailing_tail}"
+        if last
+        else f"<path>{suffix}{trailing_ws}{trailing_tail}"
+    )
 
 
 def redact_sensitive_path_text(value: object) -> str:
-    """对日志或报错中的本地绝对路径（含空格与带引号路径）与 `Uid_<digits>` 目录脱敏。"""
-    if isinstance(value, Path):
-        return _mask_single_path(str(value), allow_trailing_prose=False)
-    text = str(value or "")
-    if not text:
-        return ""
-    masked = _QUOTED_ABS_PATH_RE.sub(
-        lambda m: f"{m.group('q')}{_mask_single_path(m.group('path'), allow_trailing_prose=False)}{m.group('q')}",
-        text,
-    )
-    masked = _UNQUOTED_ABS_PATH_RE.sub(
-        lambda m: _mask_single_path(m.group(0), allow_trailing_prose=True),
-        masked,
-    )
-    return _UID_SEGMENT_RE.sub("Uid_<redacted>", masked)
+    """对日志或报错中的本地绝对路径（含空格、引号与合法特殊字符）与 `Uid_<digits>` 脱敏，保证永不抛错。"""
+    try:
+        if isinstance(value, Path):
+            return _mask_single_path(str(value), allow_trailing_prose=False)
+        text = str(value or "")
+        if not text:
+            return ""
+        masked = _QUOTED_ABS_PATH_RE.sub(
+            lambda m: f"{m.group('q')}{_mask_single_path(m.group('path'), allow_trailing_prose=False)}{m.group('q')}",
+            text,
+        )
+        masked = _UNQUOTED_ABS_PATH_RE.sub(
+            lambda m: _mask_single_path(m.group(0), allow_trailing_prose=True),
+            masked,
+        )
+        return _UID_SEGMENT_RE.sub("Uid_<redacted>", masked)
+    except Exception:
+        return "<redacted>"
+
+
+def is_synthetic_cache_pano(meta: Mapping[str, Any] | None) -> bool:
+    """判断本地岛屿目录落盘的 `pano.png` 是否仅为纯缓存合成预览图（不可作为真实拼接底图做视觉配准）。"""
+    if not isinstance(meta, Mapping):
+        return False
+    return str(meta.get("map_source") or "").strip().lower() == "game_cache"
 
 
 def _normalize_uid_digits(raw: object) -> str:
@@ -784,7 +806,7 @@ __all__ = [
     "AmbiguousGameCacheAccountError", "CacheWaterMasks", "account_cache_tag",
     "align_chunk_grid_to_world", "attach_game_cache", "build_cache_bundle",
     "check_existing_cache_account", "compute_btid_inland_water_mask",
-    "extract_cache_account_tag", "flat_cell_to_world", "make_cache_island_id",
-    "redact_sensitive_path_text", "resolve_active_cache_uid", "select_cache_set",
-    "world_grid_meta",
+    "extract_cache_account_tag", "flat_cell_to_world", "is_synthetic_cache_pano",
+    "make_cache_island_id", "redact_sensitive_path_text", "resolve_active_cache_uid",
+    "select_cache_set", "world_grid_meta",
 ]

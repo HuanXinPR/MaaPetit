@@ -633,3 +633,183 @@ def test_householder_heading_refinement_does_not_clip_right_side_of_21_9_desquas
     )
     refined = _refine_orange_heading_with_householder(frame, wrong_orange, scale=1.0)
     assert abs(((refined.compass_heading_deg - 90.0 + 180.0) % 360.0) - 180.0) <= 12.0
+
+
+def test_untagged_flat_import_never_overwrites_account_tagged_directory(tmp_path: Path) -> None:
+    """回归（第5轮项6）：无账号标签平面图导入命中图像相似的带账号标签目录时，严禁静默覆写。"""
+    store = IslandCacheStore(tmp_path / "islands")
+    xs = tuple(float(i * 16 * 16) for i in range(3))
+    ys = tuple(float(i * 16 * 16) for i in range(3))
+    cgrid = ChunkGrid(xs, ys, 256.0, 256.0, 16)
+    img = np.full((32 * 16, 32 * 16, 3), (95, 145, 95), dtype=np.uint8)
+    img[60:220, 80:260] = (145, 180, 125)
+
+    tag_a = account_cache_tag("100000001")
+    rt = SimpleNamespace(stopped=False, log=lambda *a, **kw: None)
+    det = SimpleNamespace(detect=lambda *a, **kw: MapObjectResult())
+
+    # 1. 先以账号 A 落盘（非 cache_ 前缀的常规 dHash 匹配目录，携带 account_tag）
+    bundle_a = FlatMapBundle(
+        img.copy(),
+        cgrid,
+        cell_meters=0.6,
+        registration={"account_tag": tag_a, "map_source": "flat_cache"},
+    )
+    res_a = run_flat_map_import(
+        rt,
+        store=store,
+        detector=det,
+        bundle=bundle_a,
+        planet_name="home",
+        resolution_px=6,
+        export_diagnostic=False,
+        refresh_approach=_refresh_approach_points,
+        save_artifacts=_save_island_artifacts,
+        result_cls=lambda ok, iid, *a, **kw: SimpleNamespace(succeeded=ok, island_id=iid),
+        detect_objects=False,
+    )
+    assert res_a.succeeded
+    cal_a = store.load_calibration(res_a.island_id)
+    cal_a["v_walk_px_s"] = 88.88
+    store.save_calibration(res_a.island_id, cal_a)
+
+    # 2. 用图像完全一致但无任何账号标签的普通平面图导入（当前活跃 UID 未知或为账号 B）
+    untagged_bundle = FlatMapBundle(img.copy(), cgrid, cell_meters=0.6, registration={"map_source": "flat"})
+    for active_uid in ("", "200000002"):
+        with patch("maapetit.agent.action._island_flat.resolve_active_cache_uid", return_value=active_uid):
+            res_u = run_flat_map_import(
+                rt,
+                store=store,
+                detector=det,
+                bundle=untagged_bundle,
+                planet_name="home",
+                resolution_px=6,
+                export_diagnostic=False,
+                refresh_approach=_refresh_approach_points,
+                save_artifacts=_save_island_artifacts,
+                result_cls=lambda ok, iid, *a, **kw: SimpleNamespace(succeeded=ok, island_id=iid),
+                detect_objects=False,
+            )
+        assert res_u.succeeded
+        assert res_u.island_id != res_a.island_id, f"untagged import overwrote account A dir under active_uid={active_uid!r}"
+        assert store.load_calibration(res_a.island_id).get("v_walk_px_s") == 88.88
+        assert (store.load_meta(res_a.island_id) or {}).get("account_tag") == tag_a
+
+
+def test_redact_sensitive_path_text_handles_brackets_commas_trailing_spaces_and_never_raises() -> None:
+    """回归（第5轮项7）：合法特殊字符（[] , ;）完整脱敏，尾随空格与异常对象绝不抛错。"""
+    cases = [
+        (r"C:\Users\Example [Work]\AppData\Uid_123456\nav.bin", "<path>/nav.bin"),
+        (r"Error [C:\Users\Example [Work]\nav.bin] failed", "Error [<path>/nav.bin] failed"),
+        (r"D:\Users\Alice, Bob\data\map.bin", "<path>/map.bin"),
+        (r"C:\Users\Alice\dir;v2\secret.dat", "<path>/secret.dat"),
+        (r"C:\Users\Alice\a.nav, D:\Users\Bob\b.btid", "<path>/a.nav, <path>/b.btid"),
+        (r"failed: C:\Users\Alice\foo.bin, retry later", "failed: <path>/foo.bin, retry later"),
+        ("C:\\Users\\Alice\\foo.bin ", "<path>/foo.bin "),
+        ("C:\\Users\\Alice ", "<path> "),
+        ("C:\\Users\\Alice\\Uid_99887766   ", "<path>/Uid_<redacted>   "),
+    ]
+    for raw, expected in cases:
+        out = redact_sensitive_path_text(raw)
+        assert out == expected, f"raw={raw!r} -> {out!r} != {expected!r}"
+        for secret in ("Example", "Alice", "Bob", "123456", "99887766", "AppData"):
+            assert secret not in out
+
+    class _BadStr:
+        def __str__(self) -> str:
+            raise RuntimeError("boom")
+
+    assert redact_sensitive_path_text(_BadStr()) == "<redacted>"
+
+
+def test_synthetic_game_cache_pano_stays_cache_only_and_uses_cold_phase_lock(tmp_path: Path) -> None:
+    """回归（第5轮补充1）：纯缓存合成预览图落盘后仍视为纯缓存模式，绝不跳过零全景冷启动去跑拼接图集配准。"""
+    from maapetit.agent.action.minimap_goto import _load_verified_island_cache
+    from maapetit.agent.navigation.game_cache_map import is_synthetic_cache_pano
+    from maapetit.agent.navigation.grid_diff_localizer import GridDiffCalibrator
+    from maapetit.agent.navigation.weighted_grid import WeightedTraversableGrid
+
+    store = IslandCacheStore(tmp_path / "islands")
+    cid = make_cache_island_id("2_10000040", "300000003")
+    tag = account_cache_tag("300000003")
+    pano_preview = np.full((256, 256, 3), (86, 138, 86), dtype=np.uint8)
+    grid = WeightedTraversableGrid(
+        cost=np.ones((32, 32), dtype=np.float32),
+        jump_mask=np.zeros((32, 32), dtype=np.uint8),
+        terrain_code=np.zeros((32, 32), dtype=np.uint8),
+        resolution_px=8,
+    )
+    meta = {
+        "island_id": cid,
+        "planet_name": "home",
+        "account_tag": tag,
+        "map_source": "game_cache",
+        "world_cell_px": 8.0,
+        "tile_px": 8.0,
+        "grid_resolution_px": 8,
+        "world_grid": {"gx_min": 320, "gz_min": 128, "width": 32, "height": 32, "meters_per_cell": 0.6},
+    }
+    store.save_pano(cid, pano_preview)
+    store.save_grid(cid, grid)
+    store.save_meta(cid, meta)
+    assert is_synthetic_cache_pano(meta) is True
+    assert is_synthetic_cache_pano({"map_source": "pano"}) is False
+
+    rt = SimpleNamespace(stopped=False, log=lambda *a, **kw: None)
+    with patch("maapetit.agent.action.minimap_goto.resolve_active_cache_uid", return_value="300000003"):
+        loaded = _load_verified_island_cache(
+            rt,
+            store,
+            island_id=cid,
+            game_cache_root=None,
+            account_uid="300000003",
+            use_game_cache=False,
+            prefer_navmesh=False,
+        )
+    assert hasattr(loaded, "is_cache_only") and loaded.is_cache_only is True
+
+    # GridDiffCalibrator 面对带合成预览 pano.png 的纯缓存岛屿，必须走 _try_cold_phase_lock 而非 _try_register_stitched_atlas
+    gd_cal = GridDiffCalibrator()
+    cold_called = [0]
+    atlas_called = [0]
+    fr = np.zeros((720, 1280, 3), dtype=np.uint8)
+    with (
+        patch("maapetit.agent.navigation.grid_diff_localizer.resolve_active_cache_uid", return_value="300000003"),
+        patch.object(
+            gd_cal,
+            "_try_cold_phase_lock",
+            side_effect=lambda *a, **kw: (cold_called.__setitem__(0, cold_called[0] + 1), None)[1],
+        ),
+        patch.object(
+            gd_cal,
+            "_try_register_stitched_atlas",
+            side_effect=lambda *a, **kw: (atlas_called.__setitem__(0, atlas_called[0] + 1), None)[1],
+        ),
+    ):
+        gd_cal.calibrate(
+            rt,
+            cache_root=store.root,
+            island_id=cid,
+            plain_frame=fr,
+            grid_frame=fr,
+            toggle_load_grid=False,
+        )
+    assert cold_called[0] == 1
+    # 即便进入 _try_register_stitched_atlas，也必须跳过 map_source=='game_cache' 的合成预览图
+    res_atlas = gd_cal._try_register_stitched_atlas(
+        runtime=rt,
+        store=store,
+        cids=[cid],
+        coord_mapper=None,
+        frame=fr,
+        eff_grid_frame=fr,
+        cap={"eff_anchor": (0.5, 0.5), "eff_plate_box": None, "yaw_deg": 0.0, "pan_steps": 0, "opened_here": False, "cardinal8": "N"},
+        prior_gp=None,
+        predicted_pano_xy=None,
+        max_prior_radius_cells=None,
+        projection=None,
+        eff_hs=1.0,
+        eff_vs=1.0,
+        zoom_reading=gd_cal.zoom_reader.read(fr),
+    )
+    assert res_atlas is None

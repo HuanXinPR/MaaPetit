@@ -16,7 +16,13 @@ import numpy as np
 
 from maapetit.agent.img_types import F32Array, Frame, MaskBool
 from maapetit.agent.navigation.flat_map import FlatMapBundle
-from maapetit.agent.navigation.game_cache_map import extract_cache_account_tag, redact_sensitive_path_text
+from maapetit.agent.navigation.game_cache_map import (
+    account_cache_tag,
+    check_existing_cache_account,
+    extract_cache_account_tag,
+    redact_sensitive_path_text,
+    resolve_active_cache_uid,
+)
 from maapetit.agent.navigation.island_cache import (
     IslandCacheStore, default_calibration, default_overrides,
 )
@@ -445,11 +451,23 @@ def run_flat_map_import[T](
         existing_id: str | None = island_id if store.load_meta(island_id) is not None else None
     else:
         matched_id = match_existing_island_id(store.root, planet_name, center_rect)
-        if matched_id and acct_tag:
+        if matched_id:
             matched_meta = store.load_meta(matched_id) or {}
             matched_tag = extract_cache_account_tag(matched_meta, island_id=matched_id)
-            if matched_tag != acct_tag:
-                matched_id = None
+            if acct_tag:
+                if matched_tag != acct_tag:
+                    matched_id = None
+            else:
+                # 当前导入未携带账号标签：严禁覆写已归属特定账号的目录，且同步校验目录当前归属一致性。
+                active_uid = resolve_active_cache_uid(runtime)
+                active_tag = account_cache_tag(active_uid)
+                if matched_tag:
+                    if active_tag and matched_tag == active_tag:
+                        acct_tag = active_tag
+                    else:
+                        matched_id = None
+                elif check_existing_cache_account(matched_meta, island_id=matched_id, active_uid=active_uid) != "ok":
+                    matched_id = None
         existing_id = matched_id
         if existing_id:
             island_id = existing_id

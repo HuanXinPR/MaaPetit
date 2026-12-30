@@ -39,6 +39,7 @@ from maapetit.agent.navigation.game_cache_map import (
     build_cache_bundle,
     check_existing_cache_account,
     compute_btid_inland_water_mask,
+    is_synthetic_cache_pano,
     make_cache_island_id,
     resolve_active_cache_uid,
     select_cache_set,
@@ -1214,6 +1215,11 @@ def _load_verified_island_cache(
             meta["map_source"] = "game_cache"
             is_cache_only = True
             runtime.log(f"[缓存地图模式] 岛屿「{cid}」无 60 步拼接底图，已启用缓存地形预览 + 零全景相位锁。")
+        elif is_synthetic_cache_pano(meta):
+            # 纯缓存落盘的伪彩预览图仅供小地图 UI 实时展示，绝不当作真实拼接底图做视觉配准。
+            pano = pano_opt
+            is_cache_only = True
+            runtime.log(f"[缓存地图模式] 岛屿「{cid}」底图为纯缓存合成预览图，已启用零全景相位锁。")
         else:
             pano = pano_opt
         if prefer_navmesh:
